@@ -1,3 +1,4 @@
+extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov)
 #include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <BRepClass_FaceClassifier.hxx>
 #include <Bnd_Box.hxx>
@@ -5862,13 +5863,13 @@ bool ValidateShapeTree(
     const Standard_Size maximumAggregateSubshapes) {
     activeDefinitionLabels.Clear();
     if (document.IsNull() || maximumAggregateSubshapes == 0) {
-        return false;
+        return Core3DDebugSaveRefuse("tree", __LINE__);
     }
 
     const Handle(XCAFDoc_ShapeTool) shapeTool =
         XCAFDoc_DocumentTool::ShapeTool(document->Main());
     if (shapeTool.IsNull()) {
-        return false;
+        return Core3DDebugSaveRefuse("tree", __LINE__);
     }
 
     std::vector<ShapeTraversalFrame> stack;
@@ -5879,7 +5880,7 @@ bool ValidateShapeTree(
         if (!label.IsNull() && XCAFDoc_ShapeTool::IsShape(label)) {
             if (stack.size()
                 >= static_cast<std::size_t>(kMaximumShapeDefinitions)) {
-                return false;
+                return Core3DDebugSaveRefuse("tree", __LINE__);
             }
             stack.push_back({label, 0, false});
         }
@@ -5905,7 +5906,7 @@ bool ValidateShapeTree(
             || frame.depth > kMaximumAssemblyTraversalDepth
             || activePath.Contains(frame.label)
             || ++traversalNodes > kMaximumAssemblyTraversalNodes) {
-            return false;
+            return Core3DDebugSaveRefuse("tree", __LINE__);
         }
 
         activePath.Add(frame.label);
@@ -5919,7 +5920,7 @@ bool ValidateShapeTree(
                 || referredLabel.IsNull()
                 || referredLabel.Data() != frame.label.Data()
                 || !XCAFDoc_ShapeTool::IsShape(referredLabel)) {
-                return false;
+                return Core3DDebugSaveRefuse("tree", __LINE__);
             }
             stack.push_back({referredLabel, frame.depth + 1, false});
             continue;
@@ -5927,7 +5928,7 @@ bool ValidateShapeTree(
 
         if (!XCAFDoc_ShapeTool::IsShape(frame.label)
             || ++definitionCount > kMaximumShapeDefinitions) {
-            return false;
+            return Core3DDebugSaveRefuse("tree", __LINE__);
         }
         activeDefinitionLabels.Add(frame.label);
         const TopoDS_Shape definitionShape =
@@ -5936,7 +5937,7 @@ bool ValidateShapeTree(
                 definitionShape,
                 aggregateSubshapes,
                 maximumAggregateSubshapes)) {
-            return false;
+            return Core3DDebugSaveRefuse("tree", __LINE__);
         }
 
         if (!XCAFDoc_ShapeTool::IsAssembly(frame.label)) {
@@ -5959,7 +5960,7 @@ bool ValidateShapeTree(
                     || componentCount
                         > kMaximumAssemblyTraversalNodes
                             - static_cast<Standard_Size>(stack.size())) {
-                    return false;
+                    return Core3DDebugSaveRefuse("tree", __LINE__);
                 }
                 components.push_back(component);
             }
@@ -6050,18 +6051,18 @@ bool ValidateVisualMaterials(
     const Handle(TDocStd_Document)& document,
     const TDF_LabelMap& activeDefinitionLabels) {
     if (document.IsNull()) {
-        return false;
+        return Core3DDebugSaveRefuse("vis", __LINE__);
     }
 
     Standard_Size frameResidentBytes = 0;
-    if (!Core3DValidateOwnedFrameUsage(document,frameResidentBytes)) return false;
+    if (!Core3DValidateOwnedFrameUsage(document,frameResidentBytes)) return Core3DDebugSaveRefuse("vis", __LINE__);
 
     Handle(XCAFDoc_VisMaterialTool) materialTool;
     if (XCAFDoc_DocumentTool::CheckVisMaterialTool(document->Main())) {
         materialTool = XCAFDoc_DocumentTool::VisMaterialTool(
             document->Main());
         if (materialTool.IsNull()) {
-            return false;
+            return Core3DDebugSaveRefuse("vis", __LINE__);
         }
     }
 
@@ -6072,7 +6073,7 @@ bool ValidateVisualMaterials(
         materialTool->GetMaterials(materialLabels);
         if (materialLabels.Length()
             > kMaximumVisualMaterialDefinitions) {
-            return false;
+            return Core3DDebugSaveRefuse("vis", __LINE__);
         }
         for (TDF_LabelSequence::Iterator iterator(materialLabels);
              iterator.More(); iterator.Next()) {
@@ -6082,17 +6083,17 @@ bool ValidateVisualMaterials(
             if (material.IsNull()
                 || (!material->HasPbrMaterial()
                     && !material->HasCommonMaterial())) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             if (material->HasPbrMaterial()
                 && !ValidatePBRMaterial(
                     material->PbrMaterial(), textureState)) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             if (material->HasCommonMaterial()
                 && !ValidateCommonMaterial(
                     material->CommonMaterial(), textureState)) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             switch (material->AlphaMode()) {
                 case Graphic3d_AlphaMode_BlendAuto:
@@ -6104,12 +6105,12 @@ bool ValidateVisualMaterials(
                     // The renderer-neutral contract currently has distinct
                     // mask and blend modes, not a combined two-stage mode.
                     // Reject instead of silently discarding the cutoff.
-                    return false;
+                    return Core3DDebugSaveRefuse("vis", __LINE__);
                 default:
-                    return false;
+                    return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             if (!IsFiniteUnit(material->AlphaCutOff())) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             switch (material->FaceCulling()) {
                 case Graphic3d_TypeOfBackfacingModel_Auto:
@@ -6118,7 +6119,7 @@ bool ValidateVisualMaterials(
                 case Graphic3d_TypeOfBackfacingModel_FrontCulled:
                     break;
                 default:
-                    return false;
+                    return Core3DDebugSaveRefuse("vis", __LINE__);
             }
         }
     }
@@ -6139,14 +6140,14 @@ bool ValidateVisualMaterials(
         || Core3DNormalTextureRecipeForLabel(documentData->Root()) != 0
         || hasUnregisteredDirectMaterial(documentData->Root())
         || hasUnregisteredDirectMaterial(document->Main())) {
-        return false;
+        return Core3DDebugSaveRefuse("vis", __LINE__);
     }
     Standard_Size labelCount = 0;
     for (TDF_ChildIterator iterator(
              documentData->Root(), Standard_True);
          iterator.More(); iterator.Next()) {
         if (++labelCount > kMaximumDocumentLabels) {
-            return false;
+            return Core3DDebugSaveRefuse("vis", __LINE__);
         }
         const TDF_Label& label = iterator.Value();
         Handle(XCAFDoc_VisMaterial) directMaterial;
@@ -6157,7 +6158,7 @@ bool ValidateVisualMaterials(
             // Raw BinXCAF preflight charges every material attribute. Keeping
             // orphans outside the material-tool table would let a writer scan
             // omit serialized texture occurrences and exceed the reopen cap.
-            return false;
+            return Core3DDebugSaveRefuse("vis", __LINE__);
         }
         TDF_Label assignedMaterialLabel;
         if (XCAFDoc_VisMaterialTool::GetShapeMaterial(
@@ -6165,7 +6166,7 @@ bool ValidateVisualMaterials(
             && (materialTool.IsNull()
                 || assignedMaterialLabel.IsNull()
                 || !materialTool->IsMaterial(assignedMaterialLabel))) {
-            return false;
+            return Core3DDebugSaveRefuse("vis", __LINE__);
         }
 
         Handle(TDataStd_Integer) marker;
@@ -6177,7 +6178,7 @@ bool ValidateVisualMaterials(
         if (!label.FindAttribute(
                 LocalPBRMaterialValidationAttributeID(), marker)) {
             if (hasAutoPromotedEmissiveFactor || normalRecipe != 0) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             continue;
         }
@@ -6197,7 +6198,7 @@ bool ValidateVisualMaterials(
             || (!activeDefinitionLabels.Contains(label) && !activeFace)
             || materialTool.IsNull()
             || assignedMaterialLabel.IsNull()) {
-            return false;
+            return Core3DDebugSaveRefuse("vis", __LINE__);
         }
         if (hasAutoPromotedEmissiveFactor) {
             const Handle(XCAFDoc_VisMaterial) material =
@@ -6206,7 +6207,7 @@ bool ValidateVisualMaterials(
             if (autoPromotedEmissiveFactor.IsNull()
                 || autoPromotedEmissiveFactor->Get() != 1
                 || material.IsNull() || !material->HasPbrMaterial()) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             const XCAFDoc_VisMaterialPBR& pbr =
                 material->PbrMaterial();
@@ -6214,7 +6215,7 @@ bool ValidateVisualMaterials(
                 || pbr.EmissiveFactor.x() != 1.0f
                 || pbr.EmissiveFactor.y() != 1.0f
                 || pbr.EmissiveFactor.z() != 1.0f) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
         }
         // Geometry and frame cost belong to each object binding, even when
@@ -6223,9 +6224,9 @@ bool ValidateVisualMaterials(
             XCAFDoc_VisMaterialTool::GetMaterial(assignedMaterialLabel);
         if (!assignedMaterial.IsNull() && assignedMaterial->HasPbrMaterial()
             && !assignedMaterial->PbrMaterial().NormalTexture.IsNull()) {
-            if (!Core3DValidateNormalTextureBinding(document,label)) return false;
+            if (!Core3DValidateNormalTextureBinding(document,label)) return Core3DDebugSaveRefuse("vis", __LINE__);
         } else if (normalRecipe != 0) {
-            return false;
+            return Core3DDebugSaveRefuse("vis", __LINE__);
         }
         if (!validatedLocalMaterialLabels.Contains(
                 assignedMaterialLabel)) {
@@ -6233,7 +6234,7 @@ bool ValidateVisualMaterials(
                 XCAFDoc_VisMaterialTool::GetMaterial(
                     assignedMaterialLabel);
             if (material.IsNull() || !material->HasPbrMaterial()) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             const XCAFDoc_VisMaterialPBR& pbr = material->PbrMaterial();
             if ((!pbr.NormalTexture.IsNull()
@@ -6242,7 +6243,7 @@ bool ValidateVisualMaterials(
                     && !Core3DValidateNumericTexture(pbr.MetallicRoughnessTexture))
                 || (!pbr.OcclusionTexture.IsNull()
                     && !Core3DValidateNumericTexture(pbr.OcclusionTexture))) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             const Handle(Image_Texture)& pbrBase = pbr.BaseColorTexture;
             const Handle(Image_Texture) commonBase =
@@ -6250,14 +6251,14 @@ bool ValidateVisualMaterials(
                     ? material->CommonMaterial().DiffuseTexture
                     : Handle(Image_Texture)();
             if (pbrBase.IsNull() != commonBase.IsNull()) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
             if (!pbrBase.IsNull()) {
                 if (!Core3DTexturesMatch(pbrBase, commonBase)) {
                     // Exact same-ID byte equality has already been established
                     // by TextureValidationState while walking the bounded
                     // material table above.
-                    return false;
+                    return Core3DDebugSaveRefuse("vis", __LINE__);
                 }
             }
             for (const Handle(Image_Texture)& texture : {
@@ -6270,7 +6271,7 @@ bool ValidateVisualMaterials(
                 if (textureID.empty()
                     || (validatedCanonicalTextureIDs.insert(textureID).second
                         && !Core3DValidateAuthoredTexture(texture))) {
-                    return false;
+                    return Core3DDebugSaveRefuse("vis", __LINE__);
                 }
             }
             validatedLocalMaterialLabels.Add(assignedMaterialLabel);
@@ -6281,7 +6282,7 @@ bool ValidateVisualMaterials(
             if (!legacy.IsNull()
                 && legacy.FindAttribute(
                     TDataStd_Integer::GetID(), legacyValue)) {
-                return false;
+                return Core3DDebugSaveRefuse("vis", __LINE__);
             }
         }
     }
@@ -14381,6 +14382,7 @@ AssetImportResult Core3DViewer::ValidateCbf(const std::string &theFilename) cons
         const Standard_Boolean wasRejected =
             Core3DSafeBinaryReadWasRejected();
         if (wasRejected || status != PCDM_RS_OK || candidate.IsNull()) {
+            (void)Core3DDebugSaveRefuse(wasRejected ? "cbf-open-rejected" : "cbf-open", int(status));
             if (wasRejected) {
                 CloseDocumentNoThrow(validationApplication, candidate);
                 return AssetImportResult::InvalidData;
@@ -14409,14 +14411,14 @@ AssetImportResult Core3DViewer::ValidateCbf(const std::string &theFilename) cons
         ObserveColdOpen(ColdOpenOwner::Validate, ColdOpenStage::Candidate,
             &coldOpenSession, candidate);
 #endif
-        const bool isValid = HasValidOptionalLengthUnit(candidate)
-            && ValidateShapeTree(
+        const bool isValid = (HasValidOptionalLengthUnit(candidate) || Core3DDebugSaveRefuse("cbf-unit", __LINE__))
+            && (ValidateShapeTree(
                 candidate,
                 activeDefinitionLabels,
-                myMaximumProjectTopologyValidationNodes)
-            && ValidateVisualMaterials(
-                candidate, activeDefinitionLabels)
-            && myDoc->ValidateGeometryRepresentations(candidate);
+                myMaximumProjectTopologyValidationNodes) || Core3DDebugSaveRefuse("cbf-tree", __LINE__))
+            && (ValidateVisualMaterials(
+                candidate, activeDefinitionLabels) || Core3DDebugSaveRefuse("cbf-vis", __LINE__))
+            && (myDoc->ValidateGeometryRepresentations(candidate) || Core3DDebugSaveRefuse("cbf-geo", __LINE__));
 #if DEBUG
         Core3DDebugRunColdOpenCandidateProbe();
         ObserveColdOpen(ColdOpenOwner::Validate, ColdOpenStage::Validated,
