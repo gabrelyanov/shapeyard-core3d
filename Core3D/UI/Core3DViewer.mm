@@ -19,6 +19,7 @@
 #include "RawR2BevelPreviewAdapter.hxx"
 #include "RetainedProfileSourceAdapter.hxx"
 #include "../OCCTKit/NativeOpeningDependentReplay.hxx"
+#include "../OCCTKit/DocumentLengthUnit.hxx"
 #include "../OCCTKit/FeaturePatternProfileContinuation.hxx"
 #include "../OCCTKit/SavedCutWholeResultCorrespondence.hxx"
 #include "../OCCTKit/AnalyticBooleanSolid.hxx"
@@ -7155,8 +7156,11 @@ Core3DViewer::recaptureNativeOpeningFence(
         }
         const Handle(TDocStd_Document) document = myDoc->Document();
         if (document.IsNull() || document->GetData().IsNull()) return {};
+        // A project made by 5.34 stores no length unit; its numbers are millimetres, as the snapshot above
+        // reads them (DocumentLengthUnit.hxx). Before, no fence could be made for it, so every native
+        // opening (+ > Path, Tube, ...) was refused in every old project (campaign C3, 28 Nov 2026).
         Standard_Real observedUnit = 0.0;
-        if (!XCAFDoc_DocumentTool::GetLengthUnit(document, observedUnit)
+        if (!document_length_unit::Read(document, observedUnit)
             || observedUnit != snapshot->metersPerUnit) {
 #if DEBUG
             std::fprintf(stderr,
@@ -9577,7 +9581,9 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareNativeSolidWork(
         work->identity = identity; work->presentationRevision = presentationRevision;
         work->width = width; work->height = height;
         work->owner = myDoc; work->document = myDoc->Document();
-        if (!XCAFDoc_DocumentTool::GetLengthUnit(work->document, work->metersPerUnit)
+        // Millimetres in a project made by 5.34, which stores no unit (DocumentLengthUnit.hxx): Sweep, Case,
+        // and every other solid made here were refused in such a project (campaign C3, 28 Nov 2026).
+        if (!document_length_unit::Read(work->document, work->metersPerUnit)
             || !std::isfinite(work->metersPerUnit) || work->metersPerUnit <= 0) return {};
         work->documentTime = work->document->GetData()->Time();
         Standard_Size count = 0;
