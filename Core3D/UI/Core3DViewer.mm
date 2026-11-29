@@ -11575,14 +11575,30 @@ OrdinaryEditResult Core3DViewer::reconcileOrdinaryEdit() noexcept {
     return _ordinaryEditController ? _ordinaryEditController->reconcile() : OrdinaryEditResult::NoChange;
 }
 bool Core3DViewer::admitVisibility(OrdinaryVisibilityLedger& ledger) noexcept {
+#ifdef DEBUG
+    // Fix list A9: which admit check refused (read by editSavedGroup's reason); "" when admitted.
+    _debugLastVisibilityAdmitRefusal = "";
+    _debugLastVisibilityAdmitRecord = -1;
+    const auto why = [&](const char* reason) { _debugLastVisibilityAdmitRefusal = reason; };
+#else
+    const auto why = [](const char*) {};
+#endif
     if (![NSThread isMainThread] || !_objectInteractor || !_shapeInteractor || myDoc.IsNull()
-        || myDoc->Document().IsNull() || HasActiveOperationLedger(_objectInteractor, _shapeInteractor)
-        || !_shapeInteractor->selectionModeAuthorityIsExact()
-        || _shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape
-        || !XCAFDoc_DocumentTool::CheckLayerTool(myDoc->Document()->Main())
-        || !XCAFDoc_DocumentTool::CheckColorTool(myDoc->Document()->Main())) { return false; }
+        || myDoc->Document().IsNull()) { why("admit-no-viewer-parts"); return false; }
+    if (HasActiveOperationLedger(_objectInteractor, _shapeInteractor)) { why("admit-active-operation"); return false; }
+    if (!_shapeInteractor->selectionModeAuthorityIsExact()) { why("admit-selection-mode-authority"); return false; }
+    if (_shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape) { why("admit-not-object-mode"); return false; }
+    if (!XCAFDoc_DocumentTool::CheckLayerTool(myDoc->Document()->Main())
+        || !XCAFDoc_DocumentTool::CheckColorTool(myDoc->Document()->Main())) { why("admit-layer-or-colour-tool"); return false; }
     ledger.selectionMode = ShapeSelectionMode::WholeShape;
-    return _objectInteractor->captureOrdinaryVisibilityAuthority(ledger);
+    const bool admitted = _objectInteractor->captureOrdinaryVisibilityAuthority(ledger);
+#ifdef DEBUG
+    if (!admitted) {
+        _debugLastVisibilityAdmitRefusal = _objectInteractor->_debugLastVisibilityAuthorityRefusal;
+        _debugLastVisibilityAdmitRecord = _objectInteractor->_debugLastVisibilityAuthorityRecord;
+    }
+#endif
+    return admitted;
 }
 
 bool Core3DViewer::repairVisibility(const OrdinaryVisibilityLedger& ledger, bool committed) noexcept {
@@ -11777,24 +11793,33 @@ OrdinaryEditResult Core3DViewer::editSavedGroup(int operation, const std::string
     const ObjectFrameIdentity& expected, std::uint64_t presentationRevision,
     std::uint32_t width, std::uint32_t height, bool* blockedByLayer) noexcept {
     if (blockedByLayer) { *blockedByLayer = false; }
-    if (![NSThread isMainThread]) { return OrdinaryEditResult::Invalid; }
-    if (!canBeginCommittedEdit() || !_ordinaryEditController) { return OrdinaryEditResult::Busy; }
+#ifdef DEBUG
+    // Fix list A9 ("Group unavailable"): which check refused; "" after a commit. Debug builds only.
+    _debugLastSavedGroupRefusal = "";
+    _debugLastSavedGroupRefusalRecord = -1;
+    const auto why = [&](const char* reason) { _debugLastSavedGroupRefusal = reason; };
+#else
+    const auto why = [](const char*) {};
+#endif
+    if (![NSThread isMainThread]) { why("not-main-thread"); return OrdinaryEditResult::Invalid; }
+    if (!canBeginCommittedEdit() || !_ordinaryEditController) { why("cannot-begin-edit"); return OrdinaryEditResult::Busy; }
     if (operation < 0 || operation > 5 || width == 0 || height == 0
         || !_shapeInteractor || _shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape
         || (operation == 0 ? (entities.size() < 2 || entities.size() > 32 || !groupIdentifier.empty())
                             : (groupIdentifier.size() != 36 || !entities.empty()))
-        || (operation < 2 && !OcctObjectNameIsValid(name))) { return OrdinaryEditResult::Invalid; }
+        || (operation < 2 && !OcctObjectNameIsValid(name))) { why("arguments-or-not-object-mode"); return OrdinaryEditResult::Invalid; }
     try {
         const auto snapshot = captureSceneSnapshot(width, height);
         if (!snapshot || expected.publicationSourceIdentifier != snapshot->publicationSourceIdentifier
             || expected.documentGeneration != snapshot->revisions.documentGeneration
             || expected.modelRevision != snapshot->revisions.model
-            || presentationRevision != snapshot->revisions.presentation) { return OrdinaryEditResult::Invalid; }
+            || presentationRevision != snapshot->revisions.presentation) { why("snapshot-stale"); return OrdinaryEditResult::Invalid; }
         OcctSavedGroupState state;
-        if (!myDoc->CaptureSavedGroups(state)) { return OrdinaryEditResult::Invalid; }
+        if (!myDoc->CaptureSavedGroups(state)) { why("saved-groups-capture"); return OrdinaryEditResult::Invalid; }
         auto requested = state.groups;
         auto target = std::find_if(requested.begin(), requested.end(), [&](const auto& g) { return g.identifier == groupIdentifier; });
-        if (operation != 0 && (target == requested.end() || target->members.empty())) { return OrdinaryEditResult::Invalid; }
+        if (operation != 0 && target == requested.end()) { why("group-not-found"); return OrdinaryEditResult::Invalid; }
+        if (operation != 0 && target->members.empty()) { why("group-has-no-members"); return OrdinaryEditResult::Invalid; }
         if (operation == 0) {
             std::unordered_set<std::string> wanted;
             for (const auto& id : entities) {
@@ -11832,21 +11857,36 @@ OrdinaryEditResult Core3DViewer::editSavedGroup(int operation, const std::string
             std::vector<OrdinaryVisibilityChange> changes;
             for (const auto& label : target->members) {
                 OcctObjectVisibilityState visibility;
-                if (!myDoc->CaptureObjectVisibilityStateForLabel(label, visibility)) { return OrdinaryEditResult::Invalid; }
+                if (!myDoc->CaptureObjectVisibilityStateForLabel(label, visibility)) { why("member-visibility-capture"); return OrdinaryEditResult::Invalid; }
                 if (operation == 4 && std::any_of(visibility.layerInvisibleAttributePresent.begin(), visibility.layerInvisibleAttributePresent.end(), [](bool hidden) { return hidden; })) {
                     if (blockedByLayer) { *blockedByLayer = true; }
-                    return OrdinaryEditResult::Invalid;
+                    why("member-layer-hidden"); return OrdinaryEditResult::Invalid;
                 }
                 changes.push_back({label, operation == 4});
             }
             OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
             auto lease = _ordinaryEditController->beginVisibility(changes, &failure);
+#ifdef DEBUG
+            if (!lease) {
+                why(_ordinaryEditController->debugLastVisibilityRefusal());
+                if (std::strcmp(_debugLastSavedGroupRefusal, "host-admit") == 0 && _debugLastVisibilityAdmitRefusal[0] != 0) {
+                    why(_debugLastVisibilityAdmitRefusal);
+                    _debugLastSavedGroupRefusalRecord = _debugLastVisibilityAdmitRecord;
+                }
+            }
+            else {
+                const auto committed = lease.stageAndCommit();
+                if (committed != OrdinaryEditResult::Committed && committed != OrdinaryEditResult::NoChange) { why("visibility-stage-and-commit"); }
+                return committed;
+            }
+#endif
             return lease ? lease.stageAndCommit() : failure;
         }
         OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
         auto lease = _ordinaryEditController->beginGrouping(requested, &failure);
+        if (!lease) { why("begin-grouping"); }
         return lease ? lease.stageAndCommit() : failure;
-    } catch (...) { return OrdinaryEditResult::Invalid; }
+    } catch (...) { why("exception"); return OrdinaryEditResult::Invalid; }
 }
 
 bool Core3DViewer::selectSavedGroup(const ObjectFrameIdentity& expected,

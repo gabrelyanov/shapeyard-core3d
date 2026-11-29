@@ -107,6 +107,11 @@ namespace core3d {
         std::weak_ptr<OrdinaryEditController> _ordinaryEditController;
         std::shared_ptr<PendingObjectDeletion> _pendingDeletion;
         bool _reconcilingDeletion = false;
+#ifdef DEBUG
+        //! Fix list A9: the check captureOrdinaryVisibilityAuthority last refused on ("" when it admitted); static strings only.
+        mutable const char* _debugLastVisibilityAuthorityRefusal = "";
+        mutable int _debugLastVisibilityAuthorityRecord = -1;
+#endif
         bool blocksForOrdinaryEdit() const noexcept;
         bool hasUnresolvedEdit() const noexcept;
         bool captureOrdinaryTransformAuthority(OrdinaryTransformLedger& ledger) const noexcept;

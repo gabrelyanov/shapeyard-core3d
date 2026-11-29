@@ -4487,44 +4487,67 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 }
 
     bool ObjectInteractor::captureOrdinaryVisibilityAuthority(OrdinaryVisibilityLedger& ledger) const noexcept {
+#ifdef DEBUG
+        // Fix list A9 ("Group unavailable" at host-admit): which check refused. Debug builds only.
+        _debugLastVisibilityAuthorityRefusal = "";
+        _debugLastVisibilityAuthorityRecord = -1;
+        const auto why = [&](const char* reason, int record) {
+            _debugLastVisibilityAuthorityRefusal = reason; _debugLastVisibilityAuthorityRecord = record;
+        };
+#else
+        const auto why = [](const char*, int) {};
+#endif
         try {
-            if (ledger.records.empty() || ledger.records.size() > 1024
-                || !captureOrdinaryNameAuthority(ledger.authority)) { return false; }
+            if (ledger.records.empty() || ledger.records.size() > 1024) { why("records-count", -1); return false; }
+            if (!captureOrdinaryNameAuthority(ledger.authority)) { why("name-authority", -1); return false; }
             ledger.selectedObjects.clear();
+            int selectedIndex = 0;
             for (const auto& selected : ledger.authority.selectedPresentations) {
                 OcctObjectNameState state;
-                if (!myDoc->CaptureObjectNameStateForLabel(myDoc->ShapeLabel(selected.presentation), state)
-                    || !myDoc->IsPresentationEditable(selected.presentation)
-                    || !selected.shape.IsEqual(state.object.shape)) { return false; }
+                if (!myDoc->CaptureObjectNameStateForLabel(myDoc->ShapeLabel(selected.presentation), state)) {
+                    why("selected-name-capture", selectedIndex); return false;
+                }
+                if (!myDoc->IsPresentationEditable(selected.presentation)) { why("selected-not-editable", selectedIndex); return false; }
+                if (!selected.shape.IsEqual(state.object.shape)) { why("selected-shape-differs", selectedIndex); return false; }
                 for (int row = 1; row <= 3; ++row) {
                     for (int column = 1; column <= 4; ++column) {
-                        if (selected.transform.Value(row, column) != state.object.transform.Value(row, column)) { return false; }
+                        if (selected.transform.Value(row, column) != state.object.transform.Value(row, column)) {
+                            why("selected-transform-differs", selectedIndex); return false;
+                        }
                     }
                 }
                 ledger.selectedObjects.push_back(state);
+                ++selectedIndex;
             }
             AIS_ListOfInteractive displayed;
             myContext->DisplayedObjects(AIS_KOI_Shape, -1, displayed);
-            if (displayed.Extent() > 50000) { return false; }
+            if (displayed.Extent() > 50000) { why("too-many-displayed", -1); return false; }
             ledger.targetPresentations.clear();
+            int recordIndex = 0;
             for (const auto& record : ledger.records) {
                 Handle(AIS_Shape) found;
                 for (AIS_ListIteratorOfListOfInteractive it(displayed); it.More(); it.Next()) {
                     const auto presentation = Handle(AIS_Shape)::DownCast(it.Value());
                     if (presentation.IsNull()
                         || !myDoc->ShapeLabel(presentation).IsEqual(record.previous.object.object.label)) { continue; }
-                    if (!found.IsNull() || !myDoc->IsPresentationEditable(presentation)
-                        || !presentation->Shape().IsEqual(record.previous.object.object.shape)
-                        || TransformDiffers(presentation->LocalTransformation(), record.previous.object.object.transform)) {
-                        return false;
+                    if (!found.IsNull()) { why("target-drawn-twice", recordIndex); return false; }
+                    if (!myDoc->IsPresentationEditable(presentation)) { why("target-not-editable", recordIndex); return false; }
+                    if (!presentation->Shape().IsEqual(record.previous.object.object.shape)) {
+                        why("target-shape-differs", recordIndex); return false;
+                    }
+                    if (TransformDiffers(presentation->LocalTransformation(), record.previous.object.object.transform)) {
+                        why("target-transform-differs", recordIndex); return false;
                     }
                     found = presentation;
                 }
-                if (record.previous.IsEffectivelyVisible() != !found.IsNull()) { return false; }
+                if (record.previous.IsEffectivelyVisible() != !found.IsNull()) {
+                    why(found.IsNull() ? "target-visible-not-drawn" : "target-hidden-but-drawn", recordIndex); return false;
+                }
                 ledger.targetPresentations.push_back(found);
+                ++recordIndex;
             }
             return true;
-        } catch (...) { return false; }
+        } catch (...) { why("exception", -1); return false; }
     }
 
     bool ObjectInteractor::repairOrdinaryVisibilityPresentation(

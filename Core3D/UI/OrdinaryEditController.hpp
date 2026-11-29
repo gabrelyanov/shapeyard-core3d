@@ -581,8 +581,13 @@ public:
         debug::RetainedEdgeTreatmentFaultReceipt&) const noexcept;
     void debugCancelRetainedEdgeTreatmentStageFault(
         const std::shared_ptr<const retained_edge_treatment::Snapshot>&) noexcept;
+    //! Fix list A9: the check beginVisibility last refused on; "" when its last call began a lease.
+    const char* debugLastVisibilityRefusal() const noexcept { return _debugLastVisibilityRefusal; }
 #endif
 private:
+#ifdef DEBUG
+    const char* _debugLastVisibilityRefusal = "";
+#endif
     friend class OrdinaryEditLease;
     friend class OrdinaryDependentSourceMutation;
     using PendingEdit = std::variant<OrdinaryTransformLedger, OrdinaryNameLedger, OrdinaryVisibilityLedger, OrdinaryGroupingLedger, OrdinaryCreationLedger, OrdinaryAppearanceLedger, OrdinaryColourLedger>;
