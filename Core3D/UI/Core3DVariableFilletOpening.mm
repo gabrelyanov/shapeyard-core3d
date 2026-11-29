@@ -1443,9 +1443,9 @@ Core3DVariableFilletOwnerValuesForDocument(
         return Core3DVariableFilletApplyResultUnavailable;
     const vro::Result result = vro::Apply(*_document, *_prepared, *_cancelled);
     self.measuredHistoryDelta = result.measuredHistoryDelta;
-    self.lastApplyRefusalStep = result.refusedAt[0] == '\0'
+    self.lastApplyRefusalStep = result.refusedAt.empty()
         ? @""
-        : [NSString stringWithFormat:@"%s (replay refusal %d)", result.refusedAt,
+        : [NSString stringWithFormat:@"%s (replay refusal %d)", result.refusedAt.c_str(),
               static_cast<int>(result.replayRefusal)];
     if (result.settledByRedraw) [self refreshControllerAfterDocumentRedraw];
     switch (result.outcome) {

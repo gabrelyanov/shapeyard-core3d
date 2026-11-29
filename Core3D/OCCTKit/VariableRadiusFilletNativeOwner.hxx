@@ -279,8 +279,10 @@ struct Result final {
     // caller refreshes its selection and render state.
     bool settledByRedraw = false;
     // Fix list A4 (29 Nov): the step of Apply that refused, in plain words
-    // ("" when it did not refuse), so a check can name it.
-    const char* refusedAt = "";
+    // ("" when it did not refuse), so a check can name it. An owned copy:
+    // LastStageRefusal() is reassigned by later staging checks (CTO review
+    // 29 Nov 16:50, item 1).
+    std::string refusedAt;
 };
 
 inline bool SameCapture(const Capture& first, const Capture& second) noexcept {
@@ -431,10 +433,10 @@ inline Result Apply(OcctDocument& document, Prepared& prepared,
         result.replayRefusal = document.StageDependentReplayPlan(
             *lease, *prepared.replay, source);
         Capture inside;
-        const char* stagedRefusal = "";
+        std::string stagedRefusal;
         if (result.replayRefusal != dependent_replay::Refusal::None)
             stagedRefusal = LastStageRefusal().empty()
-                ? "stage" : LastStageRefusal().c_str();
+                ? std::string("stage") : LastStageRefusal();
         else if (!prepared.expected.valid())
             stagedRefusal = "expected owner";
         else if (prepared.fault == FaultPoint::Readback)
@@ -444,10 +446,10 @@ inline Result Apply(OcctDocument& document, Prepared& prepared,
         else if (document.ReadDependentReplayPlan(*prepared.replay)
                  != dependent_replay::Refusal::None)
             stagedRefusal = "plan read-back";
-        const bool staged = stagedRefusal[0] == '\0';
+        const bool staged = stagedRefusal.empty();
         if (!staged || cancelled.load()) {
             const bool stopped = cancelled.load();
-            result.refusedAt = stopped ? "cancelled" : stagedRefusal;
+            result.refusedAt = stopped ? std::string("cancelled") : stagedRefusal;
             const bool aborted = lease->abort();
             Capture prior;
             const bool proved = aborted
