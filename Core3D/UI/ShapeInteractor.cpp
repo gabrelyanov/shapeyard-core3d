@@ -103,7 +103,14 @@ namespace core3d {
 		// Synchronous v1 admission is intentionally far below the absolute
 		// hostile-input requirements (8192/256). This keeps a local feature on
 		// the UI thread bounded while worker/generation-token support is built.
-		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 1024;
+		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 4096;
+		//! Push-pull's own admission budget, counted by occurrence (each edge
+		//! once per face, each vertex once per edge) like Shell's 1,024, which
+		//! it borrowed until fix list A2 (29 Nov): a 50 mm cube with a 3 mm
+		//! bevel, eight 4 x 3 x 20 mm pockets and one 0.3 mm rounded lip, or a
+		//! rounded Case with two slots, is past 1,024 and every face of it was
+		//! refused ("Tap one flat face of a solid"). Shell keeps its own cap.
+		constexpr Standard_Size kMaximumExtrusionSourceOccurrences = 8192;
 		constexpr Standard_Size kMaximumExtrusionProfileEdges = 64;
 		constexpr Standard_Real kMaximumExtrusionDistance = 100.0;
 		constexpr std::size_t kMaximumExtrusionWorkingShapeBytes =
@@ -1658,7 +1665,7 @@ namespace core3d {
 				myDoc,
 				aPresentation,
 				aFace,
-				ShellOperationController::kMaximumSourceTopologyNodes,
+				kMaximumExtrusionSourceOccurrences,
 				ShellOperationController::
 					kMaximumStyledSubshapeLabels,
 				theProof, Standard_True, Standard_True, Standard_True);
@@ -1759,8 +1766,11 @@ namespace core3d {
 					aSourceSubshapeCount,
 					aProfileEdgeCount);
 			}
+			// Shell is judged against its own, smaller cap, exactly as before A2.
 			if (_shellController != nullptr
-				&& !_shellController->hasActiveOperation()) {
+				&& !_shellController->hasActiveOperation()
+				&& aProof.topologyNodeCount
+					<= ShellOperationController::kMaximumSourceTopologyNodes) {
 				ShellSourceSelection aSelection;
 				aSelection.proof = aProof;
 				aSelection.selectionMode =
@@ -1832,7 +1842,7 @@ namespace core3d {
                 || faces.size() != 1) return Standard_False;
             FaceOperationSourceProof captured;
             if (!TryPrepareFaceOperationSource(myContext, myDoc, presentation, faces.front(),
-                    ShellOperationController::kMaximumSourceTopologyNodes,
+                    kMaximumExtrusionSourceOccurrences,
                     ShellOperationController::kMaximumStyledSubshapeLabels,
                     captured, Standard_True, Standard_True, Standard_True)) return Standard_False;
             TDF_Label admitted;
@@ -2033,8 +2043,7 @@ namespace core3d {
 					ShellOperationController::
 						kMaximumStyledSubshapeLabels, Standard_True, Standard_True)
 				|| theProof.topologyNodeCount
-					> ShellOperationController::
-						kMaximumSourceTopologyNodes) {
+					> kMaximumExtrusionSourceOccurrences) {
 				return Standard_False;
 			}
 			Standard_Size aProfileEdgeCount = 0;
@@ -2975,7 +2984,7 @@ namespace core3d {
 			myDoc,
 			presentation,
 			face,
-			ShellOperationController::kMaximumSourceTopologyNodes,
+			kMaximumExtrusionSourceOccurrences,
 			ShellOperationController::kMaximumStyledSubshapeLabels,
 			proof, Standard_True, Standard_True, Standard_True)
 			&& beginExtrusionSelectionImpl(proof);
