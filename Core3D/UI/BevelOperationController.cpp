@@ -1274,6 +1274,24 @@ BevelFailureKind ClassifyFailedPlainBevel(
     }
 }
 
+//! Boolean 28 Nov (CTO 10:07): the size a "no size fits" check tries after
+//! the reach guard refused theDistance: the smallest size the HintLine names
+//! (theNamedSizeStep, 0.1 mm in stored units), or half of theDistance when the
+//! person typed that step or less. 0 (no check) when the step is unknown.
+Standard_Real SmallestNamedBevelProbe(
+    const Standard_Real theDistance,
+    const Standard_Real theNamedSizeStep) noexcept
+{
+    if (!std::isfinite(theDistance) || !std::isfinite(theNamedSizeStep)
+        || !(theNamedSizeStep > Precision::Confusion())
+        || !(theDistance > Precision::Confusion())) {
+        return 0.0;
+    }
+    const Standard_Real aProbe = theNamedSizeStep < theDistance
+        ? theNamedSizeStep : 0.5 * theDistance;
+    return aProbe > Precision::Confusion() ? aProbe : 0.0;
+}
+
 BevelFailureKind ClassifyFailedPlainChamfer(
     const BevelPreviewWorkerSource& theSource,
     const Standard_Real theDistance,
@@ -1724,6 +1742,38 @@ private:
                 // guard (PlainBevelBuildsAt).
                 if (fillet_reach::ReachesFarBorder(
                         aSource.shape, aSource.edges, aDistance, isChamfer)) {
+                    // Boolean 28 Nov (CTO 10:07): say when NO size fits. The
+                    // same edges are tried once at the smallest size the
+                    // HintLine names (0.1 mm, or half the amount when that is
+                    // smaller); refused there too (by this guard, or by the
+                    // builder on a plain part) = no size fits, so the screen
+                    // never says "Try a smaller value" for it. A typed 100 mm
+                    // on a box, where 3 mm works, stays "too large".
+                    const Standard_Real aSmallest =
+                        SmallestNamedBevelProbe(aDistance,
+                            theRequest.namedSizeStep);
+                    if (aSmallest > 0.0) {
+                        const Standard_Boolean aSmallestRefused =
+                            fillet_reach::ReachesFarBorder(aSource.shape,
+                                aSource.edges, aSmallest, isChamfer)
+                            || (!aSource.retainedInput
+                                && !PlainBevelBuildsAt(aSource, aSmallest,
+                                    isChamfer, theRequest.cancellation,
+                                    aNodesBefore, aSolidsBefore,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids));
+                        if (wasCancelled()) {
+                            aResult.outcome =
+                                BevelPreviewWorkerOutcome::Cancelled;
+                            aResult.failureKind = BevelFailureKind::None;
+                            aResult.results.clear();
+                            return aResult;
+                        }
+                        if (aSmallestRefused) {
+                            aResult.failureKind = BevelFailureKind::NoSizeFits;
+                            return aResult;
+                        }
+                    }
                     if (!aSource.retainedInput && !isChamfer
                         && theRequest.sources.size() == 1) {
                         ClassifyFailedPlainBevel(
@@ -2960,7 +3010,8 @@ BevelOperationController::failureObservation() const noexcept
         || myFailureObservation.kind == BevelFailureKind::RadiusRefused
         || myFailureObservation.kind
             == BevelFailureKind::FlatSeamOnPaintedPart
-        || myFailureObservation.kind == BevelFailureKind::SmoothEdge) {
+        || myFailureObservation.kind == BevelFailureKind::SmoothEdge
+        || myFailureObservation.kind == BevelFailureKind::NoSizeFits) {
         return myFailureObservation;
     }
     return BevelFailureObservation{myGeneration, BevelFailureKind::None};
