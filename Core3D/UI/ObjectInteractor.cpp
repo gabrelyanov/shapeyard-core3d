@@ -4509,12 +4509,11 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                 }
                 if (!myDoc->IsPresentationEditable(selected.presentation)) { why("selected-not-editable", selectedIndex); return false; }
                 if (!selected.shape.IsEqual(state.object.shape)) { why("selected-shape-differs", selectedIndex); return false; }
-                for (int row = 1; row <= 3; ++row) {
-                    for (int column = 1; column <= 4; ++column) {
-                        if (selected.transform.Value(row, column) != state.object.transform.Value(row, column)) {
-                            why("selected-transform-differs", selectedIndex); return false;
-                        }
-                    }
+                // Fix list A9: same tolerance as the member check below. After In a circle (rotated copies), Undo and
+                // Redo, a selected copy's drawn placement and its saved placement differ by rounding only, and the
+                // exact comparison refused Hide group with "Group unavailable".
+                if (TransformDiffers(selected.transform, state.object.transform)) {
+                    why("selected-transform-differs", selectedIndex); return false;
                 }
                 ledger.selectedObjects.push_back(state);
                 ++selectedIndex;
