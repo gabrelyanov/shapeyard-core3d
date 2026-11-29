@@ -3348,6 +3348,27 @@ namespace core3d {
 						// CTO 23 Nov 00:55 (3b): a solid part past Bevel's piece budget
 						// keeps Bevel offered, dimmed with the same reason as the
 						// edge limit.
+#ifdef DEBUG
+						{
+							Standard_Size aFull = 0, aFaces = 0, anEdges = 0;
+							std::vector<TopoDS_Shape> aPending{aShape};
+							while (!aPending.empty() && aFull < 1'000'000) {
+								const TopoDS_Shape aCurrent = aPending.back();
+								aPending.pop_back();
+								++aFull;
+								if (aCurrent.ShapeType() == TopAbs_FACE) ++aFaces;
+								if (aCurrent.ShapeType() == TopAbs_EDGE) ++anEdges;
+								for (TopoDS_Iterator aChild(aCurrent, Standard_True, Standard_True);
+									 aChild.More(); aChild.Next()) {
+									aPending.push_back(aChild.Value());
+								}
+							}
+							fprintf(stderr, "BEVEL_BUDGET too detailed: pieces=%zu (per part %zu, all %zu) faces=%zu edgeUses=%zu\n",
+								static_cast<size_t>(aFull), static_cast<size_t>(aPerSourceTopologyLimit),
+								static_cast<size_t>(anAggregateTopologyLimit), static_cast<size_t>(aFaces),
+								static_cast<size_t>(anEdges));
+						}
+#endif
 						if (theOverEdgeLimit != nullptr) {
 							*theOverEdgeLimit = Standard_True;
 						}
