@@ -5294,11 +5294,11 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
             _cleanViewBackgroundMethod = view->GradientBackground().BgGradientFillMethod();
             _cleanViewSavedBackground = YES;
         }
-        // Neutral mid-grey shown as 120 of 255 (#787878), proposed: between dark iron and white enamel
-        // so both keep their edge against it. The value is settled on the CTO's two pictures. This view's
-        // framebuffer takes OCCT's colour values as they are (run editor-20261129-164120-83792: sRGB 0.47
-        // was shown as 48), so the value is given as plain RGB 0.47.
-        const Quantity_Color grey(0.47, 0.47, 0.47, Quantity_TOC_RGB);
+        // Neutral mid-grey shown as 153 of 255 (#999999), the CTO's value (29 Nov 21:50): on 120 the app's
+        // default grey parts sat too close to the background; on 153 dark iron, the default grey, brass and
+        // white enamel all keep their edge against it. This view's framebuffer takes OCCT's colour values as
+        // they are (run editor-20261129-164120-83792: sRGB 0.47 was shown as 48), so the value is plain RGB 0.60.
+        const Quantity_Color grey(0.60, 0.60, 0.60, Quantity_TOC_RGB);
         view->SetBgGradientColors(grey, grey, Aspect_GradientFillMethod_None, Standard_False);
         view->SetBackgroundColor(grey);
         view->TriedronErase();
