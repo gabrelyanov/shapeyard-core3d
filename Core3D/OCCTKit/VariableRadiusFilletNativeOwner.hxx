@@ -271,6 +271,9 @@ struct Result final {
     // R13P-4: the whole document was drawn again to settle the fence; the
     // caller refreshes its selection and render state.
     bool settledByRedraw = false;
+    // Fix list A4 (29 Nov): the step of Apply that refused, in plain words
+    // ("" when it did not refuse), so a check can name it.
+    const char* refusedAt = "";
 };
 
 inline bool SameCapture(const Capture& first, const Capture& second) noexcept {
@@ -401,6 +404,7 @@ inline Result Apply(OcctDocument& document, Prepared& prepared,
     try {
         if (!prepared.context || !prepared.replay || cancelled.load()) {
             result.outcome = cancelled.load() ? Outcome::Cancelled : Outcome::Refused;
+            result.refusedAt = "not prepared";
             return result;
         }
         const Handle(TDocStd_Document) native = document.Document();
@@ -408,19 +412,30 @@ inline Result Apply(OcctDocument& document, Prepared& prepared,
         auto lease = prepared.context->beginCommandLease(
             prepared.context->openingFence(), prepared.viewportWidth,
             prepared.viewportHeight);
-        if (!lease || !lease->ownsOpenCommand()) return result;
+        if (!lease || !lease->ownsOpenCommand()) {
+            result.refusedAt = "command lease";
+            return result;
+        }
         SourceStage source(prepared);
         result.replayRefusal = document.StageDependentReplayPlan(
             *lease, *prepared.replay, source);
         Capture inside;
-        const bool staged = result.replayRefusal == dependent_replay::Refusal::None
-            && prepared.expected.valid()
-            && prepared.fault != FaultPoint::Readback
-            && document.ReadVariableRadiusFilletOwner(prepared.expected, inside)
-            && document.ReadDependentReplayPlan(*prepared.replay)
-                == dependent_replay::Refusal::None;
+        const char* stagedRefusal = "";
+        if (result.replayRefusal != dependent_replay::Refusal::None)
+            stagedRefusal = "stage";
+        else if (!prepared.expected.valid())
+            stagedRefusal = "expected owner";
+        else if (prepared.fault == FaultPoint::Readback)
+            stagedRefusal = "read-back fault";
+        else if (!document.ReadVariableRadiusFilletOwner(prepared.expected, inside))
+            stagedRefusal = "owner read-back";
+        else if (document.ReadDependentReplayPlan(*prepared.replay)
+                 != dependent_replay::Refusal::None)
+            stagedRefusal = "plan read-back";
+        const bool staged = stagedRefusal[0] == '\0';
         if (!staged || cancelled.load()) {
             const bool stopped = cancelled.load();
+            result.refusedAt = stopped ? "cancelled" : stagedRefusal;
             const bool aborted = lease->abort();
             Capture prior;
             const bool proved = aborted
