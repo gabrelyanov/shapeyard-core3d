@@ -7,6 +7,14 @@
 #include <BinMNaming_NamedShapeDriver.hxx>
 #include <BinMXCAFDoc_LocationDriver.hxx>
 #include <TDF_ChildIterator.hxx>
+#include <TopExp.hxx>
+#include <TopTools_IndexedMapOfShape.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
+#include <TopoDS.hxx>
+#include <cmath>
+#include <cstdio>
 #include <TDF_Data.hxx>
 #include <TNaming_Builder.hxx>
 #include <TNaming_Iterator.hxx>
@@ -26,6 +34,12 @@ Standard_Boolean Core3DValidateRetainedEdgeTreatmentDocumentForPrepare(
 // It never modifies the live TDF_Data: the private attributes below exist on
 // a separate TDF_Data solely for the duration of one synchronous SaveAs.
 namespace core3d::retained_edge_treatment::save_view {
+#if DEBUG
+// Check seams (SAVE-AFTER-FACE-PAINT 28 Nov 2026): how many owners took the live-shape fallback,
+// and a count of coming face matches to answer "no sure match" so a check can walk that route.
+inline std::size_t DebugFaceMatchFallbacks = 0;
+inline int DebugForcedFaceMatchFailures = 0;
+#endif
 inline constexpr std::size_t MaximumViewRecords = 256;
 inline constexpr std::size_t MaximumViewLabels = 4096;
 inline constexpr std::size_t MaximumNamingPairs = 4096;
@@ -113,6 +127,15 @@ struct Entry final {
     Handle(TNaming_NamedShape) sourceView;
     std::shared_ptr<const Payload> payload;
     TopoDS_Shape current;
+    // Single-face looks (a face colour's sub-shape labels under the owner) name faces of the live
+    // shape. The file carries the replayed shape, so each of them is written naming the replayed
+    // face in the same place (SAVE-AFTER-FACE-PAINT 28 Nov 2026).
+    struct FaceNaming final {
+        TDF_Label label;
+        Handle(TNaming_NamedShape) original;
+        Handle(TNaming_NamedShape) view;
+    };
+    std::vector<FaceNaming> faces;
 };
 
 inline bool SameShape(const TopoDS_Shape& first,
@@ -213,11 +236,27 @@ public:
             if (!ReadAllMixed(document, 0, records, recordsR2, refusal)
                 || records.size() > MaximumViewRecords) return {};
             auto view = std::shared_ptr<View>(new View(document));
-            for (const auto& record : records)
-                if (!view->Add(record)) return {};
+            for (const auto& record : records) {
+                bool fallback = false;
+                if (view->Add(record, fallback)) continue;
+                if (!fallback) return {};
+                // A painted face without a sure counterpart in the replay: this part is written
+                // from its LIVE shape, faces and looks as the person sees them, and the writer
+                // drops its stored edge treatment from the file (OcctDocument::save). Never a
+                // refused save for this (SAVE-AFTER-FACE-PAINT, CTO rule 2, 28 Nov 2026).
+                view->fallbacks_.push_back(record.label);
+#if DEBUG
+                ++DebugFaceMatchFallbacks;
+                std::fprintf(stderr, "SAVEFIX_FACE_MATCH_FALLBACK owner treatment written live, Bevel no longer editable after reopen\n");
+#endif
+            }
             return view->StillCurrent() ? view : std::shared_ptr<const View>();
         } catch (...) { return {}; }
     }
+
+    /// Treatment carrier labels whose owners are written live (no sure face match); the saver
+    /// removes their stored edge treatment from the written file.
+    const std::vector<TDF_Label>& FallbackCarriers() const noexcept { return fallbacks_; }
 
     bool Matches(const Handle(TDocStd_Document)& document) const noexcept {
         return !document.IsNull() && document == document_
@@ -242,6 +281,12 @@ public:
                     || ownerNaming != entry.ownerNaming || sourceNaming != entry.sourceNaming
                     || !SameShape(XCAFDoc_ShapeTool::GetShape(entry.owner), entry.current)
                     || !SameShape(TNaming_Tool::GetShape(sourceNaming), entry.current)) return false;
+                for (const auto& face : entry.faces) {
+                    Handle(TNaming_NamedShape) naming;
+                    if (face.label.IsNull() || face.label.Data() != data_
+                        || !face.label.FindAttribute(TNaming_NamedShape::GetID(), naming)
+                        || naming != face.original) return false;
+                }
                 Record live{entry.source, entry.owner, entry.payload,
                     TNaming_Tool::GetShape(sourceNaming)};
                 if (!live.IsCurrent(document_, entry.owner)) return false;
@@ -257,6 +302,8 @@ public:
         for (const auto& entry : entries_) {
             if (source == entry.ownerNaming) { output = entry.ownerView; return true; }
             if (source == entry.sourceNaming) { output = entry.sourceView; return true; }
+            for (const auto& face : entry.faces)
+                if (source == face.original) { output = face.view; return true; }
         }
         return false;
     }
@@ -273,7 +320,8 @@ private:
         return Populate(privateData_, original, current, replay, false, output);
     }
 
-    bool Add(const Record& record) noexcept {
+    bool Add(const Record& record, bool& fallback) noexcept {
+        fallback = false;
         try {
             if (record.owner.IsNull() || record.label.IsNull() || !record.value
                 || !record.IsCurrent(document_, record.owner)
@@ -320,8 +368,79 @@ private:
             if (!PrivateNaming(ownerNaming, record.current, replay, entry.ownerView)
                 || !PrivateNaming(sourceNaming, record.current, replay,
                     entry.sourceView)) return false;
+            if (!AddFaceNamings(record, replay, ownerNaming, sourceNaming, entry)) {
+                fallback = true; return false;
+            }
             entries_.push_back(std::move(entry));
             return true;
+        } catch (...) { return false; }
+    }
+
+    // SAVE-AFTER-FACE-PAINT (28 Nov 2026, build 17 withdrawn). A face colour on a part whose
+    // treatment is written replayed (a bevelled Case, for one) keeps its look on a sub-shape label
+    // naming a face of the LIVE shape. Written unchanged, that face is a face of no part in the
+    // file: the read-back check (ValidateVisualMaterials, "a local look on a face of an active
+    // part") refused the whole project, so every automatic save after the face colour failed and
+    // the person lost the colour and all later work. Each such label is written naming the
+    // replayed face at the same place in the part's face list. The replay was just proven to be the
+    // same geometry (EquivalentReplayGeometry); each pair is also checked face by face (surface
+    // kind, area, centre). A label naming something that is not a face of the live shape is left
+    // as it was (unchanged behaviour); a face without a sure counterpart refuses the view, as any
+    // other doubt does here.
+    bool AddFaceNamings(const Record& record, const TopoDS_Shape& replay,
+                        const Handle(TNaming_NamedShape)& ownerNaming,
+                        const Handle(TNaming_NamedShape)& sourceNaming,
+                        Entry& entry) noexcept {
+        try {
+            TopTools_IndexedMapOfShape liveFaces, replayFaces;
+            bool mapped = false;
+            std::size_t inspected = 0;
+            for (TDF_ChildIterator child(record.owner, Standard_False); child.More(); child.Next()) {
+                if (++inspected > MaximumViewLabels) return false;
+                const TDF_Label label = child.Value();
+                if (label.IsEqual(record.label)) continue;
+                Handle(TNaming_NamedShape) naming;
+                if (!label.FindAttribute(TNaming_NamedShape::GetID(), naming) || naming.IsNull()
+                    || naming == ownerNaming || naming == sourceNaming) continue;
+                const TopoDS_Shape shape = TNaming_Tool::GetShape(naming);
+                if (shape.IsNull() || shape.ShapeType() != TopAbs_FACE) continue;
+                if (!mapped) {
+                    TopExp::MapShapes(record.current, TopAbs_FACE, liveFaces);
+                    TopExp::MapShapes(replay, TopAbs_FACE, replayFaces);
+                    if (liveFaces.Extent() != replayFaces.Extent()) return false;
+                    mapped = true;
+                }
+                const Standard_Integer index = liveFaces.FindIndex(shape);
+                if (index == 0) continue;
+#if DEBUG
+                if (DebugForcedFaceMatchFailures > 0) { --DebugForcedFaceMatchFailures; return false; }
+#endif
+                const TopoDS_Shape& live = liveFaces.FindKey(index);
+                const TopoDS_Shape& counterpart = replayFaces.FindKey(index);
+                if (!SameFacePlace(live, counterpart)) return false;
+                TopoDS_Shape written = counterpart;
+                written.Orientation(shape.Orientation());
+                Handle(TNaming_NamedShape) view;
+                if (!PrivateNaming(naming, shape, written, view)) return false;
+                entry.faces.push_back({label, naming, view});
+            }
+            return true;
+        } catch (...) { return false; }
+    }
+
+    static bool SameFacePlace(const TopoDS_Shape& first, const TopoDS_Shape& second) noexcept {
+        try {
+            if (first.IsNull() || second.IsNull() || first.ShapeType() != TopAbs_FACE
+                || second.ShapeType() != TopAbs_FACE) return false;
+            const BRepAdaptor_Surface a(TopoDS::Face(first)), b(TopoDS::Face(second));
+            if (a.GetType() != b.GetType()) return false;
+            GProp_GProps pa, pb;
+            BRepGProp::SurfaceProperties(first, pa);
+            BRepGProp::SurfaceProperties(second, pb);
+            const double area = std::max(std::abs(pa.Mass()), std::abs(pb.Mass()));
+            if (!std::isfinite(area) || std::abs(pa.Mass() - pb.Mass()) > 1e-6 * std::max(1.0, area)) return false;
+            const double size = std::max(1.0, std::sqrt(area));
+            return pa.CentreOfMass().Distance(pb.CentreOfMass()) <= 1e-6 * size;
         } catch (...) { return false; }
     }
 
@@ -329,6 +448,7 @@ private:
     Handle(TDF_Data) data_;
     Handle(TDF_Data) privateData_;
     std::vector<Entry> entries_;
+    std::vector<TDF_Label> fallbacks_;
 };
 
 inline thread_local std::shared_ptr<const View> ActiveView;
