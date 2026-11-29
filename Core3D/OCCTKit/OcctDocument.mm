@@ -1825,7 +1825,7 @@ bool CaptureTreatmentCarrierBytesR2(const Handle(TDocStd_Document)& document, co
 // closed.
 bool CaptureNamedOwnerCompanionSide(const Handle(TDocStd_Document)& document, const TDF_Label& owner,
     std::vector<treatment_history::NamingState>& naming, std::vector<std::uint8_t>& ownerBytes,
-    bool& syetPresent, std::vector<std::uint8_t>& syetBytes) noexcept {
+    bool& syetPresent, std::vector<std::uint8_t>& syetBytes, bool admitSavedCut = false) noexcept {
     namespace vro = core3d::variable_radius_fillet::owner;
     syetPresent = false; syetBytes.clear(); ownerBytes.clear();
     // Fix list A4 (29 Nov): name the record that makes this owner refuse.
@@ -1846,7 +1846,10 @@ bool CaptureNamedOwnerCompanionSide(const Handle(TDocStd_Document)& document, co
         if (!profile.label.IsNull()) return says("a saved profile record");
         if (!enclosure.label.IsNull()) return says("a saved enclosure record");
         if (!loft.label.IsNull()) return says("a saved loft record");
-        if (core3d::retained_solid::HasRecord(owner)) return says("a retained solid record");
+        // Fix list A4: a Ramp that made the saved hole a fixed size admits
+        // that hole's record on its side before (and after one Undo).
+        if (!admitSavedCut && core3d::retained_solid::HasRecord(owner))
+            return says("a retained solid record");
         for (TDF_ChildIterator it(owner, Standard_False); it.More(); it.Next()) {
             Handle(TDF_Attribute) attribute;
             if (it.Value().FindAttribute(
@@ -27795,22 +27798,47 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
         companion->ownerEntry = ownerEntry.ToCString();
         companion->undoDepthBefore = myOcafDoc->GetAvailableUndos();
         companion->ownerShapeBefore = before.current;
+        // Fix list A4 (CTO 29 Nov 16:20, choice a): a part drilled by the Hole
+        // tool carries its saved hole (the record behind the hole's size
+        // handle). The Ramp makes that hole a fixed size inside this same
+        // command, so the Ramp applies and ONE Undo gives back the resizable
+        // hole. Only a saved cut the face tools may bake (Bevel and Shell take
+        // the same rule) is admitted; any other recipe still refuses.
+        const bool bakeSavedCut = core3d::retained_solid::HasRecord(ownerLabel);
+        if (bakeSavedCut && !CanBakeSavedCutForFaceEdit(ownerLabel)) {
+            refuse("a saved cut that cannot be made a fixed size");
+            return fail();
+        }
+        companion->bakedSavedCut = bakeSavedCut;
         if (!CaptureNamedOwnerCompanionSide(myOcafDoc, ownerLabel,
                 companion->before, companion->sourceBytesBefore,
-                companion->syetBefore, companion->syetBytesBefore)
+                companion->syetBefore, companion->syetBytesBefore, bakeSavedCut)
             || !CaptureTreatmentTransientFlags(
                 before.current, companion->flagsBefore)) {
             refuse("capturing the part's history before");
             return fail();
         }
         beforeCaptured = true;
+        OcctExactLabelReceipt source = before.exact;
+        if (bakeSavedCut) {
+            OcctExactLabelReceipt unchanged;
+            if (!ExactLeaseOwns(myOcafDoc, lease)
+                || !ReadExactFreeLabel(before.exact, unchanged)
+                || !PrepareBooleanResultForFaceEdit(ownerLabel)
+                || core3d::retained_solid::HasRecord(ownerLabel)
+                || !XCAFDoc_ShapeTool::GetShape(ownerLabel).IsEqual(before.current)
+                || !CaptureExactFreeLabel(ownerLabel, source)) {
+                refuse("making the saved hole a fixed size");
+                return fail();
+            }
+        }
         OcctPreparedLabelClone clone;
-        clone.source = before.exact;
+        clone.source = source;
         clone.detachedShape = candidate;
         clone.representation =
-            before.exact.visibility.object.object.resolvedRepresentation;
+            source.visibility.object.object.resolvedRepresentation;
         OcctExactLabelReceipt staged;
-        if (!StageReplaceExactFreeLabel(lease, before.exact, clone, staged, stager)) {
+        if (!StageReplaceExactFreeLabel(lease, source, clone, staged, stager)) {
             refuse("replacing the part's shape");
             return fail();
         }
@@ -32046,7 +32074,7 @@ Standard_Boolean OcctDocument::SettleTreatmentHistoryCompanionOnPrior() noexcept
         bool syetNow = false;
         if (!(companion.namedOwnerCarrier
                 ? CaptureNamedOwnerCompanionSide(myOcafDoc, companion.ownerLabel,
-                    now, sourceNow, syetNow, syetBytesNow)
+                    now, sourceNow, syetNow, syetBytesNow, companion.bakedSavedCut)
                 : CaptureTreatmentCompanionSide(myOcafDoc, companion.ownerLabel,
                     now, sourceNow, syetNow, syetBytesNow))
             || !SameTreatmentNamingSet(companion.before, now, false)
@@ -32509,7 +32537,7 @@ Standard_Boolean OcctDocument::ApplyTreatmentHistoryAfterHistoryChange(
         bool syetNow = false;
         if (!(companion->namedOwnerCarrier
                 ? CaptureNamedOwnerCompanionSide(myOcafDoc, companion->ownerLabel,
-                    now, sourceNow, syetNow, syetBytesNow)
+                    now, sourceNow, syetNow, syetBytesNow, companion->bakedSavedCut)
                 : CaptureTreatmentCompanionSide(myOcafDoc, companion->ownerLabel,
                     now, sourceNow, syetNow, syetBytesNow))
             || !SameTreatmentNamingSet(side, now, false)

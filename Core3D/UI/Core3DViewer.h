@@ -582,6 +582,8 @@ namespace core3d {
         gp_Pnt& worldPoint, gp_Dir& worldDirection) noexcept;
     //! True when the part is a Join, Cut or Overlap result keeping its originals.
     bool isBooleanResult(const std::string& entity) noexcept;
+    //! Fix list A4: the part keeps the saved hole Hole size resizes, of the kind a Ramp makes fixed.
+    bool hasResizableSavedHole(const std::string& entity) noexcept;
     //! The same point and direction in the part's own coordinates (document
     //! units, before its placement), for the saved-hole command.
     bool partLocalAnchor(const std::string& entity, const gp_Pnt& worldPoint,
