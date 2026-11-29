@@ -2,6 +2,7 @@
 
 #include "PlanarSweepDefinition.hxx"
 #include "EnclosurePersistence.hxx"
+#include "DocumentLengthUnit.hxx"
 #include <cstdint>
 #include <cstring>
 
@@ -119,7 +120,7 @@ struct Record {
             && owner.Data()==document->GetData() && label.Data()==document->GetData()
             && label.Father().IsEqual(owner) && !boundShape.IsNull()
             && boundShape.IsEqual(XCAFDoc_ShapeTool::GetShape(owner))
-            && XCAFDoc_DocumentTool::GetLengthUnit(document,unit)
+            && core3d::document_length_unit::Read(document,unit)   // millimetres when no unit is stored (5.34)
             && Bits(unit)==Bits(definition.dimensionMetersPerUnit);
     }
 };
@@ -183,7 +184,7 @@ inline bool Stage(const Handle(TDocStd_Document)& document,const TDF_Label& owne
             || !profile::Read(document,owner,p) || !p.label.IsNull()
             || !enclosure::Read(document,owner,e) || !e.label.IsNull()
             || !XCAFDoc_ShapeTool::IsSimpleShape(owner) || !XCAFDoc_ShapeTool::IsFree(owner)
-            || !XCAFDoc_DocumentTool::GetLengthUnit(document,unit) || Bits(unit)!=Bits(definition.dimensionMetersPerUnit)
+            || !core3d::document_length_unit::Read(document,unit) || Bits(unit)!=Bits(definition.dimensionMetersPerUnit)
             || (!previous.label.IsNull() && previous.identifier!=identifier)) return false;
         auto shape=XCAFDoc_ShapeTool::GetShape(owner);
         if (shape.IsNull() || shape.ShapeType()!=TopAbs_SOLID) return false;
