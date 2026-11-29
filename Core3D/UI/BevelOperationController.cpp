@@ -1944,6 +1944,38 @@ private:
                     if (!aSource.retainedInput
                         && !aCandidate.IsNull()
                         && !aCandidate.IsSame(aSource.shape)) {
+                        // Fix list A1 (29 Nov): a broken result at or below
+                        // the smallest size the HintLine names (0.1 mm) is
+                        // tried once at half the amount; broken there too =
+                        // no size fits, without the size search (on boolean's
+                        // joint that search outlived 40 s and held up every
+                        // Bevel after it).
+                        const Standard_Real aStep = theRequest.namedSizeStep;
+                        if (std::isfinite(aStep)
+                            && aStep > Precision::Confusion()
+                            && aDistance <= aStep + Precision::Confusion()) {
+                            const Standard_Real aHalf =
+                                SmallestNamedBevelProbe(aDistance, aStep);
+                            const Standard_Boolean aHalfRefused =
+                                !(aHalf > 0.0)
+                                || !PlainBevelBuildsAt(aSource, aHalf,
+                                    isChamfer, theRequest.cancellation,
+                                    aNodesBefore, aSolidsBefore,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids);
+                            if (wasCancelled()) {
+                                aResult.outcome =
+                                    BevelPreviewWorkerOutcome::Cancelled;
+                                aResult.failureKind = BevelFailureKind::None;
+                                aResult.results.clear();
+                                return aResult;
+                            }
+                            if (aHalfRefused) {
+                                aResult.failureKind =
+                                    BevelFailureKind::NoSizeFits;
+                                return aResult;
+                            }
+                        }
                         aResult.failureKind = ClassifyFailedPlainBevel(
                             aSource, aDistance, isChamfer,
                             theRequest.cancellation,
