@@ -5,6 +5,7 @@
 // Apply re-reads the complete composite/C1/unit/geometry fence, then owns one
 // OCAF command from marker acquisition through paired shape+recipe readback.
 #include "CompositeRecipeAttribute.hxx"
+#include "DocumentLengthUnit.hxx"
 #include "SpatialSweepGeomFillBuilder.hxx"
 #include "SpatialSweepRebuild.hxx"
 #include <BinTools.hxx>
@@ -225,8 +226,8 @@ inline CaptureResult Capture(const Handle(TDocStd_Document)& document,
             || feature.path.ownerState.canonicalDefinitionDigest != sourceDigest) {
             result.refusal = CaptureRefusal::BadFeature; return result;
         }
-        double unit = 0;
-        if (!XCAFDoc_DocumentTool::GetLengthUnit(document, unit)
+        double unit = 0;   // millimetres when no unit is stored (a project made by 5.34)
+        if (!core3d::document_length_unit::Read(document, unit)
             || !std::isfinite(unit) || unit <= 0
             || retained_solid::Bits(unit) != retained_solid::Bits(feature.dimensionMetersPerUnit)
             || definition.owner.document != source->original.document
