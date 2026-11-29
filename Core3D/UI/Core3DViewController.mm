@@ -29733,4 +29733,18 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
     return [GLController numberOfDisplayedShapes];
 }
 
+- (void)setCleanViewLook:(BOOL)cleanViewLook {
+    [GLController setCleanViewLook:cleanViewLook];
+}
+
+- (BOOL)cleanViewLook {
+    return GLController != nil && [GLController isCleanViewLook];
+}
+
+#ifdef DEBUG
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState {
+    return GLController != nil ? [GLController debugCleanViewState] : @{};
+}
+#endif
+
 @end
