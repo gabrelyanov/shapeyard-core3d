@@ -1,3 +1,4 @@
+extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov)
 #include <TDF_TagSource.hxx>
 #include "RetainedFilletCandidates.hxx"
 #include "SavedCutSourceEdit.hxx"
@@ -84,6 +85,7 @@ struct Cut475Scope {
 #include "RetainedEdgeTreatmentBuild.hxx"
 #include "RetainedEdgeTreatmentR2Build.hxx"
 #include "RetainedEdgeTreatmentSaveView.hxx"
+#include <TDF_Tool.hxx>
 #include "RetainedSolidAttribute.hxx"
 #include "CompositeRecipeAttribute.hxx"
 #include "AuthoredParameterNativeOwner.hxx"
@@ -9382,43 +9384,43 @@ Standard_Boolean ValidateGeometryDocument(
             || !([](const Handle(TDocStd_Document)& doc) {
                 OcctSavedGroupState groups; return ReadSavedGroups(doc, groups);
             })(document)) {
-            return Standard_False;
+            return Core3DDebugSaveRefuse("geo", __LINE__);
         }
         std::vector<core3d::profile::Record> profiles;
         std::vector<core3d::enclosure::Record> enclosures;
         std::vector<core3d::sweep_persistence::Record> sweeps;
         std::vector<core3d::loft_persistence::Record> lofts;
         std::vector<core3d::retained_solid::Record> retained;
-        if (!core3d::saved_features::Validate(document, profiles, enclosures, sweeps, lofts,&retained)) return Standard_False;
+        if (!core3d::saved_features::Validate(document, profiles, enclosures, sweeps, lofts,&retained)) return Core3DDebugSaveRefuse("geo", __LINE__);
         std::vector<core3d::loft_correspondence::persistence::Record> correspondences;
         if (!core3d::loft_correspondence::persistence::ReadAll(document, correspondences))
-            return Standard_False;
+            return Core3DDebugSaveRefuse("geo", __LINE__);
         TDF_LabelMap correspondenceLabels;
         for (const auto& record : correspondences)
-            if (!correspondenceLabels.Add(record.label)) return Standard_False;
+            if (!correspondenceLabels.Add(record.label)) return Core3DDebugSaveRefuse("geo", __LINE__);
         std::size_t retainedBytes=0;
         for(const auto& record:retained){
             if(!record.value||record.value->bytes.size()>core3d::composite_recipe::MaximumDocumentAggregateBytes-retainedBytes)
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             retainedBytes+=record.value->bytes.size();
         }
         std::vector<core3d::bounded_curve::Record> curves;
-        if(!core3d::bounded_curve::ReadAll(document,curves))return Standard_False;
+        if(!core3d::bounded_curve::ReadAll(document,curves))return Core3DDebugSaveRefuse("geo", __LINE__);
         std::size_t curveBytes=0;
         for(const auto& record:curves){
             if(!record.value
                 ||record.value->definitionBytes.size()
-                    >core3d::bounded_curve::MaximumDocumentAggregateBytes-curveBytes)return Standard_False;
+                    >core3d::bounded_curve::MaximumDocumentAggregateBytes-curveBytes)return Core3DDebugSaveRefuse("geo", __LINE__);
             curveBytes+=record.value->definitionBytes.size();
         }
         std::vector<core3d::text_relief::persistence::Record> textReliefs;
         if (!core3d::text_relief::persistence::ReadAll(document, textReliefs))
-            return Standard_False;
+            return Core3DDebugSaveRefuse("geo", __LINE__);
         std::vector<core3d::composite_recipe::Record> composites;
         if(!core3d::composite_recipe::ReadAll(document,composites,retainedBytes,
-            curveBytes,curves.size()))return Standard_False;
+            curveBytes,curves.size()))return Core3DDebugSaveRefuse("geo", __LINE__);
         for(const auto& record:composites){
-            if(!record.value||record.value->bytes.size()>core3d::composite_recipe::MaximumDocumentAggregateBytes-retainedBytes)return Standard_False;
+            if(!record.value||record.value->bytes.size()>core3d::composite_recipe::MaximumDocumentAggregateBytes-retainedBytes)return Core3DDebugSaveRefuse("geo", __LINE__);
             retainedBytes+=record.value->bytes.size();
         }
         // Complete mixed-arm treatment validation: exactly one payload arm per
@@ -9429,19 +9431,19 @@ Standard_Boolean ValidateGeometryDocument(
         std::vector<core3d::retained_edge_treatment::Record> treatments;
         std::vector<core3d::retained_edge_treatment::RecordR2> treatmentsR2;
         core3d::retained_edge_treatment::Refusal treatmentRefusal;
-        if(!core3d::retained_edge_treatment::ReadAllMixed(document,retainedBytes,treatments,treatmentsR2,treatmentRefusal))return Standard_False;
+        if(!core3d::retained_edge_treatment::ReadAllMixed(document,retainedBytes,treatments,treatmentsR2,treatmentRefusal))return Core3DDebugSaveRefuse("geo", __LINE__);
         TDF_LabelMap treatmentOwners;
         for(const auto& record:treatmentsR2){
-            if(!treatmentOwners.Add(record.owner))return Standard_False;
+            if(!treatmentOwners.Add(record.owner))return Core3DDebugSaveRefuse("geo", __LINE__);
             Handle(core3d::retained_edge_treatment::Attribute) carrier;
             if(!record.label.FindAttribute(core3d::retained_edge_treatment::AttributeID(),carrier)
-                ||!Core3DValidateRetainedEdgeTreatmentR2Carrier(record.label,carrier,treatmentRefusal))return Standard_False;
+                ||!Core3DValidateRetainedEdgeTreatmentR2Carrier(record.label,carrier,treatmentRefusal))return Core3DDebugSaveRefuse("geo", __LINE__);
         }
         if(!Core3DValidateAmbientR2(document,treatmentsR2,treatmentRefusal,route))
-            return Standard_False;
+            return Core3DDebugSaveRefuse("geo", __LINE__);
         TDF_LabelMap retainedOwners;
-        for(const auto& record:retained)if(!retainedOwners.Add(record.owner))return Standard_False;
-        for(const auto& record:composites)if(retainedOwners.Contains(record.owner))return Standard_False;
+        for(const auto& record:retained)if(!retainedOwners.Add(record.owner))return Core3DDebugSaveRefuse("geo", __LINE__);
+        for(const auto& record:composites)if(retainedOwners.Contains(record.owner))return Core3DDebugSaveRefuse("geo", __LINE__);
         const TDF_Label aRoot = document->GetData()->Root();
         Handle(TDataStd_Integer) aRootMarker;
         Handle(TNaming_NamedShape) aRootShape;
@@ -9449,7 +9451,7 @@ Standard_Boolean ValidateGeometryDocument(
                 GeometryRepresentationAttributeID(), aRootMarker)
             || aRoot.FindAttribute(
                 TNaming_NamedShape::GetID(), aRootShape)) {
-            return Standard_False;
+            return Core3DDebugSaveRefuse("geo", __LINE__);
         }
 
         if (!XCAFDoc_DocumentTool::CheckShapeTool(document->Main())) {
@@ -9457,7 +9459,7 @@ Standard_Boolean ValidateGeometryDocument(
             for (TDF_ChildIterator aLabel(aRoot, Standard_True);
                  aLabel.More(); aLabel.Next()) {
                 if (++aLabelCount > kMaximumGeometryDocumentLabels) {
-                    return Standard_False;
+                    return Core3DDebugSaveRefuse("geo", __LINE__);
                 }
                 Handle(TDataStd_Integer) aMarker;
                 Handle(TNaming_NamedShape) aNamedShape;
@@ -9466,7 +9468,7 @@ Standard_Boolean ValidateGeometryDocument(
                     || aLabel.Value().FindAttribute(
                         TNaming_NamedShape::GetID(), aNamedShape)
                     || HasMeshRegionPartitionSchemaAttribute(aLabel.Value())) {
-                    return Standard_False;
+                    return Core3DDebugSaveRefuse("geo", __LINE__);
                 }
             }
             if (output != nullptr) {
@@ -9480,14 +9482,14 @@ Standard_Boolean ValidateGeometryDocument(
         const Handle(XCAFDoc_ShapeTool) aShapeTool =
             XCAFDoc_DocumentTool::ShapeTool(document->Main());
         if (aShapeTool.IsNull()) {
-            return Standard_False;
+            return Core3DDebugSaveRefuse("geo", __LINE__);
         }
         TDF_LabelSequence anAllTopLevelLabels;
         aShapeTool->GetShapes(anAllTopLevelLabels);
         if (static_cast<Standard_Size>(
                 anAllTopLevelLabels.Length())
             > kMaximumGeometryDocumentLabels) {
-            return Standard_False;
+            return Core3DDebugSaveRefuse("geo", __LINE__);
         }
         TDF_LabelMap anAllTopLevelLabelSet;
         for (Standard_Integer anIndex = 1;
@@ -9501,14 +9503,14 @@ Standard_Boolean ValidateGeometryDocument(
                 || XCAFDoc_ShapeTool::IsComponent(aLabel)
                 || XCAFDoc_ShapeTool::IsSubShape(aLabel)
                 || !anAllTopLevelLabelSet.Add(aLabel)) {
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
         }
         TDF_LabelSequence aFreeRootLabels;
         aShapeTool->GetFreeShapes(aFreeRootLabels);
         if (static_cast<Standard_Size>(aFreeRootLabels.Length())
             > kMaximumGeometryDocumentLabels) {
-            return Standard_False;
+            return Core3DDebugSaveRefuse("geo", __LINE__);
         }
 
         struct AssemblyFrame {
@@ -9525,13 +9527,13 @@ Standard_Boolean ValidateGeometryDocument(
         for (const auto& profile : profiles) {
             if (!profile.boundShape.IsEqual(XCAFDoc_ShapeTool::GetShape(profile.label.Father()))
                 && ClassifyDefinitionGeometry(profile.boundShape, &aBudget) != DefinitionGeometryClass::BRep)
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
         }
 
         for (const auto& enclosure : enclosures) {
             if (!enclosure.boundShape.IsEqual(XCAFDoc_ShapeTool::GetShape(enclosure.label.Father()))
                 && ClassifyDefinitionGeometry(enclosure.boundShape, &aBudget) != DefinitionGeometryClass::BRep)
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
         }
 
         // Charge EACH retained reference just as each current definition is
@@ -9539,14 +9541,14 @@ Standard_Boolean ValidateGeometryDocument(
         for(const auto& record:retained){
             const auto& base=record.value->base;
             if(ClassifyDefinitionGeometry(base,&aBudget)!=DefinitionGeometryClass::BRep
-                ||!BRepCheck_Analyzer(base,Standard_True).IsValid())return Standard_False;
+                ||!BRepCheck_Analyzer(base,Standard_True).IsValid())return Core3DDebugSaveRefuse("geo", __LINE__);
             unsigned shells=0;for(TopExp_Explorer shell(base,TopAbs_SHELL);shell.More();shell.Next()){
-                ++shells;if(!BRep_Tool::IsClosed(shell.Current()))return Standard_False;
+                ++shells;if(!BRep_Tool::IsClosed(shell.Current()))return Core3DDebugSaveRefuse("geo", __LINE__);
             }
-            if(!shells)return Standard_False;
+            if(!shells)return Core3DDebugSaveRefuse("geo", __LINE__);
             BRepClass3d_SolidClassifier classifier(base);classifier.PerformInfinitePoint(Precision::Confusion());
             GProp_GProps volume;BRepGProp::VolumeProperties(base,volume,Standard_True,Standard_False,Standard_False);
-            if(classifier.State()!=TopAbs_OUT||!std::isfinite(volume.Mass())||volume.Mass()<=0)return Standard_False;
+            if(classifier.State()!=TopAbs_OUT||!std::isfinite(volume.Mass())||volume.Mass()<=0)return Core3DDebugSaveRefuse("geo", __LINE__);
         }
 
         // Charge every retained composite source independently. The visible
@@ -9644,13 +9646,13 @@ Standard_Boolean ValidateGeometryDocument(
         for(const auto& record:composites){
             if(core3d::composite_recipe::ValidSpatialSweepEnvelope(
                     record.value->definition)){
-                if(!validSpatialSweepWire(record))return Standard_False;
+                if(!validSpatialSweepWire(record))return Core3DDebugSaveRefuse("geo", __LINE__);
                 continue;
             }
             if(record.value->definition.schemaVersion<3){
                 // Frozen v1/v2 domain: retain the exact historic closed-solid gate.
                 for(const auto& source:record.value->sourceShapes)
-                    if(!validCompositeSolid(source))return Standard_False;
+                    if(!validCompositeSolid(source))return Core3DDebugSaveRefuse("geo", __LINE__);
                 continue;
             }
             for(const auto& node:record.value->definition.nodes){
@@ -9659,13 +9661,13 @@ Standard_Boolean ValidateGeometryDocument(
                 core3d::composite_recipe::SourceShapeKind expected=core3d::composite_recipe::SourceShapeKind::Unknown;
                 if(sourceNode->shapeSlot>=record.value->sourceShapes.size()
                     ||!core3d::composite_recipe::ExpectedShapeKind(
-                        record.value->definition,sourceNode->recipe,expected))return Standard_False;
+                        record.value->definition,sourceNode->recipe,expected))return Core3DDebugSaveRefuse("geo", __LINE__);
                 const TopoDS_Shape& source=record.value->sourceShapes[sourceNode->shapeSlot];
                 // P1 installs only the legacy solid source descriptors. Future
                 // face/wire descriptors must add their independent proof here;
                 // they cannot inherit positive-volume solid admission.
                 if(expected!=core3d::composite_recipe::SourceShapeKind::Solid
-                    ||!validCompositeSolid(source))return Standard_False;
+                    ||!validCompositeSolid(source))return Core3DDebugSaveRefuse("geo", __LINE__);
             }
             const auto& definition = record.value->definition;
             const bool hasOriginals = std::any_of(definition.nodes.begin(), definition.nodes.end(),
@@ -9676,7 +9678,7 @@ Standard_Boolean ValidateGeometryDocument(
                             || feature->codecVersion == core3d::composite_recipe::PartBooleanResultSetFeatureCodec);
                 });
             if (hasOriginals && !core3d::part_boolean::owner::ValidateOriginalsRecord(document, record))
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             const bool isPlainProfileCut = definition.schemaVersion
                 == core3d::plain_profile_cut::GraphVersion
                 || std::any_of(definition.nodes.begin(), definition.nodes.end(),
@@ -9689,7 +9691,7 @@ Standard_Boolean ValidateGeometryDocument(
             if (isPlainProfileCut && !RebuildAndValidatePlainProfileCut(
                     document, record, aPlainProfileCutTopologyVisits,
                     Standard_True)) {
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
         }
 
@@ -9707,7 +9709,7 @@ Standard_Boolean ValidateGeometryDocument(
                 || !anAllTopLevelLabelSet.Contains(aRootLabel)
                 || XCAFDoc_ShapeTool::IsComponent(aRootLabel)
                 || XCAFDoc_ShapeTool::IsSubShape(aRootLabel)) {
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
             // Depth is path-relative. Revisit shared DAG nodes through every
             // occurrence branch so a shallow first path cannot memoize away
@@ -9722,7 +9724,7 @@ Standard_Boolean ValidateGeometryDocument(
                 const TDF_Label& aLabel = aFrame.label;
                 if (aLabel.IsNull()
                     || aLabel.Data() != document->GetData()) {
-                    return Standard_False;
+                    return Core3DDebugSaveRefuse("geo", __LINE__);
                 }
                 if (aFrame.leaving) {
                     anActivePathForRoot.Remove(aLabel);
@@ -9734,14 +9736,14 @@ Standard_Boolean ValidateGeometryDocument(
                     || anAggregateGraphVisitCount
                         >= kMaximumGeometryDocumentLabels
                     || !aShapeTool->IsShape(aLabel)) {
-                    return Standard_False;
+                    return Core3DDebugSaveRefuse("geo", __LINE__);
                 }
                 anActivePathForRoot.Add(aLabel);
                 ++anAggregateGraphVisitCount;
                 if (aStack.size()
                     >= static_cast<std::size_t>(
                         kMaximumGeometryDocumentLabels)) {
-                    return Standard_False;
+                    return Core3DDebugSaveRefuse("geo", __LINE__);
                 }
                 aStack.push_back({
                     aLabel, aFrame.depth, true});
@@ -9758,7 +9760,7 @@ Standard_Boolean ValidateGeometryDocument(
                         || aStack.size()
                             >= static_cast<std::size_t>(
                                 kMaximumGeometryDocumentLabels)) {
-                        return Standard_False;
+                        return Core3DDebugSaveRefuse("geo", __LINE__);
                     }
                     aStack.push_back({
                         aReferredLabel, aFrame.depth + 1U, false});
@@ -9773,7 +9775,7 @@ Standard_Boolean ValidateGeometryDocument(
                                aComponents.Length())
                             > kMaximumGeometryDocumentLabels
                         || aFrame.depth >= kMaximumTopologyDepth) {
-                        return Standard_False;
+                        return Core3DDebugSaveRefuse("geo", __LINE__);
                     }
                     for (Standard_Integer aComponentIndex = 1;
                          aComponentIndex <= aComponents.Length();
@@ -9788,7 +9790,7 @@ Standard_Boolean ValidateGeometryDocument(
                             || aStack.size()
                                 >= static_cast<std::size_t>(
                                     kMaximumGeometryDocumentLabels)) {
-                            return Standard_False;
+                            return Core3DDebugSaveRefuse("geo", __LINE__);
                         }
                         aStack.push_back({
                             aComponent,
@@ -9799,14 +9801,14 @@ Standard_Boolean ValidateGeometryDocument(
                 }
                 if (!IsGeometryDefinitionLabel(
                         document, aShapeTool, aLabel)) {
-                    return Standard_False;
+                    return Core3DDebugSaveRefuse("geo", __LINE__);
                 }
                 // This path-relative traversal reaches one resolved leaf per
                 // occurrence, including repeated references to a shared
                 // definition. Geometry itself remains classified once below.
 				if (aLeafOccurrenceCount
 						>= core3d::limits::kMaximumLeafPresentations) {
-					return Standard_False;
+					return Core3DDebugSaveRefuse("geo", __LINE__);
 				}
                 ++aLeafOccurrenceCount;
                 if (!aDefinitionLabels.Contains(aLabel)) {
@@ -9816,13 +9818,13 @@ Standard_Boolean ValidateGeometryDocument(
                         || ValidatedGeometryRepresentation(
                                document, aShapeTool, aLabel, &aBudget)
                             == OcctGeometryRepresentation::Invalid) {
-                        return Standard_False;
+                        return Core3DDebugSaveRefuse("geo", __LINE__);
                     }
                     ++aDefinitionCount;
                 }
             }
             if (!anActivePathForRoot.IsEmpty()) {
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
         }
 
@@ -9840,7 +9842,7 @@ Standard_Boolean ValidateGeometryDocument(
 		for (; anOccurrenceExplorer.More(); anOccurrenceExplorer.Next()) {
 			if (aResolvedReferenceOccurrenceCount
 					>= core3d::limits::kMaximumLeafPresentations) {
-				return Standard_False;
+				return Core3DDebugSaveRefuse("geo", __LINE__);
 			}
 			const XCAFPrs_DocumentNode& aNode =
 				anOccurrenceExplorer.Current();
@@ -9855,12 +9857,12 @@ Standard_Boolean ValidateGeometryDocument(
 					aDefinitionLabel,
 					aNode.Location,
 					aResolvedReferenceAxis)) {
-				return Standard_False;
+				return Core3DDebugSaveRefuse("geo", __LINE__);
 			}
 			++aResolvedReferenceOccurrenceCount;
 		}
 		if (aResolvedReferenceOccurrenceCount != aLeafOccurrenceCount) {
-			return Standard_False;
+			return Core3DDebugSaveRefuse("geo", __LINE__);
 		}
         for (TDF_MapIteratorOfLabelMap aTopLevel(
                  anAllTopLevelLabelSet);
@@ -9870,7 +9872,7 @@ Standard_Boolean ValidateGeometryDocument(
                 // root. This rejects rootless assembly cycles and orphaned
                 // reference islands even if their individual labels look
                 // structurally plausible.
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
         }
 
@@ -9886,7 +9888,7 @@ Standard_Boolean ValidateGeometryDocument(
             }
             if (static_cast<Standard_Size>(aSubshapes.Length())
                 > kMaximumGeometryDocumentLabels) {
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
             for (Standard_Integer aSubshapeIndex = 1;
                  aSubshapeIndex <= aSubshapes.Length();
@@ -9897,13 +9899,13 @@ Standard_Boolean ValidateGeometryDocument(
                     || aSubshape.Data() != document->GetData()
                     || !aShapeTool->IsShape(aSubshape)
                     || !XCAFDoc_ShapeTool::IsSubShape(aSubshape)) {
-                    return Standard_False;
+                    return Core3DDebugSaveRefuse("geo", __LINE__);
                 }
                 if (!aValidatedSubshapeLabels.Contains(aSubshape)) {
                     if (aSubshapeLabelCount
                             >= kMaximumGeometryDocumentLabels
                         || !aValidatedSubshapeLabels.Add(aSubshape)) {
-                        return Standard_False;
+                        return Core3DDebugSaveRefuse("geo", __LINE__);
                     }
                     ++aSubshapeLabelCount;
                 }
@@ -9915,14 +9917,14 @@ Standard_Boolean ValidateGeometryDocument(
         for (TDF_ChildIterator aLabel(aRoot, Standard_True);
              aLabel.More(); aLabel.Next()) {
             if (++aLabelCount > kMaximumGeometryDocumentLabels) {
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
             Handle(TDataStd_Integer) aMarker;
             Handle(TNaming_NamedShape) aNamedShape;
             if (aLabel.Value().FindAttribute(
                     GeometryRepresentationAttributeID(), aMarker)
                 && !aDefinitionLabels.Contains(aLabel.Value())) {
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
             if (aLabel.Value().FindAttribute(
                     TNaming_NamedShape::GetID(), aNamedShape)
@@ -9930,7 +9932,7 @@ Standard_Boolean ValidateGeometryDocument(
                 && !aValidatedSubshapeLabels.Contains(
                     aLabel.Value())
                 && !correspondenceLabels.Contains(aLabel.Value())) {
-                return Standard_False;
+                return Core3DDebugSaveRefuse("geo", __LINE__);
             }
             if (HasMeshRegionPartitionSchemaAttribute(aLabel.Value())) {
                 Handle(TDF_Attribute) marker;
@@ -9942,7 +9944,7 @@ Standard_Boolean ValidateGeometryDocument(
                     || ReadMeshRegionPartitionRecord(document, definition, encoded)
                         != MeshRegionPartitionReadState::Valid
                     || encoded.size() > kMaximumMeshRegionPartitionDocumentBytes - partitionBytes) {
-                    return Standard_False;
+                    return Core3DDebugSaveRefuse("geo", __LINE__);
                 }
                 partitionBytes += encoded.size();
             }
@@ -9960,7 +9962,7 @@ Standard_Boolean ValidateGeometryDocument(
         }
         return Standard_True;
     } catch (...) {
-        return Standard_False;
+        return Core3DDebugSaveRefuse("geo", __LINE__);
     }
 }
 
@@ -12774,6 +12776,23 @@ core3d::authored_parameter::PairCaptureReply OcctDocument::CaptureBooleanSources
     using namespace core3d::authored_parameter;
     try {
         if (![NSThread isMainThread]) return PairCaptureRefused(PairRefusal::WrongThread);
+        // A project made by 5.34 or earlier stores no length unit (5.34 never wrote one, and
+        // opening or saving it here adds none). No opening context can be made for such a
+        // document (Core3DViewer::recaptureNativeOpeningFence needs the unit), so the caller
+        // passes none and the answer below was "foreign document", which the editor takes as a
+        // failure: every Join of two parts of one colour in an old project said "Couldn't join
+        // these parts" (build 14 blocker, 27 Nov 2026). The Boolean that keeps its two parts
+        // cannot be saved in such a project; say so in the word the editor already acts on,
+        // "unsupported", as CaptureToolInput answers for the same parts: the editor then makes
+        // the plain Join or Overlap, the one it makes for parts of different colours.
+        if (!myOcafDoc.IsNull() && !target.IsNull() && !tool.IsNull()
+            && target.Data() == myOcafDoc->GetData() && tool.Data() == myOcafDoc->GetData()) {
+            Standard_Real storedUnit = 0;
+            if (!XCAFDoc_DocumentTool::GetLengthUnit(myOcafDoc, storedUnit)) {
+                BooleanCaptureDebugRefusal(0, "document-stores-no-length-unit");
+                return PairCaptureRefused(PairRefusal::UnsupportedSource);
+            }
+        }
         if (myOcafDoc.IsNull() || !context || target.IsNull() || tool.IsNull()
             || target.Data() != myOcafDoc->GetData() || tool.Data() != myOcafDoc->GetData()
             || context->openingFence().document() != myOcafDoc
@@ -32939,6 +32958,52 @@ const bool OcctDocument::canRedo() const {
 		&& myOcafDoc->GetAvailableRedos() > 0;
 }
 
+namespace {
+// Opens the file just written in a private application, removes the stored edge treatment of each
+// named carrier label, and writes it again in place. Main thread, inside save(); the open project
+// is never touched.
+bool DropTreatmentsFromWrittenFile(const std::string& stem, const std::string& savedPath,
+                                   const std::vector<TDF_Label>& carriers) noexcept {
+    Handle(TDocStd_Application) application;
+    Handle(TDocStd_Document) copy;
+    struct Close final {
+        Handle(TDocStd_Application)& app; Handle(TDocStd_Document)& doc;
+        ~Close() { try { if (!app.IsNull() && !doc.IsNull()) app->Close(doc); } catch (...) {} }
+    } close{application, copy};
+    try {
+        OCC_CATCH_SIGNALS
+        std::vector<TCollection_AsciiString> entries;
+        for (const auto& carrier : carriers) {
+            if (carrier.IsNull()) return false;
+            TCollection_AsciiString entry;
+            TDF_Tool::Entry(carrier, entry);
+            entries.push_back(entry);
+        }
+        core3d::retained_edge_treatment::save_view::ValidationSession session;
+        core3d::retained_edge_treatment::save_view::Scope readScope({}, &session);
+        application = new TDocStd_Application();
+        Core3DDefineSafeBinXCAFFormat(application);
+        Core3DBeginSafeBinaryRead();
+        const PCDM_ReaderStatus status = application->Open(
+            TCollection_ExtendedString(savedPath.c_str(), Standard_True), copy);
+        if (Core3DSafeBinaryReadWasRejected() || status != PCDM_RS_OK || copy.IsNull()) return false;
+        for (const auto& entry : entries) {
+            TDF_Label label;
+            TDF_Tool::Label(copy->GetData(), entry, label, Standard_False);
+            if (label.IsNull()) return false;
+            if (!label.ForgetAttribute(core3d::retained_edge_treatment::AttributeID())) return false;
+        }
+        // Any other bevelled part that matched is written replayed again, as in the first write.
+        const auto view = core3d::retained_edge_treatment::save_view::View::Build(copy);
+        if (!view || !view->FallbackCarriers().empty()) return false;
+        core3d::retained_edge_treatment::save_view::Scope writeScope(view);
+        if (application->SaveAs(copy, TCollection_ExtendedString(stem.c_str(), Standard_True)) != PCDM_SS_OK)
+            return false;
+        return true;
+    } catch (...) { return false; }
+}
+} // namespace
+
 std::string OcctDocument::save(const std::string& path) {
     return save(path, Message_ProgressRange());
 }
@@ -32950,13 +33015,14 @@ std::string OcctDocument::save(
     core3d::retained_edge_treatment::save_view::Scope validationScope(
         {}, &validationSession);
     Standard_Size frameBytes = 0;
-    if (NativeBooleanOwnerBlocksOtherWork() || myOcafDoc.IsNull() || myOcafDoc->HasOpenCommand()
-        || !ValidateGeometryRepresentations()
-        || !ValidateLayerGraphRoles(myOcafDoc)
-        || !Core3DValidateFaceImageDocument(myOcafDoc)
-        || !Core3DValidatePaintedAtlasBakeDocument(myOcafDoc)
-        || !ValidateAttachmentRigDocument(myOcafDoc)
-        || !Core3DValidateOwnedFrameUsage(myOcafDoc,frameBytes)) {
+    if ((NativeBooleanOwnerBlocksOtherWork() && !Core3DDebugSaveRefuse("save-boolean-owner", __LINE__))
+        || ((myOcafDoc.IsNull() || myOcafDoc->HasOpenCommand()) && !Core3DDebugSaveRefuse("save-open-command", __LINE__))
+        || (!ValidateGeometryRepresentations() && !Core3DDebugSaveRefuse("save-geo", __LINE__))
+        || (!ValidateLayerGraphRoles(myOcafDoc) && !Core3DDebugSaveRefuse("save-layers", __LINE__))
+        || (!Core3DValidateFaceImageDocument(myOcafDoc) && !Core3DDebugSaveRefuse("save-face-image", __LINE__))
+        || (!Core3DValidatePaintedAtlasBakeDocument(myOcafDoc) && !Core3DDebugSaveRefuse("save-atlas", __LINE__))
+        || (!ValidateAttachmentRigDocument(myOcafDoc) && !Core3DDebugSaveRefuse("save-rig", __LINE__))
+        || (!Core3DValidateOwnedFrameUsage(myOcafDoc,frameBytes) && !Core3DDebugSaveRefuse("save-frames", __LINE__))) {
         return {};
     }
 
@@ -32972,7 +33038,7 @@ std::string OcctDocument::save(
         // failure drops it without touching OCAF state or command history.
         const auto treatmentSaveView =
             core3d::retained_edge_treatment::save_view::View::Build(myOcafDoc);
-        if (!treatmentSaveView) return {};
+        if (!treatmentSaveView) { (void)Core3DDebugSaveRefuse("save-view", __LINE__); return {}; }
         core3d::retained_edge_treatment::save_view::Scope treatmentSaveScope(
             treatmentSaveView);
 #if DEBUG
@@ -32990,6 +33056,7 @@ std::string OcctDocument::save(
         PCDM_StoreStatus status = app->SaveAs(
             myOcafDoc, path.c_str(), progress); // ".cbf"
         if (status != PCDM_SS_OK) {
+            (void)Core3DDebugSaveRefuse("save-saveas", int(status));
             std::cout << "Save CBF failed with status " << status << std::endl;
             return {};
         }
@@ -32997,6 +33064,16 @@ std::string OcctDocument::save(
         const std::string savedPath = path + (myOcafDoc->StorageFormat().IsEqual(aBinXCAFFormat)
             ? ".xbf"
             : ".cbf");
+        // SAVE-AFTER-FACE-PAINT (CTO rule 2, 28 Nov 2026): a part whose painted faces had no sure
+        // counterpart in its replay was written from its live shape; its stored edge treatment is
+        // now taken out of the written file (never out of the open project), so the file holds the
+        // geometry and the looks the person sees and reopens as a plain part (its Bevel no longer
+        // editable). The read-back check after this save still runs on the result.
+        if (!treatmentSaveView->FallbackCarriers().empty()
+            && !DropTreatmentsFromWrittenFile(path, savedPath, treatmentSaveView->FallbackCarriers())) {
+            (void)Core3DDebugSaveRefuse("save-fallback-patch", __LINE__);
+            return {};
+        }
 #if DEBUG
         // D253 bounded byte observation, diagnostics only: retain the exact
         // small saved file so the supervisor can attribute the Undo/baseline
@@ -33058,6 +33135,7 @@ std::string OcctDocument::save(
 #endif
         return savedPath;
     } catch (const Standard_Failure& failure) {
+        (void)Core3DDebugSaveRefuse("save-throw", __LINE__);
         std::cout << "Save CBF failure: " << failure.GetMessageString() << std::endl;
         return {};
     }
@@ -46909,3 +46987,49 @@ std::map<std::string, std::string> OcctDebugPartDigests(const OcctDocument& owne
 
 // File-scope export of the byte-drift diagnostic (the reader lives in an unnamed namespace).
 std::string OcctDebugNamedShapeReadSummary() noexcept { return DebugNamedShapeReadSummaryImpl(); }
+
+
+// DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov 2026): the last few places a save or
+// its read-back check refused, newest last, so a check can name the refusing clause. Release
+// builds record nothing.
+#if DEBUG
+static std::string gCore3DDebugSaveRefusals;
+#endif
+extern "C" bool Core3DDebugSaveRefuse(const char* where, int line) {
+#if DEBUG
+    try {
+        gCore3DDebugSaveRefusals += std::string(where ? where : "?") + ":" + std::to_string(line) + " ";
+        if (gCore3DDebugSaveRefusals.size() > 400)
+            gCore3DDebugSaveRefusals.erase(0, gCore3DDebugSaveRefusals.size() - 400);
+    } catch (...) {}
+#else
+    (void)where; (void)line;
+#endif
+    return false;
+}
+extern "C" const char* Core3DDebugLastSaveRefusals() {
+#if DEBUG
+    return gCore3DDebugSaveRefusals.c_str();
+#else
+    return "";
+#endif
+}
+extern "C" std::size_t Core3DDebugSaveFaceMatchFallbacks() {
+#if DEBUG
+    return core3d::retained_edge_treatment::save_view::DebugFaceMatchFallbacks;
+#else
+    return 0;
+#endif
+}
+extern "C" void Core3DDebugForceSaveFaceMatchFailures(int count) {
+#if DEBUG
+    core3d::retained_edge_treatment::save_view::DebugForcedFaceMatchFailures = count;
+#else
+    (void)count;
+#endif
+}
+extern "C" void Core3DDebugClearSaveRefusals() {
+#if DEBUG
+    gCore3DDebugSaveRefusals.clear();
+#endif
+}

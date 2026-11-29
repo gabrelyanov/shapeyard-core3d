@@ -1,3 +1,4 @@
+extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov)
 // Copyright (c) 2017 OPEN CASCADE SAS
 //
 // This file is part of the examples of the Open CASCADE Technology software library.
@@ -7633,10 +7634,12 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
                 if (inconclusive != nullptr) *inconclusive = YES;
             } else {
                 cbfFilePath = _viewer->getDocument()->save(fn);
+                if (cbfFilePath.empty()) (void)Core3DDebugSaveRefuse("write-save-empty", __LINE__);
             }
             if (!cbfFilePath.empty()) {
                 const AssetImportResult validation = _viewer->ValidateCbf(cbfFilePath);
                 if (validation != AssetImportResult::Success) {
+                    (void)Core3DDebugSaveRefuse("write-validate", static_cast<int>(validation));
                     NSLog(@"CBF validation failed after save: %d at %@",
                           static_cast<int>(validation),
                           [NSString stringForStdString:cbfFilePath]);
