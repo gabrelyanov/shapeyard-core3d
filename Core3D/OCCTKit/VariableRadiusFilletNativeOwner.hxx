@@ -38,6 +38,13 @@ enum class FaultPoint : std::uint8_t {
 
 enum class EditIntent : std::uint8_t { Ordinary = 0, ReverseDirection };
 
+//! Fix list A4 (29 Nov): the check inside OcctDocument's staging of a Ramp
+//! that last said no, in plain words ("" when it staged). Main thread only.
+inline std::string& LastStageRefusal() noexcept {
+    static std::string step;
+    return step;
+}
+
 struct Capture final {
     OcctExactLabelReceipt exact;
     bool present = false;
@@ -390,7 +397,10 @@ public:
     explicit SourceStage(Prepared& prepared) noexcept : prepared_(prepared) {}
     bool stage(OcctDocument& owner,
                native_opening::CommandLease& lease) noexcept override {
-        if (prepared_.fault == FaultPoint::Stage) return false;
+        if (prepared_.fault == FaultPoint::Stage) {
+            LastStageRefusal() = "source stage: fault point";
+            return false;
+        }
         return owner.StageVariableRadiusFilletOwner(lease, prepared_.before,
             prepared_.candidate, prepared_.ownerBytes, prepared_.expected);
     }
@@ -417,12 +427,14 @@ inline Result Apply(OcctDocument& document, Prepared& prepared,
             return result;
         }
         SourceStage source(prepared);
+        LastStageRefusal().clear();
         result.replayRefusal = document.StageDependentReplayPlan(
             *lease, *prepared.replay, source);
         Capture inside;
         const char* stagedRefusal = "";
         if (result.replayRefusal != dependent_replay::Refusal::None)
-            stagedRefusal = "stage";
+            stagedRefusal = LastStageRefusal().empty()
+                ? "stage" : LastStageRefusal().c_str();
         else if (!prepared.expected.valid())
             stagedRefusal = "expected owner";
         else if (prepared.fault == FaultPoint::Readback)

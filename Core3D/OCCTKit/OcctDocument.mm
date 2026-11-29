@@ -26221,9 +26221,14 @@ Standard_Boolean OcctDocument::StageReplaceExactFreeLabel(
 #if DEBUG
             if (failed) std::fprintf(
                 stderr, "R179_REPLACE_EXACT predicate=%s failed=1\n", predicate);
-#else
-            (void)predicate;
 #endif
+            // Fix list A4: a refused Ramp names this check.
+            if (failed) {
+                try {
+                    core3d::variable_radius_fillet::owner::LastStageRefusal() =
+                        std::string("replace exact label: ") + predicate;
+                } catch (...) {}
+            }
             return failed;
         };
         OcctExactLabelReceipt current, source;
@@ -26334,6 +26339,10 @@ Standard_Boolean OcctDocument::StageReplaceExactFreeLabel(
             std::fprintf(stderr,
                 "R179_REPLACE_EXACT predicate=presentation.%s failed=1\n", field);
 #endif
+            try {
+                core3d::variable_radius_fillet::owner::LastStageRefusal() =
+                    "replace exact label: presentation";
+            } catch (...) {}
             receipt = {}; return Standard_False;
         }
         return Standard_True;
@@ -27699,6 +27708,13 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
     core3d::variable_radius_fillet::owner::Capture& capture) noexcept {
     namespace owner = core3d::variable_radius_fillet::owner;
     capture = {};
+    // Fix list A4 (29 Nov): name the check that says no, for the Ramp's words.
+    const auto refuse = [](const char* step) noexcept {
+        try {
+            if (owner::LastStageRefusal().empty())
+                owner::LastStageRefusal() = std::string("source stage: ") + step;
+        } catch (...) {}
+    };
     // The measured history companion follows the existing document-owned
     // treatment-history settlement contract exactly: the before/after sides
     // are captured around the real staging, a refused stage parks the pending
@@ -27721,10 +27737,18 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
         owner::UUID feature{};
         std::uint32_t topologyIndex = 0;
         std::vector<std::uint8_t> law, base;
-        if (![NSThread isMainThread] || !before.valid() || candidate.IsNull()
-            || myPendingTreatmentCompanion
-            || !owner::DecodeOwner(ownerBytes, feature, topologyIndex, law, base))
+        if (![NSThread isMainThread] || !before.valid() || candidate.IsNull()) {
+            refuse("not main thread, no capture or no candidate");
             return Standard_False;
+        }
+        if (myPendingTreatmentCompanion) {
+            refuse("another edit's history companion is still pending");
+            return Standard_False;
+        }
+        if (!owner::DecodeOwner(ownerBytes, feature, topologyIndex, law, base)) {
+            refuse("owner bytes do not decode");
+            return Standard_False;
+        }
         const auto stager = [&](const TDF_Label& label) -> Standard_Boolean {
             try {
                 const Handle(TDataStd_NamedData) properties =
@@ -27766,8 +27790,10 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
                 companion->before, companion->sourceBytesBefore,
                 companion->syetBefore, companion->syetBytesBefore)
             || !CaptureTreatmentTransientFlags(
-                before.current, companion->flagsBefore))
+                before.current, companion->flagsBefore)) {
+            refuse("capturing the part's history before");
             return fail();
+        }
         beforeCaptured = true;
         OcctPreparedLabelClone clone;
         clone.source = before.exact;
@@ -27775,19 +27801,26 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
         clone.representation =
             before.exact.visibility.object.object.resolvedRepresentation;
         OcctExactLabelReceipt staged;
-        if (!StageReplaceExactFreeLabel(lease, before.exact, clone, staged, stager)
-            || !CaptureVariableRadiusFilletOwner(ownerLabel, capture)
-            || !capture.present || capture.ownerBytes != ownerBytes)
+        if (!StageReplaceExactFreeLabel(lease, before.exact, clone, staged, stager)) {
+            refuse("replacing the part's shape");
             return fail();
+        }
+        if (!CaptureVariableRadiusFilletOwner(ownerLabel, capture)
+            || !capture.present || capture.ownerBytes != ownerBytes) {
+            refuse("reading the new Ramp owner back");
+            return fail();
+        }
         companion->ownerShapeAfter = candidate;
         if (!CaptureNamedOwnerCompanionSide(myOcafDoc, ownerLabel,
                 companion->after, companion->sourceBytesAfter,
-                companion->syetAfter, companion->syetBytesAfter))
+                companion->syetAfter, companion->syetBytesAfter)) {
+            refuse("capturing the part's history after");
             return fail();
+        }
         companion->afterCaptured = true;
         myPendingTreatmentCompanion = std::move(companion);
         return Standard_True;
-    } catch (...) { return fail(); }
+    } catch (...) { refuse("exception"); return fail(); }
 }
 
 Standard_Boolean OcctDocument::ReadVariableRadiusFilletOwner(
