@@ -59,6 +59,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <condition_variable>
 #include <iomanip>
@@ -1811,7 +1812,21 @@ private:
                     for (const TopoDS_Edge& anEdge : aChamferInput.edges) {
                         aBuilder.Add(aDistance, anEdge);
                     }
+#if DEBUG
+                    // Fix list A1 (29 Nov): how long the flat build and the
+                    // size search after a refusal take, for the joint check.
+                    const auto aBuildStart = std::chrono::steady_clock::now();
+#endif
                     aBuilder.Build(aProgress->Start());
+#if DEBUG
+                    std::fprintf(stderr,
+                        "BEVELTIME flat build distance=%g edges=%zu done=%d ms=%lld\n",
+                        aDistance, aChamferInput.edges.size(),
+                        aBuilder.IsDone() ? 1 : 0,
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                     if (!aBuilder.IsDone()) {
                         // P1 (Fable engine review 6): no value works when the
                         // seam could not be merged on a painted part; say so.
