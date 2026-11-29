@@ -103,14 +103,23 @@ namespace core3d {
 		// Synchronous v1 admission is intentionally far below the absolute
 		// hostile-input requirements (8192/256). This keeps a local feature on
 		// the UI thread bounded while worker/generation-token support is built.
-		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 4096;
+		//! Unique subshapes of the source, the working copy and the result.
+		//! The largest measured need (fix list A2, 29 Nov, run
+		//! push-pull-20261129-180947-91432) is 455: a 100 x 60 x 30 mm Case,
+		//! all edges rounded 0.8 mm, two 50 x 62 x 0.8 mm slots cut. 1,024 is
+		//! about twice that and is this cap's value before A2.
+		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 1024;
 		//! Push-pull's own admission budget, counted by occurrence (each edge
 		//! once per face, each vertex once per edge) like Shell's 1,024, which
 		//! it borrowed until fix list A2 (29 Nov): a 50 mm cube with a 3 mm
-		//! bevel, eight 4 x 3 x 20 mm pockets and one 0.3 mm rounded lip, or a
-		//! rounded Case with two slots, is past 1,024 and every face of it was
-		//! refused ("Tap one flat face of a solid"). Shell keeps its own cap.
-		constexpr Standard_Size kMaximumExtrusionSourceOccurrences = 8192;
+		//! bevel, eight 4 x 3 x 20 mm pockets and one 0.3 mm rounded lip needs
+		//! 1,038 (1,006 before the round), the slotted rounded Case above
+		//! 1,037, so every face of them was refused ("Tap one flat face of a
+		//! solid"). 2,048 is about twice the larger need: the offer check runs
+		//! a full validity check on the main thread at every tool-list
+		//! refresh, so the cap stays near what real parts need (CTO 29 Nov
+		//! 16:50). Shell keeps its own cap.
+		constexpr Standard_Size kMaximumExtrusionSourceOccurrences = 2048;
 		constexpr Standard_Size kMaximumExtrusionProfileEdges = 64;
 		constexpr Standard_Real kMaximumExtrusionDistance = 100.0;
 		constexpr std::size_t kMaximumExtrusionWorkingShapeBytes =
