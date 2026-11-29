@@ -1,5 +1,6 @@
 #if DEBUG
 #include "../OCCTKit/FaceSketch.hxx"
+#include "../OCCTKit/DocumentLengthUnit.hxx"
 #include <BRepPrimAPI_MakeTorus.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <StdSelect_ViewerSelector3d.hxx>
@@ -22505,9 +22506,9 @@ static bool Core3DPublishCommittedSpatialSweep(
                 carrier = roots.Value(index);
             }
         }
-        double metersPerUnit = 0;
+        double metersPerUnit = 0;   // millimetres in a project made by 5.34 (DocumentLengthUnit.hxx)
         if (carrier.IsNull()
-            || !XCAFDoc_DocumentTool::GetLengthUnit(
+            || !core3d::document_length_unit::Read(
                 document->Document(), metersPerUnit)) return @[];
         return Core3DVariableFilletOwnerValuesForDocument(
             document, carrier, entityIdentifier, metersPerUnit);
@@ -27883,9 +27884,9 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
                 carrier = roots.Value(index);
             }
         }
-        double metersPerUnit = 0;
+        double metersPerUnit = 0;   // millimetres in a project made by 5.34 (DocumentLengthUnit.hxx)
         if (carrier.IsNull()
-            || !XCAFDoc_DocumentTool::GetLengthUnit(native, metersPerUnit))
+            || !core3d::document_length_unit::Read(native, metersPerUnit))
             return NO;
         NSArray<Core3DVariableFilletOwnerValues *> *values =
             Core3DVariableFilletOwnerValuesForDocument(

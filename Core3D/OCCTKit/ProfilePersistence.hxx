@@ -1,4 +1,5 @@
 #pragma once
+#include "DocumentLengthUnit.hxx"
 
 #include "ProfileDefinition.hxx"
 #include "ProfileConstructionFrame.hxx"
@@ -317,7 +318,7 @@ struct Record {
         return !label.IsNull() && !owner.IsNull() && !document.IsNull()
             && owner.Data() == document->GetData() && label.Father().IsEqual(owner)
             && !boundShape.IsNull() && boundShape.IsEqual(XCAFDoc_ShapeTool::GetShape(owner))
-            && XCAFDoc_DocumentTool::GetLengthUnit(document, unit)
+            && core3d::document_length_unit::Read(document, unit)   // millimetres when no unit is stored (5.34)
             && unit == parameters.metersPerUnit;
     }
 };
@@ -394,7 +395,7 @@ inline bool Stage(const Handle(TDocStd_Document)& document, const TDF_Label& own
         if (document.IsNull() || !document->HasOpenCommand() || !IsIdentifier(identifier)
             || !Encode(parameters, values) || !Read(document, owner, previous)
             || !XCAFDoc_ShapeTool::IsSimpleShape(owner) || !XCAFDoc_ShapeTool::IsFree(owner)
-            || !XCAFDoc_DocumentTool::GetLengthUnit(document, unit) || unit != parameters.metersPerUnit
+            || !core3d::document_length_unit::Read(document, unit) || unit != parameters.metersPerUnit
             || (!previous.label.IsNull() && previous.identifier != identifier)) return false;
         if (!previous.label.IsNull() && previous.parameters.shells != parameters.shells) {
             if (!appendShell || parameters.shells.size() != previous.parameters.shells.size() + 1
