@@ -1828,29 +1828,38 @@ bool CaptureNamedOwnerCompanionSide(const Handle(TDocStd_Document)& document, co
     bool& syetPresent, std::vector<std::uint8_t>& syetBytes) noexcept {
     namespace vro = core3d::variable_radius_fillet::owner;
     syetPresent = false; syetBytes.clear(); ownerBytes.clear();
+    // Fix list A4 (29 Nov): name the record that makes this owner refuse.
+    const auto says = [](const char* why) noexcept {
+        try {
+            if (vro::LastStageRefusal().empty())
+                vro::LastStageRefusal() = std::string("owner history: ") + why;
+        } catch (...) {}
+        return false;
+    };
     try {
         core3d::profile::Record profile;
         core3d::enclosure::Record enclosure;
         core3d::loft_persistence::Record loft;
-        if (!core3d::profile::Read(document, owner, profile)
-            || !core3d::enclosure::Read(document, owner, enclosure)
-            || !core3d::loft_persistence::Read(document, owner, loft)
-            || !profile.label.IsNull() || !enclosure.label.IsNull()
-            || !loft.label.IsNull()
-            || core3d::retained_solid::HasRecord(owner)) return false;
+        if (!core3d::profile::Read(document, owner, profile)) return says("profile record unreadable");
+        if (!core3d::enclosure::Read(document, owner, enclosure)) return says("enclosure record unreadable");
+        if (!core3d::loft_persistence::Read(document, owner, loft)) return says("loft record unreadable");
+        if (!profile.label.IsNull()) return says("a saved profile record");
+        if (!enclosure.label.IsNull()) return says("a saved enclosure record");
+        if (!loft.label.IsNull()) return says("a saved loft record");
+        if (core3d::retained_solid::HasRecord(owner)) return says("a retained solid record");
         for (TDF_ChildIterator it(owner, Standard_False); it.More(); it.Next()) {
             Handle(TDF_Attribute) attribute;
             if (it.Value().FindAttribute(
                     core3d::composite_recipe::AttributeID(), attribute))
-                return false;
+                return says("a composite recipe child");
         }
-        if (!CaptureTreatmentSubtreeNaming(owner, naming)) return false;
+        if (!CaptureTreatmentSubtreeNaming(owner, naming)) return says("subtree naming");
         Handle(TDataStd_NamedData) properties;
         if (!owner.FindAttribute(TDataStd_NamedData::GetID(), properties))
             return true;
-        if (properties.IsNull()) return false;
+        if (properties.IsNull()) return says("null named data");
         const TCollection_ExtendedString key(vro::PropertyKey);
-        if (!properties->HasArrayOfIntegers(key)) return false;
+        if (!properties->HasArrayOfIntegers(key)) return says("named data without the Ramp key");
         const Handle(TColStd_HArray1OfInteger)& stored =
             properties->GetArrayOfIntegers(key);
         if (stored.IsNull() || stored->Lower() != 0 || stored->Length() <= 0
