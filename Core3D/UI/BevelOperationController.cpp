@@ -1853,6 +1853,12 @@ private:
                             aCandidate, aChamferInput.seamsToRestore,
                             theRequest.cancellation);
                     }
+#if DEBUG
+                    std::fprintf(stderr, "BEVELTIME %s ms=%lld\n", "flat seams restored",
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                     // A slanted face's plane frame can flip between two
                     // last-digit versions on every save, so the part never
                     // reads back as written. Settle it here (a last-bit nudge
@@ -1861,6 +1867,12 @@ private:
                     if (!aCandidate.IsNull()) {
                         (void)plane_frames::SettlePlaneFramesForFile(aCandidate);
                     }
+#if DEBUG
+                    std::fprintf(stderr, "BEVELTIME %s ms=%lld\n", "plane frames settled",
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                 } else {
                     BRepFilletAPI_MakeFillet aBuilder(aSource.shape);
                     for (const TopoDS_Edge& anEdge : aSource.edges) {
@@ -1905,14 +1917,27 @@ private:
                     aResult.results.clear();
                     return aResult;
                 }
-                if (aCandidate.IsNull()
-                    || aCandidate.IsSame(aSource.shape)
-                    || !IsValidSolidResult(
+#if DEBUG
+                const auto aCheckStart = std::chrono::steady_clock::now();
+                const auto aCheckMs = [&]() {
+                    return static_cast<long long>(std::chrono::duration_cast<
+                        std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - aCheckStart).count());
+                };
+#endif
+                const bool aValidResult = !aCandidate.IsNull()
+                    && !aCandidate.IsSame(aSource.shape)
+                    && IsValidSolidResult(
                         aCandidate,
                         theRequest.maximumResultTopologyNodes,
                         theRequest.maximumResultSolids,
                         anAggregateResultTopologyNodes,
-                        anAggregateResultSolids)) {
+                        anAggregateResultSolids);
+#if DEBUG
+                std::fprintf(stderr, "BEVELTIME validity valid=%d ms=%lld\n",
+                    aValidResult ? 1 : 0, aCheckMs());
+#endif
+                if (!aValidResult) {
                     // A plain chamfer may "build" a broken solid when the
                     // distance runs past a neighbouring edge (phone stand:
                     // Bevel 2 on a 2 mm Push-pull step).
@@ -1929,6 +1954,11 @@ private:
                                 ? &aResult.largestFittingValue
                                 : nullptr,
                             theRequest.namedSizeStep);
+#if DEBUG
+                        std::fprintf(stderr,
+                            "BEVELTIME size search kind=%d ms=%lld\n",
+                            static_cast<int>(aResult.failureKind), aCheckMs());
+#endif
                     }
                     return aResult;
                 }
