@@ -148,28 +148,50 @@ inline PreparationResult PrepareCurrentTessellationCopy(
         // One private, forward, mesh-only face with independent corner nodes.
         // Flat geometric normals are intentional. Parametric surface UVs are
         // not usable atlas UVs and are deliberately not copied.
-        Handle(Poly_Triangulation) result=new Poly_Triangulation(3*triangles,triangles,false,true);
-        int triangle=0;
-        for (const auto& f:faces) for (int t=1;t<=f.mesh->NbTriangles();++t) {
-            if (cancelled.load(std::memory_order_relaxed)) return PreparationResult::Cancelled;
-            int ids[3];f.mesh->Triangle(t).Get(ids[0],ids[1],ids[2]);
-            for (int id:ids) if (id<1 || id>f.mesh->NbNodes()) return PreparationResult::Invalid;
-            if (f.reverse) std::swap(ids[1],ids[2]);
-            gp_Pnt points[3];for (int k=0;k<3;++k) points[k]=f.mesh->Node(ids[k]).Transformed(f.location);
-            const gp_Vec edge(points[0],points[1]),other(points[0],points[2]);
-            gp_Vec normal=edge.Crossed(other);const double area=normal.Magnitude();
-            const double scale=edge.Magnitude()*other.Magnitude();
-            if (!std::isfinite(area) || !std::isfinite(scale) || scale<=0 || area<=scale*1.0e-12)
-                return PreparationResult::Invalid;
-            normal/=area;const gp_Vec3f packed{float(normal.X()),float(normal.Y()),float(normal.Z())};
-            const int first=3*triangle+1;
-            for (int k=0;k<3;++k) {result->SetNode(first+k,points[k]);result->SetNormal(first+k,packed);}
-            result->SetTriangle(++triangle,Poly_Triangle(first,first+1,first+2));
+        // A collapsed triangle (zero area: two different nodes on one point,
+        // as at a sphere's poles) covers no surface and is left out, as FBX
+        // export does; it used to refuse the whole part (fix list A10). A
+        // triangle naming one node twice, and a source face left with no
+        // triangle, are still refused. Shapes without collapsed triangles
+        // emit exactly what they did before.
+        struct Kept { gp_Pnt points[3]; gp_Vec3f normal; };
+        std::vector<Kept> kept;kept.reserve(static_cast<std::size_t>(triangles));
+        for (std::size_t index=0;index<faces.size();++index) {
+            const auto& f=faces[index];auto& record=records[index];
+            record.firstTriangle=static_cast<int>(kept.size());
+            for (int t=1;t<=f.mesh->NbTriangles();++t) {
+                if (cancelled.load(std::memory_order_relaxed)) return PreparationResult::Cancelled;
+                int ids[3];f.mesh->Triangle(t).Get(ids[0],ids[1],ids[2]);
+                for (int id:ids) if (id<1 || id>f.mesh->NbNodes()) return PreparationResult::Invalid;
+                if (f.reverse) std::swap(ids[1],ids[2]);
+                Kept triangle;
+                for (int k=0;k<3;++k) triangle.points[k]=f.mesh->Node(ids[k]).Transformed(f.location);
+                const gp_Vec edge(triangle.points[0],triangle.points[1]),other(triangle.points[0],triangle.points[2]);
+                gp_Vec normal=edge.Crossed(other);const double area=normal.Magnitude();
+                const double scale=edge.Magnitude()*other.Magnitude();
+                if (!std::isfinite(area) || !std::isfinite(scale)) return PreparationResult::Invalid;
+                if (scale<=0 || area<=scale*1.0e-12) {
+                    // A triangle naming one node twice is malformed data: refused.
+                    if (ids[0]==ids[1] || ids[1]==ids[2] || ids[0]==ids[2]) return PreparationResult::Invalid;
+                    continue;
+                }
+                normal/=area;triangle.normal=gp_Vec3f{float(normal.X()),float(normal.Y()),float(normal.Z())};
+                kept.push_back(triangle);
+            }
+            record.triangleCount=static_cast<int>(kept.size())-record.firstTriangle;
+            if (record.triangleCount<=0) return PreparationResult::Invalid;
         }
-        if (triangle!=triangles || cancelled.load(std::memory_order_relaxed))
-            return cancelled.load(std::memory_order_relaxed)?PreparationResult::Cancelled:PreparationResult::Invalid;
+        const int emitted=static_cast<int>(kept.size());
+        Handle(Poly_Triangulation) result=new Poly_Triangulation(3*emitted,emitted,false,true);
+        for (int triangle=0;triangle<emitted;++triangle) {
+            const auto& k=kept[static_cast<std::size_t>(triangle)];
+            const int first=3*triangle+1;
+            for (int c=0;c<3;++c) {result->SetNode(first+c,k.points[c]);result->SetNormal(first+c,k.normal);}
+            result->SetTriangle(triangle+1,Poly_Triangle(first,first+1,first+2));
+        }
+        if (cancelled.load(std::memory_order_relaxed)) return PreparationResult::Cancelled;
         result->Deflection(deflection);TopoDS_Face face;BRep_Builder().MakeFace(face,result);
-        output={face,int(faces.size()),triangles,deflection};
+        output={face,int(faces.size()),emitted,deflection};
         output.faces=std::move(records);return PreparationResult::Ready;
     } catch (...) {output={};return PreparationResult::Invalid;}
 }
