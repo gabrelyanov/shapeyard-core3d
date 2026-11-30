@@ -6818,7 +6818,11 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
             for (TDF_ChildIterator child(picture.root, Standard_False); child.More(); child.Next())
                 highWater = std::max(highWater, child.Value().Tag());
             const Handle(TDF_TagSource) tags = TDF_TagSource::Set(picture.root);
-            if (tags.IsNull()) { Core3DAbortCommandNoThrow(transaction); return NO; }
+            if (tags.IsNull()) {
+                Core3DAbortCommandNoThrow(transaction);
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                    @"The texture edit could not be saved.");
+            }
             tags->Set(std::max(highWater, tags->Get()));
             const auto label = shapes->AddSubShape(picture.root, picture.face);
             if (label.IsNull()) {
