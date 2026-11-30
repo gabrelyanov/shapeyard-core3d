@@ -2925,6 +2925,15 @@ bool ResolveMaterial(const RWMesh_FaceIterator& theFace,
             SetColor(theResult,
                      Quantity_Color(*theColorOverride),
                      theResult.baseColor.w);
+            // The preset's name only while the values are the preset's (CTO
+            // 30 Nov 16:08): picking a preset stores the preset's own colour
+            // (Core3DViewController palette update), so any other colour, a
+            // Steel part recoloured red, is named by its colour, not "Steel".
+            if (theMaterialOverride.has_value()
+                && *theColorOverride != static_cast<Quantity_NameOfColor>(
+                    Graphic3d_MaterialAspect(*theMaterialOverride).Color().Name())) {
+                theResult.presetName.clear();
+            }
         }
     }
     // Authored whole-object materials replace imported appearance, while a
