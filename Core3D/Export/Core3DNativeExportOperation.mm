@@ -2174,8 +2174,11 @@ std::vector<TDF_Label> BridgeMetalPresetMaterials(
         }
         const Graphic3d_MaterialAspect aspect(preset);
         const Graphic3d_PBRMaterial& pbr = aspect.PBRMaterial();
-        if (!aspect.MaterialType(Graphic3d_MATERIAL_PHYSIC)
-            || !(pbr.Metallic() > 0.5f)) {
+        // Every preset the scene draws as a metal (ApplyPreset reads the
+        // preset's PBR whatever OCCT's material type), so Metalized, an
+        // ASPECT preset drawn with metal 1.0, is "Metalized" with Pm and Pr
+        // as in FBX, not a plain grey "mat_1" (CTO 30 Nov 16:08).
+        if (!(pbr.Metallic() > 0.5f)) {
             continue;
         }
         Quantity_NameOfColor picked = Quantity_NOC_GRAY80;
