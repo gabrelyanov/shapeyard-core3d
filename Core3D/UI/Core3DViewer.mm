@@ -1,6 +1,7 @@
 extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov)
 #include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <BRepClass_FaceClassifier.hxx>
+#include <BRepTools.hxx>
 #include <Bnd_Box.hxx>
 #include <gp_Pnt2d.hxx>
 #include "../OCCTKit/NativeMeshVertexMove.hxx"
@@ -2702,8 +2703,19 @@ bool Core3DViewer::holeAnchor(const std::string& entity, std::uint32_t faceIndex
         BRepAdaptor_Surface surface(face,Standard_True);
         const Handle(Geom_Surface) geometry=BRep_Tool::Surface(face);
         GeomAPI_ProjectPointOnSurf projection(area.CentreOfMass(),geometry);
-        if(!projection.IsDone()||projection.NbPoints()==0)return false;
-        double u=0,v=0;projection.LowerDistanceParameters(u,v);
+        double u=0,v=0;
+        if(projection.IsDone()&&projection.NbPoints()>0)projection.LowerDistanceParameters(u,v);
+        else{
+            // Round 17 model 9 (M9-2): the round side of a cylinder has its centre of mass on the
+            // axis, where every point of the side is equally near, so the projection finds no
+            // point and the Hole said "Try a solid part". The middle of the face's own parameters
+            // (halfway round, halfway up) is the centre then; a tap on the face still wins below.
+            Standard_Real u0=0,u1=0,v0=0,v1=0;BRepTools::UVBounds(face,u0,u1,v0,v1);
+            if(!std::isfinite(u0)||!std::isfinite(u1)||!std::isfinite(v0)||!std::isfinite(v1))return false;
+            u=(u0+u1)/2;v=(v0+v1)/2;
+            BRepClass_FaceClassifier middle(face,gp_Pnt2d(u,v),Precision::Confusion());
+            if(middle.State()!=TopAbs_IN)return false;
+        }
         const gp_Trsf toWorld=presentation->LocalTransformation();
         // Where the user tapped, when the last pick landed on this face; close to
         // the face centre it snaps to the centre.
