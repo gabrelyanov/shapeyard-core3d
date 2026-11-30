@@ -10103,6 +10103,15 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     return (record<0||words.length==0)?words:[NSString stringWithFormat:@"%@#%d",words,record];
 }
 
+- (NSString *)debugLastFrameRefusalReason {
+    if(!NSThread.isMainThread||!_isSetuped||GLController==nil||GLController.viewer==nullptr)return @"";
+    const char* reason=GLController.viewer->debugLastFrameRefusal();
+    NSString *words=reason?([NSString stringWithUTF8String:reason]?:@""):@"";
+    if(words.length==0)return words;
+    return [NSString stringWithFormat:@"%@ n=%d used=%d",words,
+        GLController.viewer->debugLastFrameInstances(),GLController.viewer->debugLastFrameUsed()];
+}
+
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for(const auto& row:core3d::detached_loft_cut_probe::Run())

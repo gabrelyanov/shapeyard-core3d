@@ -2140,6 +2140,9 @@ __attribute__((objc_subclassing_restricted))
 - (NSString *)debugLastCylindricalCutRefusalReason NS_SWIFT_NAME(debugLastCylindricalCutRefusalReason());
 //! Fix list A9: the check the last Groups edit (create, rename, ungroup, hide, show, origin) refused on; empty after a commit.
 - (NSString *)debugLastSavedGroupRefusalReason NS_SWIFT_NAME(debugLastSavedGroupRefusalReason());
+//! Fix list C2 (Astra C6-4): the check the last frameModel refused on, with the scene instances it saw
+//! and framed ("busy-open-command n=1 used=0"); empty after a framing.
+- (NSString *)debugLastFrameRefusalReason NS_SWIFT_NAME(debugLastFrameRefusalReason());
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe NS_SWIFT_NAME(debugLoftCutProofProbe());
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity
     NS_SWIFT_NAME(debugSavedBooleanWedgeGeometry(_:));
