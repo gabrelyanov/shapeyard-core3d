@@ -320,11 +320,14 @@ public:
         output << std::setprecision(std::numeric_limits<double>::max_digits10);
         std::string line;
         std::size_t lineCount = 0, positionCount = 0;
+        const auto renames = MaterialRenames();
         while (std::getline(input, line)) {
             if ((lineCount++ % 256) == 0) {
                 CheckPositionCancellation();
             }
-            if (line.rfind("v ", 0) == 0) {
+            if (line.rfind("usemtl ", 0) == 0 && renames.count(line.substr(7)) != 0) {
+                output << "usemtl " << renames.at(line.substr(7)) << '\n';
+            } else if (line.rfind("v ", 0) == 0) {
                 std::array<double, 3> point;
                 if (!positions.read(reinterpret_cast<char*>(point.data()), sizeof(double) * point.size())) {
                     throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
@@ -397,6 +400,37 @@ public:
     using PBRScalars = std::array<double, 6>; // RGB, metallic, roughness, PBR flag
     const std::unordered_map<std::string, PBRScalars>& MaterialScalars() const {
         return myMaterialScalars;
+    }
+
+    //! CTO 30 Nov 22:08: one material naming rule in all four formats. The
+    //! names OCCT chose ("mat_1", "Shapeyard PBR", "Shapeyard PBR_1") become
+    //! the FBX names (ModelEditorFBXExporter colourName): "Colour_<sRGB hex>",
+    //! "_2", "_3" for a second set of values under the same name. Names
+    //! BridgeMetalPresetMaterials gave ("Chrome", "Colour_FF6A6A") are kept and
+    //! reserved first. Every name is letters, digits and "_", so no importer
+    //! splits a usemtl at a space. Old name -> new name, only for renamed ones.
+    std::unordered_map<std::string, std::string> MaterialRenames() const {
+        std::set<std::string> used;
+        for (const auto& name : myMaterialOrder) {
+            if (myMaterialBases.at(name).empty()) {
+                used.insert(name);
+            }
+        }
+        std::unordered_map<std::string, std::string> renames;
+        for (const auto& name : myMaterialOrder) {
+            const std::string& base = myMaterialBases.at(name);
+            if (base.empty()) {
+                continue;
+            }
+            std::string candidate = base;
+            for (int suffix = 2; !used.insert(candidate).second; ++suffix) {
+                candidate = base + "_" + std::to_string(suffix);
+            }
+            if (candidate != name) {
+                renames.emplace(name, candidate);
+            }
+        }
+        return renames;
     }
 
 protected:
@@ -520,6 +554,37 @@ protected:
         // Use that exact key; material names cannot be reconstructed from labels.
         const auto& material = face.FaceStyle().Material();
         const bool hasPBR = !material.IsNull() && material->HasPbrMaterial();
+        if (!writer.ActiveMaterial().IsEmpty()
+            && myMaterialBases.count(writer.ActiveMaterial().ToCString()) == 0) {
+            // The FBX name of this material: kept (empty) for a preset the
+            // export bridged, else "Colour_" + the sRGB hex of the face's linear
+            // colour, rounded as ModelEditorFBXExporter.colourName rounds it.
+            const bool bridged = hasPBR && std::any_of(
+                myPresetMaterials.begin(), myPresetMaterials.end(),
+                [&material](const TDF_Label& label) { return material->Label().IsEqual(label); });
+            std::string base;
+            if (!bridged) {
+                const Quantity_Color seen = face.HasFaceColor() ? face.FaceColor().GetRGB()
+                    : (!material.IsNull() ? material->BaseColor().GetRGB()
+                                         : XCAFDoc_VisMaterialCommon().DiffuseColor);
+                const auto srgb = [](double value) {
+                    const double linear = std::min(std::max(static_cast<double>(static_cast<float>(value)), 0.0), 1.0);
+                    const double encoded = linear <= 0.0031308
+                        ? 12.92 * linear : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+                    return static_cast<int>(std::round(encoded * 255.0));
+                };
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "%02X%02X%02X",
+                    srgb(seen.Red()), srgb(seen.Green()), srgb(seen.Blue()));
+                base = std::string("Colour_") + hex;
+            }
+            if (myMaterialOrder.size() >= 100'000) {
+                throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
+                    "The OBJ material count exceeds the export budget.");
+            }
+            myMaterialOrder.emplace_back(writer.ActiveMaterial().ToCString());
+            myMaterialBases.emplace(writer.ActiveMaterial().ToCString(), base);
+        }
         if (!writer.ActiveMaterial().IsEmpty()
             && (hasPBR || myConvention != Core3DOBJColorConventionCurrent)) {
             // Match the writer's effective face color, including occurrence and
@@ -661,6 +726,8 @@ private:
     std::ofstream myPositions;
     std::size_t myPositionCount = 0;
     std::unordered_map<std::string, PBRScalars> myMaterialScalars;
+    std::vector<std::string> myMaterialOrder;
+    std::unordered_map<std::string, std::string> myMaterialBases;
     NCollection_Map<Handle(Image_Texture)> myTextures;
     Standard_Boolean myCreatesMaterialFile = Standard_False;
     bool myNestedStylesNeedMaterials = false;
@@ -775,6 +842,55 @@ void PreserveOBJMaterialScalars(
     }
     // Both files belong to this private operation. Publish the complete MTL
     // before package validation; any error discards the whole private export.
+    std::filesystem::rename(temporary, path);
+}
+
+//! The newmtl half of ValidatedOBJWriter::MaterialRenames (the usemtl half
+//! is in PreservePositions): run last, after the PBR rows were keyed by the
+//! writer's own names. The MTL is small and private to this operation.
+void RenameOBJMaterialSections(
+    const std::shared_ptr<NativeExportState>& state,
+    const ValidatedOBJWriter& writer) {
+    const auto renames = writer.MaterialRenames();
+    if (renames.empty()) {
+        return;
+    }
+    auto path = std::filesystem::path(state->primaryPath);
+    path.replace_extension(".mtl");
+    const auto temporary = path.string() + ".names.tmp";
+    std::ifstream input(path, std::ios::binary);
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    if (!input.is_open() || !output.is_open()) {
+        throw NativeExportFailure(Core3DNativeExportErrorWriterFailed,
+            "The OBJ material names could not be written.");
+    }
+    std::string line;
+    std::size_t renamed = 0;
+    while (std::getline(input, line)) {
+        const auto found = line.rfind("newmtl ", 0) == 0
+            ? renames.find(line.substr(7)) : renames.end();
+        if (found != renames.end()) {
+            output << "newmtl " << found->second << '\n';
+            ++renamed;
+        } else {
+            output << line << '\n';
+        }
+    }
+    output.flush();
+    if (!input.eof() || !output.good() || renamed != renames.size()) {
+        throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
+            "The OBJ material library could not take every material name.");
+    }
+    input.close();
+    output.close();
+    if (!output.good()) {
+        throw NativeExportFailure(Core3DNativeExportErrorWriterFailed,
+            "The OBJ material names could not be written.");
+    }
+    if (state->cancelled.load(std::memory_order_acquire)) {
+        throw NativeExportFailure(Core3DNativeExportErrorCancelled,
+            "OBJ export was cancelled while naming its materials.");
+    }
     std::filesystem::rename(temporary, path);
 }
 
@@ -3444,6 +3560,7 @@ NativeExportResult RunNativeExport(
                 }
 #endif
                 PreserveOBJMaterialScalars(state, writer);
+                RenameOBJMaterialSections(state, writer);
                 if (!ValidateOBJArtifact(
                         state,
                         writer.ExpectedTextureCount())) {
