@@ -201,6 +201,11 @@ inline Result Expand(const Definition& d) noexcept {
             if (i == n - 1) break;
             const V a = P(i), b = P(i + 1);
             if (d.pieces[i] == Piece::Line) { Element e; e.identifier = LineID(k); elements.push_back(e); continue; }
+            // CTO decision 11 (30 Nov 16:08): a Curve always ends round on the centre line; a point there
+            // needs a Line (the arc-made point's STEP file read back with no part). Sharp corner on at an end
+            // that sits on the centre line and touches this Curve is refused at that point.
+            if (i == 0 && d.points[0].out == 0 && d.points[0].corner) { r.status = Status::SharpCurve; r.where = 1; return r; }
+            if (i + 1 == n - 1 && d.points[n - 1].out == 0 && d.points[n - 1].corner) { r.status = Status::SharpCurve; r.where = n; return r; }
             const Tangent t0 = tangentAt(i), t1 = tangentAt(i + 1);
             if (t0.set && t1.set) {
                 const V v = sub(b, a), t = add(t0.direction, t1.direction);
