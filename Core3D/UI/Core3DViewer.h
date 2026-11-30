@@ -829,6 +829,11 @@ namespace core3d {
         const char* debugLastSavedGroupRefusal() const noexcept { return _debugLastSavedGroupRefusal; }
         //! The member (0-based, the group's order) the refusal names, or -1.
         int debugLastSavedGroupRefusalRecord() const noexcept { return _debugLastSavedGroupRefusalRecord; }
+        //! Fix list C2 (Astra C6-4): the check frameModel last refused on ("" after a framing); static strings only.
+        const char* debugLastFrameRefusal() const noexcept { return _debugLastFrameRefusal; }
+        //! The scene instances the last frameModel saw, and how many it framed.
+        int debugLastFrameInstances() const noexcept { return _debugLastFrameInstances; }
+        int debugLastFrameUsed() const noexcept { return _debugLastFrameUsed; }
 #endif
         //! Operations: 0 create, 1 rename, 2 ungroup, 3 hide, 4 show, 5 reset authored origin.
         OrdinaryEditResult editSavedGroup(int operation, const std::string& groupIdentifier,
@@ -1328,6 +1333,9 @@ namespace core3d {
         int _debugLastSavedGroupRefusalRecord = -1;
         const char* _debugLastVisibilityAdmitRefusal = "";
         int _debugLastVisibilityAdmitRecord = -1;
+        const char* _debugLastFrameRefusal = "";
+        int _debugLastFrameInstances = -1;
+        int _debugLastFrameUsed = -1;
         int _debugOrdinaryRedrawFailures = 0;
         int _debugOrdinaryOwnerResolutionFailures = 0;
         int _debugOrdinaryRedrawAttempts = 0;
