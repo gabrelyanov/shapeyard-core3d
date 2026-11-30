@@ -2913,6 +2913,10 @@ bool ResolveMaterial(const RWMesh_FaceIterator& theFace,
             && !ApplyPreset(theResult, *theMaterialOverride, theClosed)) {
             return false;
         }
+        if (theMaterialOverride.has_value()) {
+            theResult.presetName =
+                Graphic3d_MaterialAspect(*theMaterialOverride).MaterialName();
+        }
         if (theColorOverride.has_value()) {
             if (*theColorOverride < Quantity_NOC_BLACK
                 || *theColorOverride > Quantity_NOC_WHITE) {
@@ -3006,7 +3010,8 @@ bool AddMaterial(SceneSnapshot& theScene,
                  std::uint32_t& theIndex)
 {
     for (std::size_t anIndex = 0; anIndex < theScene.materials.size(); ++anIndex) {
-        if (MaterialValuesEqual(theScene.materials[anIndex], theMaterial)) {
+        if (MaterialValuesEqual(theScene.materials[anIndex], theMaterial)
+            && theScene.materials[anIndex].presetName == theMaterial.presetName) {
             theIndex = static_cast<std::uint32_t>(anIndex);
             return true;
         }
@@ -6950,7 +6955,8 @@ bool DeepSceneStorageBytes(const SceneSnapshot& scene,
     for (const auto& instance : scene.instances)
         if (!DeepInstanceStorageBytes(instance, total)) return false;
     for (const auto& material : scene.materials)
-        if (!DeepStringStorageBytes(material.identifier, total.privateBytes))
+        if (!DeepStringStorageBytes(material.identifier, total.privateBytes)
+            || !DeepStringStorageBytes(material.presetName, total.privateBytes))
             return false;
     for (const auto& texture : scene.textures)
         if (!DeepStringStorageBytes(texture.identifier, total.privateBytes)
