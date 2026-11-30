@@ -224,6 +224,10 @@ struct Companion {
     //! recipe records, so the measured side state is the subtree naming plus
     //! the exact named-owner bytes instead of the treatment carriers.
     bool namedOwnerCarrier = false;
+    //! Fix list A4 (CTO 29 Nov 16:20, choice a): this Ramp made the part's
+    //! saved hole a fixed size in its own command, so the side before it (and
+    //! the part after one Undo) carries that saved hole's record by design.
+    bool bakedSavedCut = false;
     //! D1028 E5-only multi-root removal arm: the removal side spans the
     //! ordered removed free-label roots (the relief owner, then every curve
     //! owner in capture order), each with its SELECTED children. When
@@ -2660,8 +2664,8 @@ public:
     }
 
     //! R14F-3 (25 Nov): a Tube made along a Path (its one current spatial-sweep
-    //! record, nothing else) may be copied as a plain solid by Duplicate and
-    //! Mirror; the source keeps its record. Never a bake: no face tool may use
+    //! record, nothing else) may be copied as a plain solid by Duplicate,
+    //! Mirror, In a row and In a circle; the source keeps its record. Never a bake: no face tool may use
     //! this to remove the record. Read-only.
     Standard_Boolean CanCopySpatialSweepAsPlainSolid(const TDF_Label& label) const noexcept;
 

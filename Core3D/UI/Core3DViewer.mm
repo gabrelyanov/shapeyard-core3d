@@ -1,6 +1,7 @@
 extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov)
 #include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <BRepClass_FaceClassifier.hxx>
+#include <BRepTools.hxx>
 #include <Bnd_Box.hxx>
 #include <gp_Pnt2d.hxx>
 #include "../OCCTKit/NativeMeshVertexMove.hxx"
@@ -2702,8 +2703,19 @@ bool Core3DViewer::holeAnchor(const std::string& entity, std::uint32_t faceIndex
         BRepAdaptor_Surface surface(face,Standard_True);
         const Handle(Geom_Surface) geometry=BRep_Tool::Surface(face);
         GeomAPI_ProjectPointOnSurf projection(area.CentreOfMass(),geometry);
-        if(!projection.IsDone()||projection.NbPoints()==0)return false;
-        double u=0,v=0;projection.LowerDistanceParameters(u,v);
+        double u=0,v=0;
+        if(projection.IsDone()&&projection.NbPoints()>0)projection.LowerDistanceParameters(u,v);
+        else{
+            // Round 17 model 9 (M9-2): the round side of a cylinder has its centre of mass on the
+            // axis, where every point of the side is equally near, so the projection finds no
+            // point and the Hole said "Try a solid part". The middle of the face's own parameters
+            // (halfway round, halfway up) is the centre then; a tap on the face still wins below.
+            Standard_Real u0=0,u1=0,v0=0,v1=0;BRepTools::UVBounds(face,u0,u1,v0,v1);
+            if(!std::isfinite(u0)||!std::isfinite(u1)||!std::isfinite(v0)||!std::isfinite(v1))return false;
+            u=(u0+u1)/2;v=(v0+v1)/2;
+            BRepClass_FaceClassifier middle(face,gp_Pnt2d(u,v),Precision::Confusion());
+            if(middle.State()!=TopAbs_IN)return false;
+        }
         const gp_Trsf toWorld=presentation->LocalTransformation();
         // Where the user tapped, when the last pick landed on this face; close to
         // the face centre it snaps to the centre.
@@ -2741,6 +2753,15 @@ bool Core3DViewer::isBooleanResult(const std::string& entity) noexcept {
         Handle(AIS_Shape) presentation;TDF_Label label;
         return FindEntityPresentation(myContext,myDoc,entity,presentation,label)
             &&myDoc->IsBooleanResultLabel(label);
+    }catch(...){return false;}
+}
+
+bool Core3DViewer::hasResizableSavedHole(const std::string& entity) noexcept {
+    if(![NSThread isMainThread]||myContext.IsNull()||myDoc.IsNull())return false;
+    try{
+        Handle(AIS_Shape) presentation;TDF_Label label;
+        return FindEntityPresentation(myContext,myDoc,entity,presentation,label)
+            &&core3d::retained_solid::HasRecord(label)&&myDoc->CanBakeSavedCutForFaceEdit(label);
     }catch(...){return false;}
 }
 
@@ -11575,14 +11596,30 @@ OrdinaryEditResult Core3DViewer::reconcileOrdinaryEdit() noexcept {
     return _ordinaryEditController ? _ordinaryEditController->reconcile() : OrdinaryEditResult::NoChange;
 }
 bool Core3DViewer::admitVisibility(OrdinaryVisibilityLedger& ledger) noexcept {
+#ifdef DEBUG
+    // Fix list A9: which admit check refused (read by editSavedGroup's reason); "" when admitted.
+    _debugLastVisibilityAdmitRefusal = "";
+    _debugLastVisibilityAdmitRecord = -1;
+    const auto why = [&](const char* reason) { _debugLastVisibilityAdmitRefusal = reason; };
+#else
+    const auto why = [](const char*) {};
+#endif
     if (![NSThread isMainThread] || !_objectInteractor || !_shapeInteractor || myDoc.IsNull()
-        || myDoc->Document().IsNull() || HasActiveOperationLedger(_objectInteractor, _shapeInteractor)
-        || !_shapeInteractor->selectionModeAuthorityIsExact()
-        || _shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape
-        || !XCAFDoc_DocumentTool::CheckLayerTool(myDoc->Document()->Main())
-        || !XCAFDoc_DocumentTool::CheckColorTool(myDoc->Document()->Main())) { return false; }
+        || myDoc->Document().IsNull()) { why("admit-no-viewer-parts"); return false; }
+    if (HasActiveOperationLedger(_objectInteractor, _shapeInteractor)) { why("admit-active-operation"); return false; }
+    if (!_shapeInteractor->selectionModeAuthorityIsExact()) { why("admit-selection-mode-authority"); return false; }
+    if (_shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape) { why("admit-not-object-mode"); return false; }
+    if (!XCAFDoc_DocumentTool::CheckLayerTool(myDoc->Document()->Main())
+        || !XCAFDoc_DocumentTool::CheckColorTool(myDoc->Document()->Main())) { why("admit-layer-or-colour-tool"); return false; }
     ledger.selectionMode = ShapeSelectionMode::WholeShape;
-    return _objectInteractor->captureOrdinaryVisibilityAuthority(ledger);
+    const bool admitted = _objectInteractor->captureOrdinaryVisibilityAuthority(ledger);
+#ifdef DEBUG
+    if (!admitted) {
+        _debugLastVisibilityAdmitRefusal = _objectInteractor->_debugLastVisibilityAuthorityRefusal;
+        _debugLastVisibilityAdmitRecord = _objectInteractor->_debugLastVisibilityAuthorityRecord;
+    }
+#endif
+    return admitted;
 }
 
 bool Core3DViewer::repairVisibility(const OrdinaryVisibilityLedger& ledger, bool committed) noexcept {
@@ -11777,24 +11814,33 @@ OrdinaryEditResult Core3DViewer::editSavedGroup(int operation, const std::string
     const ObjectFrameIdentity& expected, std::uint64_t presentationRevision,
     std::uint32_t width, std::uint32_t height, bool* blockedByLayer) noexcept {
     if (blockedByLayer) { *blockedByLayer = false; }
-    if (![NSThread isMainThread]) { return OrdinaryEditResult::Invalid; }
-    if (!canBeginCommittedEdit() || !_ordinaryEditController) { return OrdinaryEditResult::Busy; }
+#ifdef DEBUG
+    // Fix list A9 ("Group unavailable"): which check refused; "" after a commit. Debug builds only.
+    _debugLastSavedGroupRefusal = "";
+    _debugLastSavedGroupRefusalRecord = -1;
+    const auto why = [&](const char* reason) { _debugLastSavedGroupRefusal = reason; };
+#else
+    const auto why = [](const char*) {};
+#endif
+    if (![NSThread isMainThread]) { why("not-main-thread"); return OrdinaryEditResult::Invalid; }
+    if (!canBeginCommittedEdit() || !_ordinaryEditController) { why("cannot-begin-edit"); return OrdinaryEditResult::Busy; }
     if (operation < 0 || operation > 5 || width == 0 || height == 0
         || !_shapeInteractor || _shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape
         || (operation == 0 ? (entities.size() < 2 || entities.size() > 32 || !groupIdentifier.empty())
                             : (groupIdentifier.size() != 36 || !entities.empty()))
-        || (operation < 2 && !OcctObjectNameIsValid(name))) { return OrdinaryEditResult::Invalid; }
+        || (operation < 2 && !OcctObjectNameIsValid(name))) { why("arguments-or-not-object-mode"); return OrdinaryEditResult::Invalid; }
     try {
         const auto snapshot = captureSceneSnapshot(width, height);
         if (!snapshot || expected.publicationSourceIdentifier != snapshot->publicationSourceIdentifier
             || expected.documentGeneration != snapshot->revisions.documentGeneration
             || expected.modelRevision != snapshot->revisions.model
-            || presentationRevision != snapshot->revisions.presentation) { return OrdinaryEditResult::Invalid; }
+            || presentationRevision != snapshot->revisions.presentation) { why("snapshot-stale"); return OrdinaryEditResult::Invalid; }
         OcctSavedGroupState state;
-        if (!myDoc->CaptureSavedGroups(state)) { return OrdinaryEditResult::Invalid; }
+        if (!myDoc->CaptureSavedGroups(state)) { why("saved-groups-capture"); return OrdinaryEditResult::Invalid; }
         auto requested = state.groups;
         auto target = std::find_if(requested.begin(), requested.end(), [&](const auto& g) { return g.identifier == groupIdentifier; });
-        if (operation != 0 && (target == requested.end() || target->members.empty())) { return OrdinaryEditResult::Invalid; }
+        if (operation != 0 && target == requested.end()) { why("group-not-found"); return OrdinaryEditResult::Invalid; }
+        if (operation != 0 && target->members.empty()) { why("group-has-no-members"); return OrdinaryEditResult::Invalid; }
         if (operation == 0) {
             std::unordered_set<std::string> wanted;
             for (const auto& id : entities) {
@@ -11832,21 +11878,36 @@ OrdinaryEditResult Core3DViewer::editSavedGroup(int operation, const std::string
             std::vector<OrdinaryVisibilityChange> changes;
             for (const auto& label : target->members) {
                 OcctObjectVisibilityState visibility;
-                if (!myDoc->CaptureObjectVisibilityStateForLabel(label, visibility)) { return OrdinaryEditResult::Invalid; }
+                if (!myDoc->CaptureObjectVisibilityStateForLabel(label, visibility)) { why("member-visibility-capture"); return OrdinaryEditResult::Invalid; }
                 if (operation == 4 && std::any_of(visibility.layerInvisibleAttributePresent.begin(), visibility.layerInvisibleAttributePresent.end(), [](bool hidden) { return hidden; })) {
                     if (blockedByLayer) { *blockedByLayer = true; }
-                    return OrdinaryEditResult::Invalid;
+                    why("member-layer-hidden"); return OrdinaryEditResult::Invalid;
                 }
                 changes.push_back({label, operation == 4});
             }
             OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
             auto lease = _ordinaryEditController->beginVisibility(changes, &failure);
+#ifdef DEBUG
+            if (!lease) {
+                why(_ordinaryEditController->debugLastVisibilityRefusal());
+                if (std::strcmp(_debugLastSavedGroupRefusal, "host-admit") == 0 && _debugLastVisibilityAdmitRefusal[0] != 0) {
+                    why(_debugLastVisibilityAdmitRefusal);
+                    _debugLastSavedGroupRefusalRecord = _debugLastVisibilityAdmitRecord;
+                }
+            }
+            else {
+                const auto committed = lease.stageAndCommit();
+                if (committed != OrdinaryEditResult::Committed && committed != OrdinaryEditResult::NoChange) { why("visibility-stage-and-commit"); }
+                return committed;
+            }
+#endif
             return lease ? lease.stageAndCommit() : failure;
         }
         OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
         auto lease = _ordinaryEditController->beginGrouping(requested, &failure);
+        if (!lease) { why("begin-grouping"); }
         return lease ? lease.stageAndCommit() : failure;
-    } catch (...) { return OrdinaryEditResult::Invalid; }
+    } catch (...) { why("exception"); return OrdinaryEditResult::Invalid; }
 }
 
 bool Core3DViewer::selectSavedGroup(const ObjectFrameIdentity& expected,
@@ -13019,6 +13080,18 @@ bool Core3DViewer::rebuildTransform(const OrdinaryTransformLedger& ledger, bool 
         || ledger.records.empty() || ledger.records.size() > 1024) { return false; }
     AIS_ListOfInteractive previousPresentations;
     bool touchedDisplay = false;
+    // M14-1 part 1B2. This redraw shows every part of the project again, and since part 1B it
+    // runs on a normal route (a size change that carried colours of single faces), not only
+    // after a fault. Showing a part can change the Checked mark of its shapes and the Free flag
+    // of its root, and both are written into the saved bytes. Keep them as they are on entry
+    // and put them back on every exit, as the Undo redraw (HistoryRedrawCheckedBits) and
+    // redrawDocument (root Free flags) do, so parts nobody touched save the same bytes and
+    // Undo gives the project's bytes back. Declared before the try: the restore below is covered.
+    std::optional<HistoryRedrawCheckedBits> keepCheckedBits;
+    struct RebuildRootFreeFlags final {
+        std::vector<std::pair<TopoDS_Shape, Standard_Boolean>> roots;
+        ~RebuildRootFreeFlags() { for (auto& entry : roots) entry.first.Free(entry.second); }
+    } keepRootFree;
     try {
         OCC_CATCH_SIGNALS
         const auto document = myDoc->Document();
@@ -13030,6 +13103,16 @@ bool Core3DViewer::rebuildTransform(const OrdinaryTransformLedger& ledger, bool 
             OcctObjectTransformState actual;
             if (!myDoc->CaptureObjectTransformStateForLabel(saved.label, actual)
                 || !actual.IsEqual(saved)) { return false; }
+        }
+        keepCheckedBits.emplace(document);
+        {
+            const Handle(XCAFDoc_ShapeTool) partShapes = XCAFDoc_DocumentTool::ShapeTool(document->Main());
+            TDF_LabelSequence partRoots;
+            if (!partShapes.IsNull()) partShapes->GetFreeShapes(partRoots);
+            for (Standard_Integer index = 1; index <= partRoots.Length(); ++index) {
+                const TopoDS_Shape root = XCAFDoc_ShapeTool::GetShape(partRoots.Value(index));
+                if (!root.IsNull()) keepRootFree.roots.emplace_back(root, root.Free());
+            }
         }
         myContext->DisplayedObjects(AIS_KOI_Shape, -1, previousPresentations);
         touchedDisplay = true;

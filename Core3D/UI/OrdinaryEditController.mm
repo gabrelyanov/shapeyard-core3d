@@ -2095,15 +2095,21 @@ OrdinaryEditResult OrdinaryEditController::reconcileNamesImpl() noexcept {
 
 OrdinaryEditLease OrdinaryEditController::beginVisibility(
     const std::vector<OrdinaryVisibilityChange>& changes, OrdinaryEditResult* failure) noexcept {
+#ifdef DEBUG
+    _debugLastVisibilityRefusal = "";
+    const auto why = [&](const char* reason) { _debugLastVisibilityRefusal = reason; };
+#else
+    const auto why = [](const char*) {};
+#endif
     const auto reject = [&](OrdinaryEditResult result) {
         if (failure) { *failure = result; }
         return OrdinaryEditLease();
     };
-    if (![NSThread isMainThread]) { return reject(OrdinaryEditResult::Invalid); }
-    if (blocksNormalWork()) { return reject(OrdinaryEditResult::Busy); }
+    if (![NSThread isMainThread]) { why("not-main-thread"); return reject(OrdinaryEditResult::Invalid); }
+    if (blocksNormalWork()) { why("blocks-normal-work"); return reject(OrdinaryEditResult::Busy); }
     if (_document.IsNull() || changes.empty() || changes.size() > 1024
         || _nextToken == std::numeric_limits<std::uint64_t>::max()) {
-        return reject(OrdinaryEditResult::Invalid);
+        why("no-document-or-changes"); return reject(OrdinaryEditResult::Invalid);
     }
     _entering = true;
     struct EnterReset { bool& flag; ~EnterReset() { flag = false; } } reset{_entering};
@@ -2111,36 +2117,39 @@ OrdinaryEditLease OrdinaryEditController::beginVisibility(
         const auto self = shared_from_this();
         const auto lifetime = std::make_shared<const std::uint8_t>(0);
         const auto document = _document->Document();
-        if (document.IsNull() || document->HasOpenCommand()) { return reject(OrdinaryEditResult::Busy); }
+        if (document.IsNull() || document->HasOpenCommand()) { why("open-command"); return reject(OrdinaryEditResult::Busy); }
         OrdinaryVisibilityLedger ledger;
         ledger.records.reserve(changes.size());
         std::unordered_set<std::string> entities;
         bool changed = false;
         for (const auto& request : changes) {
             OrdinaryVisibilityRecord record;
-            if (!_document->CaptureObjectVisibilityStateForLabel(request.label, record.previous)
-                || !entities.insert(record.previous.object.object.entityIdentifier).second) {
-                return reject(OrdinaryEditResult::Invalid);
+            if (!_document->CaptureObjectVisibilityStateForLabel(request.label, record.previous)) {
+                why("member-visibility-capture"); return reject(OrdinaryEditResult::Invalid);
+            }
+            if (!entities.insert(record.previous.object.object.entityIdentifier).second) {
+                why("member-entity-twice"); return reject(OrdinaryEditResult::Invalid);
             }
             if (request.visible) {
                 for (bool hidden : record.previous.layerInvisibleAttributePresent) {
-                    if (hidden) { return reject(OrdinaryEditResult::Invalid); }
+                    if (hidden) { why("member-layer-hidden"); return reject(OrdinaryEditResult::Invalid); }
                 }
             }
             changed = changed || record.previous.invisibleAttributePresent == request.visible;
             record.requested = request;
             ledger.records.push_back(std::move(record));
         }
-        if (!changed) { return reject(OrdinaryEditResult::NoChange); }
-        if (!_host.admitVisibility(ledger)) { return reject(OrdinaryEditResult::Invalid); }
+        if (!changed) { why("no-change"); return reject(OrdinaryEditResult::NoChange); }
+        if (!_host.admitVisibility(ledger)) { why("host-admit"); return reject(OrdinaryEditResult::Invalid); }
         for (const auto& record : ledger.records) {
-            if (!captureMatches(record.previous)) { return reject(OrdinaryEditResult::Invalid); }
+            if (!captureMatches(record.previous)) { why("member-capture-mismatch"); return reject(OrdinaryEditResult::Invalid); }
         }
         _pending.emplace(std::move(ledger));
         _leaseLifetime = lifetime;
         _activeToken = ++_nextToken;
         const auto began = _command.begin(_document);
         if (began != OrdinaryCommandBeginResult::Started) {
+            why("command-begin");
             if (began == OrdinaryCommandBeginResult::OutcomeUnknown) {
                 _state = OrdinaryEditState::OutcomeUnknown;
                 return reject(OrdinaryEditResult::OutcomeUnknown);
@@ -2154,6 +2163,7 @@ OrdinaryEditLease OrdinaryEditController::beginVisibility(
         _state = OrdinaryEditState::OpenOwned;
         return OrdinaryEditLease(self, _activeToken, lifetime);
     } catch (...) {
+        why("exception");
         if (_command.isRetained()) {
             _state = OrdinaryEditState::OutcomeUnknown;
             return reject(OrdinaryEditResult::OutcomeUnknown);
@@ -2883,6 +2893,7 @@ OrdinaryEditResult OrdinaryEditController::stageAndCommit(std::uint64_t token) n
             if (carriesFaceColours && record.requested.faceColourMap)
                 paintedFaces = _document->ResizedFaceColours(record.requested.shape,
                     *record.requested.faceColourMap, paintedFaces);
+            if (carriesFaceColours) ledger.faceLooksCarried = true; // M14-1, read only for a committed candidate
             // A joined or cut part keeps the recipe of the two parts it was made of; a new size
             // makes it a plain part of that size, in this same step (Undo brings the recipe back).
             // Before, the recipe still named the old shape and the next save was refused: lost work
@@ -3337,21 +3348,46 @@ OrdinaryEditResult OrdinaryEditController::reconcileImpl() noexcept {
 #endif // Cut475 phase diagnostics only
         _committed = candidate;
         _state = OrdinaryEditState::RepairPending;
-        if (!_host.repairTransform(ledger, candidate) || !presentationMatches(ledger, candidate)) {
+        // M14-1: a part's drawing is given its face colours once, when it is made from the
+        // document; setting a rebuilt shape on it in place leaves those colours bound to the
+        // faces that are gone, so every face shows the part's own colour until the next
+        // redraw (seen after a one-axis Scale handle). When this command carried face colours
+        // onto a rebuilt shape, take the redraw below after the ordinary repair has retired
+        // the gesture, as Bevel, Hole and Undo redraw the document.
+        const bool repairedInPlace = _host.repairTransform(ledger, candidate)
+            && presentationMatches(ledger, candidate);
+        // M14-1 part 1B2: when the in-place repair is already good and the redraw is taken only
+        // to show the carried face colours, a redraw that fails must not leave this committed
+        // edit unresolved (no Undo, no Add, saving refused). The redraw puts the kept drawings
+        // back when it fails; the in-place repair is then done once more on them and the edit
+        // is resolved as before part 1B: the file is right, the colours show at the next
+        // redraw. Every other use of the redraw (the in-place repair failed) is unchanged.
+        const bool redrawOnlyForFaceLooks = repairedInPlace && candidate && ledger.faceLooksCarried;
+        if (!repairedInPlace || redrawOnlyForFaceLooks) {
             std::vector<Handle(AIS_Shape)> replacements;
-            if (!_host.rebuildTransform(ledger, candidate, replacements)
-                || replacements.size() != ledger.records.size()) { return OrdinaryEditResult::OutcomeUnknown; }
+            bool redrawn = _host.rebuildTransform(ledger, candidate, replacements)
+                && replacements.size() == ledger.records.size();
             auto repaired = ledger;
             std::unordered_set<const AIS_Shape*> unique;
-            for (std::size_t index = 0; index < replacements.size(); ++index) {
+            for (std::size_t index = 0; redrawn && index < replacements.size(); ++index) {
                 if (replacements[index].IsNull() || !unique.insert(replacements[index].get()).second) {
+                    redrawn = false;
+                } else {
+                    repaired.records[index].requested.presentation = replacements[index];
+                }
+            }
+            redrawn = redrawn && presentationMatches(repaired, candidate);
+            if (redrawn) {
+                for (std::size_t index = 0; index < replacements.size(); ++index) {
+                    ledger.records[index].requested.presentation = replacements[index];
+                }
+            } else {
+                if (!redrawOnlyForFaceLooks) { return OrdinaryEditResult::OutcomeUnknown; }
+                // Do not ask for this redraw again on a later retry of the same edit.
+                ledger.faceLooksCarried = false;
+                if (!_host.repairTransform(ledger, candidate) || !presentationMatches(ledger, candidate)) {
                     return OrdinaryEditResult::OutcomeUnknown;
                 }
-                repaired.records[index].requested.presentation = replacements[index];
-            }
-            if (!presentationMatches(repaired, candidate)) { return OrdinaryEditResult::OutcomeUnknown; }
-            for (std::size_t index = 0; index < replacements.size(); ++index) {
-                ledger.records[index].requested.presentation = replacements[index];
             }
         }
 

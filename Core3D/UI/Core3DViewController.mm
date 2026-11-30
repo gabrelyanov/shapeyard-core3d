@@ -8440,6 +8440,8 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
                     change.shape = before.resolvedRepresentation == OcctGeometryRepresentation::TriangleMesh
                         ? BRepBuilderAPI_Copy(before.shape, Standard_True, Standard_True).Shape()
                         : BRepBuilderAPI_Transform(before.shape, scale, Standard_True).Shape();
+                    // As the Scale handle and typed sizes send it (M14-1 1A): painted faces follow the rebuild.
+                    change.faceColourMap = gp_GTrsf(scale);
                 } else {
                     change.transform.SetScaleFactor(2.0);
                     if (mode == 4) {
@@ -10095,6 +10097,14 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     if(!reason)return @"";
     const int detail=_debugLastCutRefusal->detail.load();
     return detail<0?[NSString stringWithUTF8String:reason]:[NSString stringWithFormat:@"%s status=%d",reason,detail];
+}
+
+- (NSString *)debugLastSavedGroupRefusalReason {
+    if(!NSThread.isMainThread||!_isSetuped||GLController==nil||GLController.viewer==nullptr)return @"";
+    const char* reason=GLController.viewer->debugLastSavedGroupRefusal();
+    NSString *words=reason?([NSString stringWithUTF8String:reason]?:@""):@"";
+    const int record=GLController.viewer->debugLastSavedGroupRefusalRecord();
+    return (record<0||words.length==0)?words:[NSString stringWithFormat:@"%@#%d",words,record];
 }
 
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
@@ -29996,5 +30006,19 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
 - (NSInteger)numberOfDisplayedShapes {
     return [GLController numberOfDisplayedShapes];
 }
+
+- (void)setCleanViewLook:(BOOL)cleanViewLook {
+    [GLController setCleanViewLook:cleanViewLook];
+}
+
+- (BOOL)cleanViewLook {
+    return GLController != nil && [GLController isCleanViewLook];
+}
+
+#ifdef DEBUG
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState {
+    return GLController != nil ? [GLController debugCleanViewState] : @{};
+}
+#endif
 
 @end

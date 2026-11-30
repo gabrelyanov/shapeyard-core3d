@@ -582,6 +582,8 @@ namespace core3d {
         gp_Pnt& worldPoint, gp_Dir& worldDirection) noexcept;
     //! True when the part is a Join, Cut or Overlap result keeping its originals.
     bool isBooleanResult(const std::string& entity) noexcept;
+    //! Fix list A4: the part keeps the saved hole Hole size resizes, of the kind a Ramp makes fixed.
+    bool hasResizableSavedHole(const std::string& entity) noexcept;
     //! The same point and direction in the part's own coordinates (document
     //! units, before its placement), for the saved-hole command.
     bool partLocalAnchor(const std::string& entity, const gp_Pnt& worldPoint,
@@ -825,6 +827,10 @@ namespace core3d {
         void debugSetOrdinaryVisibilityAfterRepairFailures(int count) noexcept {
             _debugOrdinaryVisibilityAfterRepairFailures = count > 0 ? count : 0;
         }
+        //! Fix list A9: the check editSavedGroup last refused on ("" after a commit); static strings only.
+        const char* debugLastSavedGroupRefusal() const noexcept { return _debugLastSavedGroupRefusal; }
+        //! The member (0-based, the group's order) the refusal names, or -1.
+        int debugLastSavedGroupRefusalRecord() const noexcept { return _debugLastSavedGroupRefusalRecord; }
 #endif
         //! Operations: 0 create, 1 rename, 2 ungroup, 3 hide, 4 show, 5 reset authored origin.
         OrdinaryEditResult editSavedGroup(int operation, const std::string& groupIdentifier,
@@ -1320,6 +1326,10 @@ namespace core3d {
         int _debugOrdinaryRepairFailures = 0;
         int _debugOrdinaryCreationAfterRepairFailures = 0;
         int _debugOrdinaryVisibilityAfterRepairFailures = 0;
+        const char* _debugLastSavedGroupRefusal = "";
+        int _debugLastSavedGroupRefusalRecord = -1;
+        const char* _debugLastVisibilityAdmitRefusal = "";
+        int _debugLastVisibilityAdmitRecord = -1;
         int _debugOrdinaryRedrawFailures = 0;
         int _debugOrdinaryOwnerResolutionFailures = 0;
         int _debugOrdinaryRedrawAttempts = 0;
