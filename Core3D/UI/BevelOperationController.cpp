@@ -1691,6 +1691,9 @@ private:
             return aResult;
         }
 
+#if DEBUG
+        const auto aRequestStart = std::chrono::steady_clock::now();
+#endif
         try {
             OCC_CATCH_SIGNALS
             Handle(BevelCancellationIndicator) aProgress =
@@ -1754,15 +1757,70 @@ private:
                         SmallestNamedBevelProbe(aDistance,
                             theRequest.namedSizeStep);
                     if (aSmallest > 0.0) {
-                        const Standard_Boolean aSmallestRefused =
+                        const Standard_Boolean aSmallestReaches =
                             fillet_reach::ReachesFarBorder(aSource.shape,
-                                aSource.edges, aSmallest, isChamfer)
+                                aSource.edges, aSmallest, isChamfer);
+                        Standard_Boolean aSmallestRefused = aSmallestReaches
                             || (!aSource.retainedInput
                                 && !PlainBevelBuildsAt(aSource, aSmallest,
                                     isChamfer, theRequest.cancellation,
                                     aNodesBefore, aSolidsBefore,
                                     theRequest.maximumResultTopologyNodes,
                                     theRequest.maximumResultSolids));
+                        // Fix list A1, lid 4a (CTO 30 Nov 22:08): a size on
+                        // the HintLine's tenth grid can land exactly where an
+                        // earlier round of a tenth size meets a face, or on a
+                        // seam, and the kernel cannot start a round there (the
+                        // 50 mm lid rounded 0.8 with a 0.6 mm inset: 0.05 and
+                        // 0.1 fail, 0.19 builds). So when the KERNEL (not this
+                        // guard) refused the smallest size, the same edges are
+                        // tried once more just off that grid, at 1.9 steps
+                        // (0.19 mm), when that is still below the typed amount
+                        // and inside the guard. It builds = a smaller value
+                        // does fit: "too large", never "no size fits". One
+                        // more kernel build, only on this refusal.
+#if DEBUG
+                        const auto anOffGridStart =
+                            std::chrono::steady_clock::now();
+                        int anOffGridTried = 0;
+#endif
+                        if (aSmallestRefused && !aSmallestReaches
+                            && !aSource.retainedInput && !wasCancelled()) {
+                            const Standard_Real anOffGrid =
+                                1.9 * theRequest.namedSizeStep;
+                            if (std::isfinite(anOffGrid)
+                                && anOffGrid > aSmallest
+                                && anOffGrid < aDistance
+                                    - Precision::Confusion()
+                                && !fillet_reach::ReachesFarBorder(
+                                    aSource.shape, aSource.edges, anOffGrid,
+                                    isChamfer)
+#if DEBUG
+                                && (++anOffGridTried > 0)
+#endif
+                                && PlainBevelBuildsAt(aSource, anOffGrid,
+                                    isChamfer, theRequest.cancellation,
+                                    aNodesBefore, aSolidsBefore,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids)) {
+                                aSmallestRefused = Standard_False;
+                            }
+                        }
+#if DEBUG
+                        std::fprintf(stderr,
+                            "A1LID06 smallest=%g reach=%d offgrid=%d "
+                            "refused=%d offgrid_ms=%lld request_ms=%lld\n",
+                            aSmallest, aSmallestReaches ? 1 : 0,
+                            anOffGridTried, aSmallestRefused ? 1 : 0,
+                            static_cast<long long>(std::chrono::duration_cast<
+                                std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now()
+                                    - anOffGridStart).count()),
+                            static_cast<long long>(std::chrono::duration_cast<
+                                std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now()
+                                    - aRequestStart).count()));
+#endif
                         if (wasCancelled()) {
                             aResult.outcome =
                                 BevelPreviewWorkerOutcome::Cancelled;
