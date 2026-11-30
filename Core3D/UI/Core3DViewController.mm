@@ -5625,6 +5625,45 @@ static inline void Core3DFacePBRRefuse(NSString *reason) { gCore3DFacePBRRefusal
     return inserted;
 }
 
+// The redraw after a face material replaces every part's drawing and drops the picked faces;
+// pick the same faces again, found by the part's label and the face's place in its face list.
+static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& context, const Handle(OcctDocument)& doc,
+    const std::vector<std::pair<TDF_Label, Standard_Integer>>& repicks) {
+    if (!repicks.empty()) {
+        try {
+            OCC_CATCH_SIGNALS
+            AIS_ListOfInteractive shown;
+            context->DisplayedObjects(AIS_KOI_Shape, -1, shown);
+            for (AIS_ListIteratorOfListOfInteractive it(shown); it.More(); it.Next()) {
+                const auto drawn = Handle(AIS_Shape)::DownCast(it.Value());
+                if (drawn.IsNull() || drawn->Shape().IsNull()) continue;
+                const auto label = doc->ShapeLabel(drawn);
+                if (label.IsNull()) continue;
+                TopTools_IndexedMapOfShape faces;
+                bool mapped = false;
+                for (const auto& pick : repicks) {
+                    if (!pick.first.IsEqual(label)) continue;
+                    if (!mapped) { TopExp::MapShapes(drawn->Shape(), TopAbs_FACE, faces); mapped = true; }
+                    if (pick.second > faces.Extent()) continue;
+                    const TopoDS_Shape& face = faces.FindKey(pick.second);
+                    const Handle(SelectMgr_Selection)& selection =
+                        drawn->Selection(AIS_Shape::SelectionMode(TopAbs_FACE));
+                    if (selection.IsNull()) continue;
+                    for (const auto& sensitive : selection->Entities()) {
+                        if (sensitive.IsNull() || sensitive->BaseSensitive().IsNull()) continue;
+                        const auto owner = Handle(StdSelect_BRepOwner)::DownCast(
+                            sensitive->BaseSensitive()->OwnerId());
+                        if (owner.IsNull() || !owner->HasShape() || !owner->Shape().IsSame(face)) continue;
+                        if (!context->IsSelected(owner)) context->AddOrRemoveSelected(owner, Standard_False);
+                        break;
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+}
+
 -(void)core3d_updateSelectedFacesWithPBR:(Core3DPBRMaterial*)pbr
                                 preset:(Core3DMaterial*)preset
                                  color:(Core3DColor*)color {
@@ -5739,39 +5778,7 @@ static inline void Core3DFacePBRRefuse(NSString *reason) { gCore3DFacePBRRefusal
         if (index > 0) repicks.emplace_back(style.root, index);
     }
     (void)viewer->redrawDocument();
-    if (!repicks.empty()) {
-        try {
-            OCC_CATCH_SIGNALS
-            AIS_ListOfInteractive shown;
-            context->DisplayedObjects(AIS_KOI_Shape, -1, shown);
-            for (AIS_ListIteratorOfListOfInteractive it(shown); it.More(); it.Next()) {
-                const auto drawn = Handle(AIS_Shape)::DownCast(it.Value());
-                if (drawn.IsNull() || drawn->Shape().IsNull()) continue;
-                const auto label = doc->ShapeLabel(drawn);
-                if (label.IsNull()) continue;
-                TopTools_IndexedMapOfShape faces;
-                bool mapped = false;
-                for (const auto& pick : repicks) {
-                    if (!pick.first.IsEqual(label)) continue;
-                    if (!mapped) { TopExp::MapShapes(drawn->Shape(), TopAbs_FACE, faces); mapped = true; }
-                    if (pick.second > faces.Extent()) continue;
-                    const TopoDS_Shape& face = faces.FindKey(pick.second);
-                    const Handle(SelectMgr_Selection)& selection =
-                        drawn->Selection(AIS_Shape::SelectionMode(TopAbs_FACE));
-                    if (selection.IsNull()) continue;
-                    for (const auto& sensitive : selection->Entities()) {
-                        if (sensitive.IsNull() || sensitive->BaseSensitive().IsNull()) continue;
-                        const auto owner = Handle(StdSelect_BRepOwner)::DownCast(
-                            sensitive->BaseSensitive()->OwnerId());
-                        if (owner.IsNull() || !owner->HasShape() || !owner->Shape().IsSame(face)) continue;
-                        if (!context->IsSelected(owner)) context->AddOrRemoveSelected(owner, Standard_False);
-                        break;
-                    }
-                }
-            }
-        } catch (...) {
-        }
-    }
+    Core3DRepickFacesAfterRedraw(context, doc, repicks);
     [self.materialController didChangeSelectionWithMaterials:@[] colors:@[]];
     [self.materialController didChangeSelectionWithPBRMaterials:values];
     context->UpdateCurrentViewer();
@@ -6711,6 +6718,150 @@ static inline void Core3DFacePBRRefuse(NSString *reason) { gCore3DFacePBRRefusal
                            | UIStateChangingHistory];
 }
 
+// Fix list A7 (CTO 29 Nov 16:20): with faces picked, a picture goes onto those faces only. It is the
+// picked face's own material (the face sub-shape label a face colour also uses), copied from the face's
+// current look with the picture added; the part's own material and its other faces are untouched.
+// One command, one Undo step; the faces stay picked after the redraw.
+-(BOOL)core3d_updateSelectedFacesWithBaseColorTexture:(const Handle(Image_Texture)&)authoredTexture
+                                                error:(NSError* _Nullable * _Nullable)error {
+    const auto viewer = GLController.viewer;
+    const auto context = viewer->AisContext();
+    const auto doc = viewer->getDocument();
+    const auto transaction = doc->ChangeDocument();
+    if (transaction.IsNull() || transaction->HasOpenCommand()) {
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnavailable,
+            @"Finish the current modeling operation before editing a texture.");
+    }
+    const auto shapes = XCAFDoc_DocumentTool::ShapeTool(transaction->Main());
+    if (shapes.IsNull()) {
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnavailable,
+            @"The material editor is not ready.");
+    }
+    struct FacePicture {
+        Handle(AIS_Shape) presentation;
+        TDF_Label root;
+        TopoDS_Shape face;
+        XCAFDoc_VisMaterialPBR material;
+        Handle(Image_Texture) emissive;
+    };
+    std::vector<FacePicture> pending;
+    Core3DTextureAuthoringBudget budget;
+#ifdef DEBUG
+    budget.maximumObjects = static_cast<Standard_Size>(_debugMaximumTextureAuthoringObjects);
+#endif
+    try {
+        for (context->InitSelected(); context->MoreSelected(); context->NextSelected()) {
+            const auto presentation = Handle(AIS_Shape)::DownCast(context->SelectedInteractive());
+            const auto owner = Handle(StdSelect_BRepOwner)::DownCast(context->SelectedOwner());
+            const auto root = presentation.IsNull() ? TDF_Label() : doc->ShapeLabel(presentation);
+            if (presentation.IsNull() || owner.IsNull() || !owner->HasShape()
+                || owner->Shape().ShapeType() != TopAbs_FACE || root.IsNull()
+                || !doc->IsPresentationEditable(presentation)
+                || !doc->IsEditableFreeSimpleDefinitionLabel(root)
+                || !doc->IsFaceOfCurrentShape(root, owner->Shape())) {
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+                    @"Pick faces of one editable part before choosing a picture.");
+            }
+            const auto face = owner->Shape();
+            if (std::any_of(pending.begin(), pending.end(), [&](const auto& old) {
+                    return old.root.IsEqual(root) && old.face.IsSame(face); })) continue;
+            if (pending.size() >= 64) {
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+                    @"Pick fewer faces before choosing a picture.");
+            }
+            if (!Core3DHasCompleteCachedTextureCoordinates(face, budget)) {
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorMissingTextureCoordinates,
+                    @"Every selected face needs existing usable texture coordinates.");
+            }
+            TDF_Label faceLabel;
+            shapes->FindSubShape(root, face, faceLabel);
+            const auto materialLabel = faceLabel.IsNull()
+                || XCAFDoc_VisMaterialTool::GetShapeMaterial(faceLabel).IsNull() ? root : faceLabel;
+            if (!doc->SupportsBaseColorTextureEditingForLabel(materialLabel)) {
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+                    @"This material contains texture maps that cannot be edited safely.");
+            }
+            XCAFDoc_VisMaterialPBR material;
+            if (!doc->TryEffectivePBRMaterialForLabel(materialLabel, material))
+                material = Core3DLegacyPBRMaterial(doc->MaterialNameForLabel(materialLabel),
+                                                   doc->ColorNameForLabel(materialLabel));
+            Handle(Image_Texture) emissive;
+            if (!material.EmissiveTexture.IsNull()) {
+                if (!Core3DValidateAuthoredTexture(material.EmissiveTexture)) {
+                    return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+                        @"The existing emissive texture cannot be preserved safely.");
+                }
+                emissive = material.EmissiveTexture;
+            }
+            material.BaseColorTexture = authoredTexture;
+            pending.push_back({presentation, root, face, material, emissive});
+        }
+    } catch (...) {
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+            @"Pick faces of one editable part before choosing a picture.");
+    }
+    if (pending.empty()) {
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorNoSelection,
+            @"Select at least one editable object.");
+    }
+    try {
+        transaction->NewCommand();
+        if (!transaction->HasOpenCommand()) {
+            return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                @"The texture edit could not be started.");
+        }
+        std::vector<OcctPBRMaterialUpdate> updates;
+        for (const auto& picture : pending) {
+            // Children 1...12 of a part hold its numbers and feature records; reserve them before the
+            // first AddSubShape, as the face colour route does.
+            Standard_Integer highWater = 12;
+            for (TDF_ChildIterator child(picture.root, Standard_False); child.More(); child.Next())
+                highWater = std::max(highWater, child.Value().Tag());
+            const Handle(TDF_TagSource) tags = TDF_TagSource::Set(picture.root);
+            if (tags.IsNull()) { Core3DAbortCommandNoThrow(transaction); return NO; }
+            tags->Set(std::max(highWater, tags->Get()));
+            const auto label = shapes->AddSubShape(picture.root, picture.face);
+            if (label.IsNull()) {
+                Core3DAbortCommandNoThrow(transaction);
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                    @"The texture edit could not be saved.");
+            }
+            updates.push_back({label, picture.material, authoredTexture, picture.emissive});
+        }
+        if (!doc->SaveObjectPBRMaterials(updates) || !transaction->CommitCommand()) {
+            Core3DAbortCommandNoThrow(transaction);
+            return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                @"The texture edit could not be saved.");
+        }
+    } catch (...) {
+        Core3DAbortCommandNoThrow(transaction);
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+            @"The texture edit could not be committed.");
+    }
+    doc->NotifyChanges();
+    NSMutableArray<Core3DPBRMaterial*>* values = [NSMutableArray array];
+    std::vector<std::pair<TDF_Label, Standard_Integer>> repicks;
+    for (const auto& picture : pending) {
+        doc->LoadObjectMeterial(picture.root, picture.presentation);
+        context->Redisplay(picture.presentation, Standard_False);
+        auto value = Core3DMakePBRMaterial(picture.material, YES, YES, NO, NO, NO, NO);
+        if (value) [values addObject:value];
+        TopTools_IndexedMapOfShape oldFaces;
+        if (!picture.presentation->Shape().IsNull())
+            TopExp::MapShapes(picture.presentation->Shape(), TopAbs_FACE, oldFaces);
+        const Standard_Integer index = oldFaces.FindIndex(picture.face);
+        if (index > 0) repicks.emplace_back(picture.root, index);
+    }
+    (void)viewer->redrawDocument();
+    Core3DRepickFacesAfterRedraw(context, doc, repicks);
+    [self.materialController didChangeSelectionWithMaterials:@[] colors:@[]];
+    [self.materialController didChangeSelectionWithPBRMaterials:values];
+    context->UpdateCurrentViewer();
+    [self viewDidChangeViewportPresentationState];
+    [self sendNotifyUIState:UIStateChangingApplyMaterial | UIStateChangingHistory];
+    return YES;
+}
+
 -(BOOL)updateSelectionWithBaseColorTextureData:(NSData*)textureData
                                      mediaType:(NSString*)mediaType
                                          error:(NSError* _Nullable * _Nullable)error {
@@ -6759,6 +6910,9 @@ static inline void Core3DFacePBRRefuse(NSString *reason) { gCore3DFacePBRRefusal
         return Core3DTextureAuthoringFailure(
             error, Core3DTextureAuthoringErrorUnavailable,
             @"Finish the current modeling operation before editing a texture.");
+    }
+    if (self.currentSelectionType == PrimitiveSelectionTypeFace) {
+        return [self core3d_updateSelectedFacesWithBaseColorTexture:authoredTexture error:error];
     }
 
     struct PendingTextureStyle {

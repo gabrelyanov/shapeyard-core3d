@@ -585,6 +585,39 @@ protected:
         return RWObj_CafWriter::writePositions(writer, progress, face);
     }
 
+    // CTO 29 Nov 21:20 (fix list A7): a face with a picture gets its texture coordinates fitted to 0..1
+    // over that face, as the editor shows it (one picture per face), instead of the surface's millimetres
+    // (the picture repeated about 16 x 10 times in Godot). Faces without a picture are written as before.
+    bool writeTextCoords(RWObj_ObjWriterContext& writer,
+                         Message_LazyProgressScope& progress,
+                         const RWMesh_FaceIterator& face) override {
+        // An imported triangle mesh (a face with no surface) keeps the coordinates its file brought.
+        TopLoc_Location surfaceLocation;
+        if (face.FaceStyle().BaseColorTexture().IsNull()
+            || BRep_Tool::Surface(face.Face(), surfaceLocation).IsNull()) {
+            return RWObj_CafWriter::writeTextCoords(writer, progress, face);
+        }
+        double u0 = std::numeric_limits<double>::infinity(), v0 = u0, u1 = -u0, v1 = -u0;
+        for (Standard_Integer node = face.NodeLower(); node <= face.NodeUpper(); ++node) {
+            const gp_Pnt2d uv = face.NodeTexCoord(node);
+            if (!std::isfinite(uv.X()) || !std::isfinite(uv.Y())) continue;
+            u0 = std::min(u0, uv.X()); u1 = std::max(u1, uv.X());
+            v0 = std::min(v0, uv.Y()); v1 = std::max(v1, uv.Y());
+        }
+        const double du = u1 - u0, dv = v1 - v0;
+        const bool fitsU = std::isfinite(du) && du > 0.0, fitsV = std::isfinite(dv) && dv > 0.0;
+        for (Standard_Integer node = face.NodeLower(); node <= face.NodeUpper() && progress.More();
+             ++node, progress.Next()) {
+            const gp_Pnt2d uv = face.NodeTexCoord(node);
+            const double u = fitsU ? (uv.X() - u0) / du : uv.X();
+            const double v = fitsV ? (uv.Y() - v0) / dv : uv.Y();
+            if (!writer.WriteTexCoord(Graphic3d_Vec2(static_cast<float>(u), static_cast<float>(v)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
 protected:
     void addFaceInfo(
         const RWMesh_FaceIterator& face,
