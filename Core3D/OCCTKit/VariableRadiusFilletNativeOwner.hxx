@@ -324,19 +324,36 @@ inline bool Prepare(OcctDocument& document, const TDF_Label& label,
             || !document.CaptureVariableRadiusFilletOwner(label, prepared.before)
             || !prepared.before.valid()
             || !ReadShape(candidateShapeBytes, prepared.candidate)
-            || fault == FaultPoint::Prepare
-            || !NormalizeIdentity(prepared.before, requestedLaw, prepared.lawBytes, intent))
+            || fault == FaultPoint::Prepare) {
             return false;
+        }
+        // Round 17 model 11, M11-2: a Ramp on another edge of a part that
+        // already holds one is a new Ramp on the part as it is now. Its owner
+        // replaces the old one inside the same step (the first Ramp stays in
+        // the shape, as a fixed round), so one Undo gives the old owner back.
+        const bool anotherEdge = prepared.before.present
+            && topologyIndex != prepared.before.topologyIndex
+            && intent == EditIntent::Ordinary;
+        if (anotherEdge) {
+            prepared.lawBytes = requestedLaw;
+            if (!CanonicalLaw(prepared.lawBytes)) {
+                return false;
+            }
+        } else if (!NormalizeIdentity(prepared.before, requestedLaw, prepared.lawBytes, intent)) {
+            return false;
+        }
         UUID feature = prepared.before.feature;
         std::vector<std::uint8_t> base = prepared.before.baseBytes;
-        if (!prepared.before.present) {
+        if (!prepared.before.present || anotherEdge) {
             if (!MintFeature(feature)) return false;
             base = prepared.before.currentBytes;
         } else {
             topologyIndex = prepared.before.topologyIndex;
         }
         if (!EncodeOwner(feature, topologyIndex, prepared.lawBytes,
-                         base, prepared.ownerBytes)) return false;
+                         base, prepared.ownerBytes)) {
+            return false;
+        }
 
         dependent_replay::Candidate replayCandidate;
         replayCandidate.targetEntityIdentifier =
