@@ -428,7 +428,7 @@ NSArray<NSString *> *CaptureSelectedExportIdentifiers(Core3DSceneSnapshot *snaps
         return refuse(@"obj-color-convention");
     }
     if (meshQuality < Core3DExportMeshQualityViewport
-        || meshQuality > Core3DExportMeshQualityFine
+        || meshQuality > Core3DExportMeshQualityLight
         || (meshQuality != Core3DExportMeshQualityViewport
             && exportType != ExportTypeObj && exportType != ExportTypeStl && exportType != ExportTypeGltf)) {
         return refuse(@"mesh-quality");
@@ -546,7 +546,10 @@ NSArray<NSString *> *CaptureSelectedExportIdentifiers(Core3DSceneSnapshot *snaps
             deflectionType = Aspect_TOD_RELATIVE;
             // Dimensionless chord coefficients and angles in radians. These
             // belong to the export operation, never the live AIS drawer.
-            deviationCoefficient = meshQuality == Core3DExportMeshQualityCoarse
+            // Light starts from Coarse's chord (CTO 30 Nov 04:07); its turn
+            // angle is chosen per part in the export operation.
+            deviationCoefficient = (meshQuality == Core3DExportMeshQualityCoarse
+                    || meshQuality == Core3DExportMeshQualityLight)
                 ? 0.01 : (meshQuality == Core3DExportMeshQualityFine ? 0.00025 : 0.001);
             // Fine also resolves angular curvature on swept surfaces. A chord
             // coefficient alone can admit visibly coarser large-radius turns.
@@ -556,7 +559,8 @@ NSArray<NSString *> *CaptureSelectedExportIdentifiers(Core3DSceneSnapshot *snaps
             // and the desk lamp's shade alone was 318,838 triangles. The one
             // constant to set back to 7.5 to reverse.
             const Standard_Real fineDeviationAngleDegrees = 12.0;
-            deviationAngle = (meshQuality == Core3DExportMeshQualityCoarse
+            deviationAngle = ((meshQuality == Core3DExportMeshQualityCoarse
+                    || meshQuality == Core3DExportMeshQualityLight)
                 ? 30.0 : (meshQuality == Core3DExportMeshQualityFine
                     ? fineDeviationAngleDegrees : 20.0))
                 * M_PI / 180.0;

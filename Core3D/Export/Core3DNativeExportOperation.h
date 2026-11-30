@@ -14,6 +14,11 @@ typedef NS_ENUM(NSInteger, Core3DExportMeshQuality) {
     Core3DExportMeshQualityCoarse,
     Core3DExportMeshQualityStandard,
     Core3DExportMeshQualityFine,
+    //! Game export step 2 (CTO 30 Nov 04:07): Coarse's chord for the whole
+    //! model, each part meshed with a turn angle by its size (more pieces per
+    //! turn on big parts, fewer on small ones). Appended so saved raw values
+    //! keep their meaning.
+    Core3DExportMeshQualityLight,
 };
 
 //! OBJ material coefficient convention. Current preserves the existing mixed
