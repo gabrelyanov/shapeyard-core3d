@@ -18562,6 +18562,7 @@ Standard_Integer OcctDocument::SupportedGeometryExportFormats() const
             | static_cast<Standard_Integer>(OcctGeometryExportFormat::Gltf)
             | static_cast<Standard_Integer>(OcctGeometryExportFormat::Step);
         Standard_Size aDefinitionCount = 0;
+        Standard_Size aSolidDefinitionCount = 0;
         for (Standard_Integer anIndex = 1;
              anIndex <= aLabels.Length(); ++anIndex) {
             const TDF_Label& aLabel = aLabels.Value(anIndex);
@@ -18583,16 +18584,141 @@ Standard_Integer OcctDocument::SupportedGeometryExportFormats() const
                 GeometryRepresentationForLabel(aLabel);
             if (aRepresentation
                 == OcctGeometryRepresentation::TriangleMesh) {
-                aFormats &= ~static_cast<Standard_Integer>(
-                    OcctGeometryExportFormat::Step);
+                continue;
             } else if (aRepresentation
                     != OcctGeometryRepresentation::LegacyUnknown
                 && aRepresentation
                     != OcctGeometryRepresentation::BRep) {
                 return 0;
             }
+            ++aSolidDefinitionCount;
+        }
+        // Fix list A8 (CTO 30 Nov 10:07): a mesh part no longer switches STEP
+        // off for the whole project. STEP stays while one solid definition
+        // exists; the STEP export leaves mesh parts out and says so.
+        if (aSolidDefinitionCount == 0) {
+            aFormats &= ~static_cast<Standard_Integer>(
+                OcctGeometryExportFormat::Step);
         }
         return aDefinitionCount > 0 ? aFormats : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+Standard_Integer OcctDocument::GeometryKindsForRoot(
+    const TDF_Label& root) const
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (myOcafDoc.IsNull() || root.IsNull()
+            || root.Data() != myOcafDoc->GetData()
+            || !XCAFDoc_DocumentTool::CheckShapeTool(myOcafDoc->Main())) {
+            return 0;
+        }
+        const Handle(XCAFDoc_ShapeTool) aShapeTool =
+            XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
+        Standard_Integer aKinds = 0;
+        Standard_Size aVisited = 0;
+        std::function<bool(const TDF_Label&, int)> visit =
+            [&](const TDF_Label& theLabel, const int theDepth) -> bool {
+            if (theDepth > 64 || ++aVisited > kMaximumGeometryDocumentLabels) {
+                return false;
+            }
+            TDF_Label aDefinition = theLabel;
+            if (XCAFDoc_ShapeTool::IsReference(aDefinition)) {
+                TDF_Label aReferred;
+                if (!XCAFDoc_ShapeTool::GetReferredShape(aDefinition, aReferred)) {
+                    return false;
+                }
+                aDefinition = aReferred;
+            }
+            if (XCAFDoc_ShapeTool::IsAssembly(aDefinition)) {
+                TDF_LabelSequence aComponents;
+                XCAFDoc_ShapeTool::GetComponents(aDefinition, aComponents, Standard_False);
+                for (TDF_LabelSequence::Iterator aComponent(aComponents);
+                     aComponent.More(); aComponent.Next()) {
+                    if (!visit(aComponent.Value(), theDepth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (!IsGeometryDefinitionLabel(myOcafDoc, aShapeTool, aDefinition)) {
+                return true;
+            }
+            const OcctGeometryRepresentation aRepresentation =
+                GeometryRepresentationForLabel(aDefinition);
+            if (aRepresentation == OcctGeometryRepresentation::TriangleMesh) {
+                aKinds |= OcctRootHoldsMesh;
+            } else if (aRepresentation == OcctGeometryRepresentation::BRep
+                || aRepresentation == OcctGeometryRepresentation::LegacyUnknown) {
+                aKinds |= OcctRootHoldsSolid;
+            } else {
+                return false;
+            }
+            return true;
+        };
+        return visit(root, 0) ? aKinds : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+Standard_Integer OcctDocument::ShownRootGeometryKinds(
+    Standard_Integer* theMeshOnlyRootCount) const
+{
+    if (theMeshOnlyRootCount != nullptr) {
+        *theMeshOnlyRootCount = 0;
+    }
+    RetainedValidationOperationScope validationOperation;
+    try {
+        OCC_CATCH_SIGNALS
+        if (myOcafDoc.IsNull()
+            || !XCAFDoc_DocumentTool::CheckShapeTool(myOcafDoc->Main())) {
+            return 0;
+        }
+        const Handle(XCAFDoc_ShapeTool) aShapeTool =
+            XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
+        Handle(XCAFDoc_LayerTool) aLayerTool;
+        if (XCAFDoc_DocumentTool::CheckLayerTool(myOcafDoc->Main())) {
+            aLayerTool = XCAFDoc_DocumentTool::LayerTool(myOcafDoc->Main());
+        }
+        core3d::pattern_owner::RetainedPresentationIndex aRetained;
+        if (!core3d::pattern_owner::CaptureRetainedPresentationIndex(
+                myOcafDoc, aRetained)) {
+            return 0;
+        }
+        TDF_LabelSequence aRoots;
+        aShapeTool->GetFreeShapes(aRoots);
+        Standard_Integer aKinds = 0;
+        for (TDF_LabelSequence::Iterator aRoot(aRoots); aRoot.More(); aRoot.Next()) {
+            const TDF_Label& aLabel = aRoot.Value();
+            if (aShapeTool->GetShape(aLabel).IsNull()) {
+                continue;
+            }
+            // The export operation's own rule for a part the user hid.
+            bool aLayersVisible = true;
+            TDF_LabelSequence aLayers;
+            if (!aLayerTool.IsNull() && aLayerTool->GetLayers(aLabel, aLayers)) {
+                for (TDF_LabelSequence::Iterator aLayer(aLayers); aLayer.More(); aLayer.Next()) {
+                    if (!aLayerTool->IsVisible(aLayer.Value())) { aLayersVisible = false; break; }
+                }
+            }
+            if (!core3d::pattern_owner::EffectiveVisibility(
+                    XCAFDoc_ColorTool::IsVisible(aLabel) == Standard_True, aLayersVisible,
+                    core3d::pattern_owner::StateForEntityIdentifier(
+                        aRetained, EntityIdentifierForLabel(aLabel)))) {
+                continue;
+            }
+            const Standard_Integer aRootKinds = GeometryKindsForRoot(aLabel);
+            if (theMeshOnlyRootCount != nullptr
+                && aRootKinds == OcctRootHoldsMesh) {
+                ++*theMeshOnlyRootCount;
+            }
+            aKinds |= aRootKinds;
+        }
+        return aKinds;
     } catch (...) {
         return 0;
     }
