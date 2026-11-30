@@ -8341,6 +8341,7 @@ struct EnclosureSolidGeometry {
     retained_edge_treatment::ReplayBudget treatmentBudget;
     // D253 source-edit rebind inputs: main-thread verified value data only.
     std::optional<retained_edge_treatment::SourceRebindRoles> treatmentRebind;
+    std::shared_ptr<const retained_edge_treatment::SourceRebindProof> treatmentRebindProof;
     std::optional<retained_edge_treatment::BaseRecipe> treatmentRebuildSource;
 };
 struct CutSolidGeometry {
@@ -10172,16 +10173,29 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareStoredEnclosureRebuild(
             // A source edit moves native edges; the stored selector witnesses
             // must be verified against the old source and rebound against the
             // actually rebuilt stage, never replayed with stale midpoints.
-            et::SourceRebindRoles roles;et::ReplayBudget rebindBudget=original.edgeTreatment->chargedBudget_;et::Refusal rebindRefusal=et::Refusal::ReplayMismatch;
+            auto roles=std::shared_ptr<et::SourceRebindRoles>(new et::SourceRebindRoles);et::ReplayBudget rebindBudget=original.edgeTreatment->chargedBudget_;et::Refusal rebindRefusal=et::Refusal::ReplayMismatch;
             if(!et::CaptureSourceRebindRoles(original.edgeTreatment->base_,*original.edgeTreatment->definition_,
-                original.edgeTreatment->definitionBytes_,rebindBudget,rebindRefusal,roles)){
+                original.edgeTreatment->definitionBytes_,rebindBudget,rebindRefusal,*roles)){
 #if DEBUG
                 std::fprintf(stderr,"M111_ENCLOSURE_PREPARE capture refused refusal=%d steps=%zu\n",int(rebindRefusal),original.edgeTreatment->definition_->steps.size());
 #endif
                 return {};}
+            // As for a Profile edit: the roles captured and charged here are
+            // issued once as a proof bound to this edit's live operation, so
+            // the commit verifies that very capture instead of capturing the
+            // old source a second time on the same operation's allowance.
+            auto capture=std::shared_ptr<et::EnclosureRebindCapture>(new et::EnclosureRebindCapture);
+            capture->snapshot_=original.edgeTreatment;capture->nonce_=original.edgeTreatment->nonce_;
+            auto proof=std::shared_ptr<et::SourceRebindProof>(new et::SourceRebindProof);
+            proof->enclosureOperation_=capture;proof->snapshot_=original.edgeTreatment;proof->roles_=roles;
+            proof->ownerLabel_=original.edgeTreatment->ownerLabel_;proof->sourceLabel_=original.edgeTreatment->sourceLabel_;
+            proof->fence_=original.edgeTreatment->owner_.fence;proof->nonce_=original.edgeTreatment->nonce_;
+            proof->sourceBytes_=original.edgeTreatment->sourceBytes_;proof->treatmentBytes_=original.edgeTreatment->definitionBytes_;
+            proof->admittedBudget_=rebindBudget;capture->sourceRebindProof_=proof;
             auto enclosureGeometry=std::get<std::shared_ptr<EnclosureSolidGeometry>>(work->geometry);
-            enclosureGeometry->treatmentRebind=std::move(roles);enclosureGeometry->treatmentRebuildSource=parameters;enclosureGeometry->treatmentBudget=rebindBudget;
+            enclosureGeometry->treatmentRebind=*roles;enclosureGeometry->treatmentRebindProof=std::move(proof);enclosureGeometry->treatmentRebuildSource=parameters;enclosureGeometry->treatmentBudget=rebindBudget;
             work->edgeTreatmentSnapshot=original.edgeTreatment;work->edgeTreatmentEdit=retained_edge_treatment::RebuildSource{parameters};
+            record.requested.enclosureRebindCapture=std::move(capture);
         }
         record.requested.label = label; record.requested.presentation = selected;
         record.requested.shape = record.previous.shape; record.requested.transform = record.previous.transform;
@@ -11139,7 +11153,7 @@ OrdinaryEditResult Core3DViewer::commitNativeSolid(const std::shared_ptr<NativeS
                 if(const auto profileGeometry=std::get_if<std::shared_ptr<ProfileSolidGeometry>>(&work->geometry)){
                     if(!*profileGeometry||!(*profileGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*profileGeometry)->treatmentDefinition;treatment->base_=(*profileGeometry)->treatmentBase;treatment->proofs_=(*profileGeometry)->treatmentProofs;treatment->budget_=(*profileGeometry)->treatmentBudget;treatment->sourceRebindProof_=(*profileGeometry)->treatmentRebindProof;
                 }else if(const auto enclosureGeometry=std::get_if<std::shared_ptr<EnclosureSolidGeometry>>(&work->geometry)){
-                    if(!*enclosureGeometry||!(*enclosureGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*enclosureGeometry)->treatmentDefinition;treatment->base_=(*enclosureGeometry)->treatmentBase;treatment->proofs_=(*enclosureGeometry)->treatmentProofs;treatment->budget_=(*enclosureGeometry)->treatmentBudget;
+                    if(!*enclosureGeometry||!(*enclosureGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*enclosureGeometry)->treatmentDefinition;treatment->base_=(*enclosureGeometry)->treatmentBase;treatment->proofs_=(*enclosureGeometry)->treatmentProofs;treatment->budget_=(*enclosureGeometry)->treatmentBudget;treatment->sourceRebindProof_=(*enclosureGeometry)->treatmentRebindProof;
                 }else if(const auto loftGeometry=std::get_if<std::shared_ptr<LoftSolidGeometry>>(&work->geometry)){
                     if(!*loftGeometry||!(*loftGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*loftGeometry)->treatmentDefinition;treatment->base_=(*loftGeometry)->treatmentBase;treatment->proofs_=(*loftGeometry)->treatmentProofs;treatment->budget_=(*loftGeometry)->treatmentBudget;
                 }else return OrdinaryEditResult::Invalid;

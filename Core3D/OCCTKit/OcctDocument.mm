@@ -2026,7 +2026,28 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
     readback={};refusal=Refusal::StageFailed;
     std::unique_ptr<core3d::treatment_history::Companion> treatmentCompanion;
     bool beforeCaptured = false;
-    const auto fail = [this, &treatmentCompanion, &beforeCaptured]() noexcept {
+#if DEBUG
+    const ReplayBudget* m111Budget = nullptr; const ReplayBudget* m111Entry = nullptr;
+#endif
+    const auto fail = [this, &treatmentCompanion, &beforeCaptured
+#if DEBUG
+        , &m111Budget, &m111Entry, &refusal
+#endif
+        ]() noexcept {
+#if DEBUG
+        if (m111Budget && m111Entry) {
+            std::size_t sites[int(core3d::retained_topology_budget::Site::Count)] = {};
+            for (int k = 0; k < int(core3d::retained_topology_budget::Site::Count); ++k)
+                sites[k] = m111Budget->visitsBySite[k] - m111Entry->visitsBySite[k];
+            { char line[1200]; int at = std::snprintf(line, sizeof line, "M111_SITES entry/stage:");
+              for (int k = 1; k < int(core3d::retained_topology_budget::Site::Count) && at < 1100; ++k)
+                  if (m111Entry->visitsBySite[k] || sites[k]) at += std::snprintf(line + at, sizeof line - at, " c%d=%zu/%zu", k, m111Entry->visitsBySite[k], sites[k]);
+              std::fprintf(stderr, "%s\n", line); }
+            std::fprintf(stderr, "M111_STAGEBUDGET refusal=%d entryVisits=%zu visits=%zu stages=%zu denied=%d req=%zu c14=%zu c15=%zu c16=%zu c17=%zu c18=%zu c13=%zu c11=%zu c12=%zu c28=%zu c01=%zu\n",
+                int(refusal), m111Entry->topologyVisits, m111Budget->topologyVisits, m111Budget->buildStages,
+                int(m111Budget->firstDeniedSite), m111Budget->firstDeniedRequested, sites[14], sites[15], sites[16], sites[17], sites[18], sites[13], sites[11], sites[12], sites[28], sites[1]);
+        }
+#endif
         if (beforeCaptured && treatmentCompanion && !myPendingTreatmentCompanion) {
             treatmentCompanion->afterCaptured = false;
             myPendingTreatmentCompanion = std::move(treatmentCompanion);
@@ -2055,7 +2076,9 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
         // subsequent branch below.
         ReplayBudget stageBudget=built.budget_;
 #if DEBUG
+        m111Budget=&stageBudget;
         const ReplayBudget b2StageEntry=built.budget_;
+        m111Entry=&b2StageEntry;
         const B2BudgetStageGuard b2StageGuard{b2StageEntry,stageBudget,"commit-stage"};
 #endif
         if(!VerifyCurrent(built.base_,built.result_,built.definition_,built.proofs_,stageBudget,refusal))
@@ -2221,8 +2244,18 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
             if(built.sourceRebindProof_){
                 const auto& proof=built.sourceRebindProof_;
                 const auto operation=proof->operation_.lock();
-                if(!operation||operation->sourceRebindProof_!=proof
-                    ||operation->snapshot_.get()!=&original
+                const auto enclosureOperation=proof->enclosureOperation_.lock();
+                // Exactly one live operation issued this proof and still
+                // holds it for this snapshot: a Profile edit's capture or a
+                // Case edit's capture (whose request is a Case recipe).
+                const bool profileBound=operation&&!enclosureOperation
+                    &&operation->sourceRebindProof_==proof&&operation->snapshot_.get()==&original;
+                const bool enclosureBound=enclosureOperation&&!operation
+                    &&enclosureOperation->sourceRebindProof_==proof
+                    &&enclosureOperation->snapshot_.get()==&original
+                    &&enclosureOperation->nonce_==original.nonce_
+                    &&std::holds_alternative<core3d::enclosure::Parameters>(rebuild->requested);
+                if(!(profileBound||enclosureBound)
                     ||proof->snapshot_.get()!=&original||!proof->roles_
                     ||!proof->ownerLabel_.IsEqual(original.ownerLabel_)
                     ||!proof->sourceLabel_.IsEqual(original.sourceLabel_)
