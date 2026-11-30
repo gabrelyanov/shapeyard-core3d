@@ -2629,11 +2629,13 @@ void MeshPrivateExportSurfaces(
     struct MeshPiece {
         TopoDS_Shape shape;
         Standard_Real deflection;
+        Standard_Real angle;
     };
     std::vector<MeshPiece> pieces;
-    const auto addPiece = [&](const TopoDS_Shape& source, const Standard_Real pieceDeflection) {
+    const auto addPiece = [&](const TopoDS_Shape& source, const Standard_Real pieceDeflection,
+                              const Standard_Real pieceAngle) {
         if (!qualityPreset) {
-            pieces.push_back({source, pieceDeflection});
+            pieces.push_back({source, pieceDeflection, pieceAngle});
             return;
         }
         TopoDS_Compound geometricFaces;
@@ -2646,7 +2648,7 @@ void MeshPrivateExportSurfaces(
                 hasGeometricFaces = true;
             }
         }
-        if (hasGeometricFaces) { pieces.push_back({geometricFaces, pieceDeflection}); }
+        if (hasGeometricFaces) { pieces.push_back({geometricFaces, pieceDeflection, pieceAngle}); }
     };
     const bool perPartFine = std::isfinite(ownSizeFloor) && ownSizeFloor > 0.0
         && state->deflectionType == Aspect_TOD_RELATIVE
@@ -2660,10 +2662,42 @@ void MeshPrivateExportSurfaces(
             if (!seenParts.Add(part)) { continue; }
             const Standard_Real own = StdPrs_ToolTriangulatedShape::GetDeflection(part, drawer);
             addPiece(part, std::max<Standard_Real>(
-                std::isfinite(own) && own > 0.0 ? own : wholeDeflection, ownSizeFloor));
+                std::isfinite(own) && own > 0.0 ? own : wholeDeflection, ownSizeFloor),
+                state->deviationAngle);
+        }
+    } else if (state->meshQuality == Core3DExportMeshQualityLight
+               && state->deflectionType == Aspect_TOD_RELATIVE) {
+        // Light (game export step 2, CTO 30 Nov 04:07): ONE chord for the whole
+        // model, Coarse's, and per part a turn angle by its size. A part's size
+        // against the model's is its own relative deflection against the whole
+        // one (both are 4 x coefficient x largest box side). Pieces per full turn
+        // N = clamp(round(24 x part/model), 6, 24): a part half the model's size
+        // keeps Coarse's 12, the biggest get up to 24, rivets and knurls 6.
+        // Measured 30 Nov (real chest v3 / lamp v2 / crate, OBJ): x24 gives
+        // 9,292 / 7,440 / 18,372 (Coarse 13,670 / 10,116 / 22,204); x36 put
+        // the crate over the 20,000 game budget (21,722).
+        // Groups (compounds) are opened so each part is sized on its own.
+        constexpr double kLightSizeToPieces = 24.0, kLightMostPiecesPerTurn = 24.0, kLightFewestPiecesPerTurn = 6.0;
+        TopTools_MapOfShape seenParts;
+        std::vector<TopoDS_Shape> open{compound.Located(TopLoc_Location())};
+        while (!open.empty()) {
+            ThrowIfCancelled(state);
+            const TopoDS_Shape shape = open.back();
+            open.pop_back();
+            if (shape.ShapeType() == TopAbs_COMPOUND) {
+                for (TopoDS_Iterator children(shape); children.More(); children.Next())
+                    open.push_back(children.Value().Located(TopLoc_Location()));
+                continue;
+            }
+            if (!seenParts.Add(shape)) { continue; }
+            const Standard_Real own = StdPrs_ToolTriangulatedShape::GetDeflection(shape, drawer);
+            const double ratio = std::isfinite(own) && own > 0.0 ? std::min(1.0, own / wholeDeflection) : 1.0;
+            const double piecesPerTurn = std::clamp(std::round(kLightSizeToPieces * ratio),
+                kLightFewestPiecesPerTurn, kLightMostPiecesPerTurn);
+            addPiece(shape, wholeDeflection, 2.0 * M_PI / piecesPerTurn);
         }
     } else {
-        addPiece(compound, wholeDeflection);
+        addPiece(compound, wholeDeflection, state->deviationAngle);
     }
 
     Message_ProgressScope piecesScope(whole.Next(4), "Refine export mesh",
@@ -2672,6 +2706,7 @@ void MeshPrivateExportSurfaces(
     for (const MeshPiece& piece : pieces) {
         const TopoDS_Shape& meshingShape = piece.shape;
         const Standard_Real deflection = piece.deflection;
+        const Standard_Real pieceAngle = piece.angle;
         Message_ProgressRange pieceRange = piecesScope.Next();
         if (!qualityPreset && BRepTools::Triangulation(meshingShape, deflection)) { continue; }
         // Four existing attempts stay byte-for-byte in order. STL, OBJ and glTF may
@@ -2730,7 +2765,7 @@ void MeshPrivateExportSurfaces(
             if (perPartFine) { target = std::max(target, std::min(deflection, ownSizeFloor)); }
             BRepMesh_IncrementalMesh mesher;
             mesher.ChangeParameters().Deflection = target;
-            mesher.ChangeParameters().Angle = state->deviationAngle;
+            mesher.ChangeParameters().Angle = pieceAngle;
             mesher.ChangeParameters().InParallel = Standard_True;
             bool controlInterior = attempt > 0;
 #ifdef DEBUG
@@ -2738,7 +2773,7 @@ void MeshPrivateExportSurfaces(
 #endif
             if (controlInterior) {
                 mesher.ChangeParameters().DeflectionInterior = target;
-                mesher.ChangeParameters().AngleInterior = state->deviationAngle;
+                mesher.ChangeParameters().AngleInterior = pieceAngle;
                 mesher.ChangeParameters().EnableControlSurfaceDeflectionAllSurfaces = Standard_True;
             }
             mesher.SetShape(meshingShape);
@@ -3860,7 +3895,7 @@ bool DebugMeshSavedGroupPrivateSurfaces(const TopoDS_Shape& shape) noexcept {
         || objColorConvention > Core3DOBJColorConventionEncoded
         || (exportType != ExportTypeObj && objColorConvention != Core3DOBJColorConventionCurrent)
         || meshQuality < Core3DExportMeshQualityViewport
-        || meshQuality > Core3DExportMeshQualityFine
+        || meshQuality > Core3DExportMeshQualityLight
         || (meshQuality != Core3DExportMeshQualityViewport
             && exportType == ExportTypeStep)
         || (deflectionType != Aspect_TOD_ABSOLUTE
