@@ -2158,8 +2158,22 @@ std::vector<TDF_Label> BridgeMetalPresetMaterials(
     // One material per preset and picked colour: the colour a user picks over
     // a preset is the part's colour on screen (ApplyPreset, then the colour),
     // and a VisMaterial hides the surface colour from the writer.
+    // Names follow the FBX rule (CTO 30 Nov 22:08, ModelEditorFBXExporter
+    // colourName): the preset's name only while the picked colour is the
+    // preset's own (OcctSceneSnapshotBuilder clears presetName otherwise),
+    // "Colour_<sRGB hex>" for a recoloured preset, "_2", "_3" for a second set
+    // of values under the same name, only letters, digits and "_". Recoloured
+    // parts with equal values share one material, as FBX shares one record.
     std::map<std::pair<int, int>, TDF_Label> presetMaterials;
-    std::map<int, int> presetUses;
+    std::map<std::array<double, 6>, TDF_Label> colourMaterials;
+    std::set<std::string> usedNames;
+    const auto uniqueName = [&usedNames](const std::string& base) {
+        std::string candidate = base;
+        for (int suffix = 2; !usedNames.insert(candidate).second; ++suffix) {
+            candidate = base + "_" + std::to_string(suffix);
+        }
+        return candidate;
+    };
     for (Standard_Integer index = 1;
          index <= rootLabels.Length();
          ++index) {
@@ -2184,25 +2198,50 @@ std::vector<TDF_Label> BridgeMetalPresetMaterials(
         Quantity_NameOfColor picked = Quantity_NOC_GRAY80;
         const bool hasPicked = document->TryColorNameForLabel(label, picked)
             && picked >= Quantity_NOC_BLACK && picked <= Quantity_NOC_WHITE;
-        TDF_Label& materialLabel = presetMaterials[{
-            static_cast<int>(preset), hasPicked ? static_cast<int>(picked) : -1}];
+        XCAFDoc_VisMaterialPBR metal;
+        metal.IsDefined = Standard_True;
+        metal.BaseColor = hasPicked
+            ? Quantity_ColorRGBA(Quantity_Color(picked), pbr.Color().Alpha())
+            : pbr.Color();
+        metal.Metallic = pbr.Metallic();
+        metal.Roughness = pbr.NormalizedRoughness();
+        metal.RefractionIndex = pbr.IOR();
+        const bool recoloured = hasPicked
+            && picked != aspect.Color().Name();
+        const Quantity_Color& rgb = metal.BaseColor.GetRGB();
+        TDF_Label& materialLabel = recoloured
+            ? colourMaterials[{rgb.Red(), rgb.Green(), rgb.Blue(), metal.BaseColor.Alpha(),
+                               metal.Metallic, metal.Roughness}]
+            : presetMaterials[{
+                static_cast<int>(preset), hasPicked ? static_cast<int>(picked) : -1}];
         if (materialLabel.IsNull()) {
-            XCAFDoc_VisMaterialPBR metal;
-            metal.IsDefined = Standard_True;
-            metal.BaseColor = hasPicked
-                ? Quantity_ColorRGBA(Quantity_Color(picked), pbr.Color().Alpha())
-                : pbr.Color();
-            metal.Metallic = pbr.Metallic();
-            metal.Roughness = pbr.NormalizedRoughness();
-            metal.RefractionIndex = pbr.IOR();
             Handle(XCAFDoc_VisMaterial) material = new XCAFDoc_VisMaterial();
             material->SetPbrMaterial(metal);
-            // "Chrome", then "Chrome 2" ... for the same preset in another colour.
-            TCollection_AsciiString name(aspect.MaterialName());
-            const int sameName = presetUses[static_cast<int>(preset)]++;
-            if (sameName > 0) {
-                name += TCollection_AsciiString(" ") + TCollection_AsciiString(sameName + 1);
+            std::string base;
+            if (!recoloured) {
+                // The preset's name as FBX writes it: letters, digits, "_".
+                for (const char c : std::string(aspect.MaterialName())) {
+                    base += (static_cast<unsigned char>(c) < 0x80 && std::isalnum(static_cast<unsigned char>(c)))
+                        || c == '_' ? c : '_';
+                }
+                const auto first = base.find_first_not_of('_');
+                base = first == std::string::npos
+                    ? std::string() : base.substr(first, base.find_last_not_of('_') - first + 1).substr(0, 72);
             }
+            if (base.empty() || std::isdigit(static_cast<unsigned char>(base.front()))) {
+                // "Colour_" + the sRGB hex of the linear colour, rounded as FBX rounds it.
+                const auto srgb = [](double value) {
+                    const double linear = std::min(std::max(static_cast<double>(static_cast<float>(value)), 0.0), 1.0);
+                    const double encoded = linear <= 0.0031308
+                        ? 12.92 * linear : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+                    return static_cast<int>(std::round(encoded * 255.0));
+                };
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "%02X%02X%02X",
+                    srgb(rgb.Red()), srgb(rgb.Green()), srgb(rgb.Blue()));
+                base = std::string("Colour_") + hex;
+            }
+            const TCollection_AsciiString name(uniqueName(base).c_str());
             materialLabel = materialTool->AddMaterial(material, name);
             if (materialLabel.IsNull()) {
                 continue;
