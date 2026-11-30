@@ -13452,8 +13452,12 @@ namespace {
 // Which parts the plain Join / Cut / Overlap takes: plain parts, earlier Join/Cut results
 // (their record is dropped) and parts with a saved Hole (that cut is baked in the same
 // step). The preview and Apply use this one rule, so a preview is never followed by "no".
+// `admitTube`: Join, Cut and Overlap also take a Tube made along a Path (fix list A3, 29 Nov:
+// Select all > Join of such a Tube and a cylinder said "Use two solid parts", while a Sweep of the
+// same shape joined). Its recipe is baked in the same step, as for a Case or a Sweep, and Undo
+// brings it back. Push-pull and Hole keep their own rule (they pass false).
 bool BakedBooleanAdmits(const OcctDocument& document, const TDF_Label& label,
-    TDF_Label& bakedRecord) noexcept {
+    TDF_Label& bakedRecord, bool admitTube = false) noexcept {
     try {
         bakedRecord.Nullify();
         const auto coverage = document.RetainedRecipeCoverageForLabel(label);
@@ -13461,8 +13465,11 @@ bool BakedBooleanAdmits(const OcctDocument& document, const TDF_Label& label,
             && core3d::composite_recipe::HasRecord(label)) {
             core3d::composite_recipe::Record composite;
             if (!core3d::composite_recipe::Read(document.Document(), label, composite)
-                || !composite.value || composite.label.IsNull()
-                || !OriginalsFeature(composite.value->definition)) return false;
+                || !composite.value || composite.label.IsNull()) return false;
+            // An earlier Join / Cut result, or (Join, Cut, Overlap only) a plain Tube made along
+            // a Path: the engine's own Tube rule, the one Duplicate and Mirror use for a plain copy.
+            if (!OriginalsFeature(composite.value->definition)
+                && !(admitTube && document.CanCopySpatialSweepAsPlainSolid(label))) return false;
             bakedRecord = composite.label;
             return true;
         }
@@ -13511,7 +13518,8 @@ bool BakedBooleanPreviewShape(const Handle(OcctDocument)& document,
     refusal = "unsupported-source";
     if (document.IsNull() || target.IsNull() || tool.IsNull() || target.IsEqual(tool)) return false;
     TDF_Label ignored;
-    if (!BakedBooleanAdmits(*document, target, ignored) || !BakedBooleanAdmits(*document, tool, ignored))
+    if (!BakedBooleanAdmits(*document, target, ignored, true)
+        || !BakedBooleanAdmits(*document, tool, ignored, true))
         return false;
     return BakedBooleanShape(XCAFDoc_ShapeTool::GetShape(target), targetPlacement,
         XCAFDoc_ShapeTool::GetShape(tool), toolPlacement, operation, result, refusal);
@@ -13526,10 +13534,10 @@ bool BakedBooleanBatchPreviewShape(const Handle(OcctDocument)& document,
     try {
         if (document.IsNull() || target.IsNull() || tools.empty()) return false;
         TDF_Label ignored;
-        if (!BakedBooleanAdmits(*document, target, ignored)) return false;
+        if (!BakedBooleanAdmits(*document, target, ignored, true)) return false;
         std::vector<std::pair<TopoDS_Shape, gp_Trsf>> shapes;
         for (const auto& [tool, placement] : tools) {
-            if (tool.IsNull() || tool.IsEqual(target) || !BakedBooleanAdmits(*document, tool, ignored))
+            if (tool.IsNull() || tool.IsEqual(target) || !BakedBooleanAdmits(*document, tool, ignored, true))
                 return false;
             shapes.emplace_back(XCAFDoc_ShapeTool::GetShape(tool), placement);
         }
@@ -14069,7 +14077,7 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
         // Plain parts and earlier Boolean results only (their record is dropped).
         std::vector<TDF_Label> bakedRecords(parts.size());
         for (std::size_t index = 0; index < parts.size(); ++index)
-            if (!BakedBooleanAdmits(*this, parts[index].first, bakedRecords[index])) {
+            if (!BakedBooleanAdmits(*this, parts[index].first, bakedRecords[index], true)) {
 #if DEBUG
                 core3d::g_booleanCaptureLastRefusal = "bake " + std::to_string(index)
                     + ":" + core3d::g_bakeSavedCutRefusal;

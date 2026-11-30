@@ -1513,6 +1513,13 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     CGFloat _selectedSurfaceWidthPixels;
     CGFloat _selectedFaceWashOpacity;
     BOOL _selectedSurfaceAppearanceDirty;
+    // Clean view (CTO 29 Nov 16:20): a view state only, never part of the document.
+    BOOL _cleanViewRequested;   // the View menu switch
+    BOOL _cleanViewLook;        // the look applied now (the switch, in Object mode with no tool open)
+    BOOL _cleanViewSavedBackground;
+    Quantity_Color _cleanViewBackgroundTop;
+    Quantity_Color _cleanViewBackgroundBottom;
+    Aspect_GradientFillMethod _cleanViewBackgroundMethod;
     BOOL _debugForceSelectionOutlineFallback;
     BOOL _selectedSurfaceWasFace;
     Handle(Graphic3d_Structure) _selectedFaceWash;
@@ -1903,6 +1910,18 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 #if DEBUG
         const auto timingDrawStart = std::chrono::steady_clock::now();
 #endif
+        // A picture of the model (saveSnapshot) shows the grid and the axis lines again when it is
+        // done; in Clean view they are taken away again before the next frame.
+        // A tool that needs the grid or the edges (Bevel, Measure, Shell, Extrude: Face or Edge mode; Join,
+        // Cut, Mirror, In a row, In a circle: their handles) gets the normal look while it is open.
+        if (_cleanViewRequested || _cleanViewLook) {
+            const BOOL wanted = _cleanViewRequested && [self cleanViewAllowedNow];
+            if (wanted != _cleanViewLook
+                || (_cleanViewLook && _viewer->V3dViewer()->IsGridActive())) {
+                _cleanViewLook = wanted;
+                try { [self applyCleanViewLook]; } catch (...) {}
+            }
+        }
         // Appearance is optional presentation work. An allocation/OCCT style
         // failure must never suppress the model's normal native frame.
         try { [self updateCommittedBoundaries]; } catch (...) {
@@ -2138,6 +2157,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     try {
         for (const auto& item : scene->instances) {
             if (!item.visible) continue;
+            // Clean view: only the selected parts keep their black edge lines (selection changes mark
+            // these lines dirty in checkSelections, so a tap redraws them at once).
+            if (_cleanViewLook && !item.selected) continue;
             const auto& mesh = scene->meshes.at(item.meshIndex);
             if (item.primitiveBindings.size() != mesh.primitives.size()) {
                 throw std::runtime_error("Native boundary primitive bindings");
@@ -5231,6 +5253,83 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 - (NSInteger)numberOfDisplayedShapes {
     return _viewer->getShapeInteractor()->getNumberOfDisplayedShapes();
 }
+
+// =======================================================================
+// Clean view (CTO 29 Nov 16:20): no grid, no axis lines (the trihedron), one plain neutral mid-grey
+// background, and no black edge lines on unselected parts (updateCommittedBoundaries). A view state
+// only: nothing here touches the document, Undo or an export. The app sets the switch; each frame
+// (Draw) applies the look only in Object mode with no tool handles open (cleanViewAllowedNow).
+// =======================================================================
+- (void)setCleanViewLook:(BOOL)clean {
+    if (![NSThread isMainThread] || _isPreviewMode) return;
+    if (_cleanViewRequested == clean) return;
+    _cleanViewRequested = clean;
+    // The next frame applies or removes the look (Draw); ask for that frame now.
+    if (_didSetupViewer) [self requestRender];
+}
+
+- (BOOL)isCleanViewLook {
+    return _cleanViewRequested;
+}
+
+- (BOOL)cleanViewAllowedNow {
+    if (_viewer == nullptr || _isPreviewMode) return NO;
+    const auto shapeInteractor = _viewer->getShapeInteractor();
+    if (shapeInteractor && shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape) return NO;
+    switch ([self getGizmoType]) {
+        case PrimitiveGizmoTypeNone:
+        case PrimitiveGizmoTypeMoveRotate:
+        case PrimitiveGizmoTypeScale:
+        case PrimitiveGizmoTypeMaterial:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+- (void)applyCleanViewLook {
+    if (_viewer == nullptr) return;
+    const Handle(V3d_View)& view = _viewer->ActiveView();
+    if (view.IsNull()) return;
+    if (_cleanViewLook) {
+        if (!_cleanViewSavedBackground) {
+            view->GradientBackgroundColors(_cleanViewBackgroundTop, _cleanViewBackgroundBottom);
+            _cleanViewBackgroundMethod = view->GradientBackground().BgGradientFillMethod();
+            _cleanViewSavedBackground = YES;
+        }
+        // Neutral mid-grey shown as 153 of 255 (#999999), the CTO's value (29 Nov 21:50): on 120 the app's
+        // default grey parts sat too close to the background; on 153 dark iron, the default grey, brass and
+        // white enamel all keep their edge against it. This view's framebuffer takes OCCT's colour values as
+        // they are (run editor-20261129-164120-83792: sRGB 0.47 was shown as 48), so the value is plain RGB 0.60.
+        const Quantity_Color grey(0.60, 0.60, 0.60, Quantity_TOC_RGB);
+        view->SetBgGradientColors(grey, grey, Aspect_GradientFillMethod_None, Standard_False);
+        view->SetBackgroundColor(grey);
+        view->TriedronErase();
+        _viewer->showGrid(false);
+    } else {
+        if (_cleanViewSavedBackground) {
+            view->SetBgGradientColors(_cleanViewBackgroundTop, _cleanViewBackgroundBottom,
+                                      _cleanViewBackgroundMethod, Standard_False);
+            _cleanViewSavedBackground = NO;
+        }
+        view->TriedronDisplay(Aspect_TOTP_LEFT_LOWER, Quantity_NOC_WHITE, 0.20, V3d_ZBUFFER);
+        _viewer->applyTriedronLift();
+        _viewer->showGrid(true);
+    }
+    _committedBoundariesDirty = YES;
+    [self requestRender];
+}
+
+#ifdef DEBUG
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState {
+    if (_viewer == nullptr) return @{};
+    const BOOL grid = _viewer->V3dViewer()->IsGridActive() ? YES : NO;
+    return @{@"cleanon": @(_cleanViewLook ? 1 : 0),
+             @"grid": @(grid ? 1 : 0),
+             @"triad": @(_cleanViewLook ? 0 : 1),
+             @"outlines": @(_committedBoundaries.size())};
+}
+#endif
 
 #ifdef DEBUG
 - (void)debugSetDuplicateCommitMode:(NSInteger)mode {
