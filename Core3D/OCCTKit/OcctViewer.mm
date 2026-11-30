@@ -38,6 +38,8 @@
 #include <AIS_ConnectedInteractive.hxx>
 #include <Graphic3d_ShaderVariable.hxx>
 #include <OpenGl_ShaderProgram.hxx>
+#include <cstdlib>
+#include <cstring>
 #include <OpenGl_Context.hxx>
 #include <Prs3d_ShadingAspect.hxx>
 
@@ -45,12 +47,27 @@ namespace {
 // A proxy uniform is consumed by OCCT after use, so republish it at every
 // native draw boundary (including false). Never change the material, shader
 // identity, selectable owner or presentation lifetime to switch lesson light.
+#if DEBUG
+// Light retune 6a (CTO 30 Nov 09:53), DEBUG builds only: SHAPEYARD_DEBUG_LIGHT_PROBE
+// = "normal" or "view" makes the data-map shader draw that vector's world Z as
+// grey (Core3DDataMapShader.hxx, SY_LIGHT_PROBE). Once used, the ordinary value
+// keeps being published so no program keeps a stale probe value.
+bool gCore3DDebugLightProbeUsed = false;
+float Core3DDebugLightProbeValue() {
+    const char* probe = std::getenv("SHAPEYARD_DEBUG_LIGHT_PROBE");
+    const float value = !probe ? 0.0f : std::strcmp(probe, "normal") == 0 ? 2.0f
+        : std::strcmp(probe, "view") == 0 ? 3.0f : 0.0f;
+    if (value > 0.0f) gCore3DDebugLightProbeUsed = true;
+    return value;
+}
+#endif
+
 void PrepareNativeLessonLighting(const Handle(AIS_InteractiveContext)& context,
-                                const Handle(OpenGl_Context)& gl, bool enabled) {
+                                const Handle(OpenGl_Context)& gl, bool enabled, float probe = 0.0f) {
     if (context.IsNull() || gl.IsNull()) return;
     const auto prepareProgram = [&](const Handle(Graphic3d_ShaderProgram)& program) {
         if (program.IsNull() || !program->GetId().StartsWith("shapeyard-data-maps-v1-")) return;
-        const Standard_ShortReal value = enabled ? 1.0f : 0.0f;
+        const Standard_ShortReal value = probe > 0.0f ? probe : enabled ? 1.0f : 0.0f;
         // A presentation may remain unrendered (occlusion/erasure). Update an
         // existing pending value instead of growing its queue each frame.
         for (const auto& variable : program->Variables()) {
@@ -536,8 +553,15 @@ bool OcctViewer::RenderFrame()
         // Ordinary views that never enter the lesson have no new traversal.
         // Once used, keep publishing false after exit so newly redisplayed
         // proxies cannot inherit an old cached GPU program's enabled value.
+#if DEBUG
+        const float lightProbe = Core3DDebugLightProbeValue();
+        if (myView->hasUsedLessonLighting() || gCore3DDebugLightProbeUsed)
+            PrepareNativeLessonLighting(myContext, driver->GetSharedContext(true), myView->lessonLightingEnabled(),
+                                        lightProbe);
+#else
         if (myView->hasUsedLessonLighting())
             PrepareNativeLessonLighting(myContext, driver->GetSharedContext(true), myView->lessonLightingEnabled());
+#endif
         myView->RenderFrame();
 #if DEBUG
         if (myDebugFrameObserver && !myDebugFrameObserver(true)) return false;

@@ -111,6 +111,17 @@ void main() {
     vec3 light = normalize((occWorldViewMatrixInverse * vec4(-0.35, 0.45, 1.0, 0.0)).xyz);
     vec3 eye = (occWorldViewMatrixInverse * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     vec3 view = normalize(eye - syWorldPosition);
+#ifdef SY_LIGHT_PROBE
+    // DEBUG builds only (light retune 6a, CTO 30 Nov 09:53): draw one vector's
+    // world Z as plain grey, 0.5 + 0.5 * z, without light or sRGB encoding.
+    // 2 = the surface normal n, 3 = the view vector. Values 0 and 1 (the
+    // lesson switch) never reach this branch.
+    if (syLessonLighting > 1.5) {
+        float probeZ = syLessonLighting < 2.5 ? n.z : view.z;
+        occSetFragColor(vec4(vec3(0.5 + 0.5 * probeZ), 1.0));
+        return;
+    }
+#endif
     vec3 halfVector = normalize(light + view);
     float nl = clamp(dot(n, light), 0.0, 1.0);
     float nv = max(clamp(dot(n, view), 0.0, 1.0), 0.0001);
@@ -142,7 +153,11 @@ void main() {
     occSetFragColor(vec4(encoded, surface.a));
 }
 )GLSL";
-    const TCollection_AsciiString prefix = normal ? "#define SY_HAS_NORMAL_MAP\n" : "";
+    TCollection_AsciiString prefix = normal ? "#define SY_HAS_NORMAL_MAP\n" : "";
+#if DEBUG
+    // Light retune 6a probe (see SY_LIGHT_PROBE): never in release shader text.
+    prefix += "#define SY_LIGHT_PROBE\n";
+#endif
     program->AttachShader(Graphic3d_ShaderObject::CreateFromSource(Graphic3d_TOS_VERTEX, prefix + vertex));
     program->AttachShader(Graphic3d_ShaderObject::CreateFromSource(Graphic3d_TOS_FRAGMENT, prefix + fragment));
     return program;
