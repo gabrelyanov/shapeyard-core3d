@@ -60,6 +60,15 @@ NS_ASSUME_NONNULL_BEGIN
 -(BOOL) Draw;
 -(void) Setup;
 - (void)requestRender;
+/// Clean view (CTO 29 Nov 16:20): YES hides the grid, the axis lines and the black edge lines of
+/// unselected parts and paints one plain mid-grey background; NO brings the normal look back.
+/// A view state only: never written to the document, an export or Undo.
+- (void)setCleanViewLook:(BOOL)clean;
+- (BOOL)isCleanViewLook;
+#ifdef DEBUG
+/// cleanon, grid, triad, outlines (parts whose black edge lines are drawn now).
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState;
+#endif
 
 - (void)addTestPrimitives;
 - (void)addPrimitive:(PrimitiveType)primitiveType;

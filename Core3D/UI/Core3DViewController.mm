@@ -9941,6 +9941,14 @@ static inline void Core3DFacePBRRefuse(NSString *reason) { gCore3DFacePBRRefusal
     return detail<0?[NSString stringWithUTF8String:reason]:[NSString stringWithFormat:@"%s status=%d",reason,detail];
 }
 
+- (NSString *)debugLastSavedGroupRefusalReason {
+    if(!NSThread.isMainThread||!_isSetuped||GLController==nil||GLController.viewer==nullptr)return @"";
+    const char* reason=GLController.viewer->debugLastSavedGroupRefusal();
+    NSString *words=reason?([NSString stringWithUTF8String:reason]?:@""):@"";
+    const int record=GLController.viewer->debugLastSavedGroupRefusalRecord();
+    return (record<0||words.length==0)?words:[NSString stringWithFormat:@"%@#%d",words,record];
+}
+
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for(const auto& row:core3d::detached_loft_cut_probe::Run())
@@ -29844,5 +29852,19 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
 - (NSInteger)numberOfDisplayedShapes {
     return [GLController numberOfDisplayedShapes];
 }
+
+- (void)setCleanViewLook:(BOOL)cleanViewLook {
+    [GLController setCleanViewLook:cleanViewLook];
+}
+
+- (BOOL)cleanViewLook {
+    return GLController != nil && [GLController isCleanViewLook];
+}
+
+#ifdef DEBUG
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState {
+    return GLController != nil ? [GLController debugCleanViewState] : @{};
+}
+#endif
 
 @end

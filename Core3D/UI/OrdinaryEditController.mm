@@ -2095,15 +2095,21 @@ OrdinaryEditResult OrdinaryEditController::reconcileNamesImpl() noexcept {
 
 OrdinaryEditLease OrdinaryEditController::beginVisibility(
     const std::vector<OrdinaryVisibilityChange>& changes, OrdinaryEditResult* failure) noexcept {
+#ifdef DEBUG
+    _debugLastVisibilityRefusal = "";
+    const auto why = [&](const char* reason) { _debugLastVisibilityRefusal = reason; };
+#else
+    const auto why = [](const char*) {};
+#endif
     const auto reject = [&](OrdinaryEditResult result) {
         if (failure) { *failure = result; }
         return OrdinaryEditLease();
     };
-    if (![NSThread isMainThread]) { return reject(OrdinaryEditResult::Invalid); }
-    if (blocksNormalWork()) { return reject(OrdinaryEditResult::Busy); }
+    if (![NSThread isMainThread]) { why("not-main-thread"); return reject(OrdinaryEditResult::Invalid); }
+    if (blocksNormalWork()) { why("blocks-normal-work"); return reject(OrdinaryEditResult::Busy); }
     if (_document.IsNull() || changes.empty() || changes.size() > 1024
         || _nextToken == std::numeric_limits<std::uint64_t>::max()) {
-        return reject(OrdinaryEditResult::Invalid);
+        why("no-document-or-changes"); return reject(OrdinaryEditResult::Invalid);
     }
     _entering = true;
     struct EnterReset { bool& flag; ~EnterReset() { flag = false; } } reset{_entering};
@@ -2111,36 +2117,39 @@ OrdinaryEditLease OrdinaryEditController::beginVisibility(
         const auto self = shared_from_this();
         const auto lifetime = std::make_shared<const std::uint8_t>(0);
         const auto document = _document->Document();
-        if (document.IsNull() || document->HasOpenCommand()) { return reject(OrdinaryEditResult::Busy); }
+        if (document.IsNull() || document->HasOpenCommand()) { why("open-command"); return reject(OrdinaryEditResult::Busy); }
         OrdinaryVisibilityLedger ledger;
         ledger.records.reserve(changes.size());
         std::unordered_set<std::string> entities;
         bool changed = false;
         for (const auto& request : changes) {
             OrdinaryVisibilityRecord record;
-            if (!_document->CaptureObjectVisibilityStateForLabel(request.label, record.previous)
-                || !entities.insert(record.previous.object.object.entityIdentifier).second) {
-                return reject(OrdinaryEditResult::Invalid);
+            if (!_document->CaptureObjectVisibilityStateForLabel(request.label, record.previous)) {
+                why("member-visibility-capture"); return reject(OrdinaryEditResult::Invalid);
+            }
+            if (!entities.insert(record.previous.object.object.entityIdentifier).second) {
+                why("member-entity-twice"); return reject(OrdinaryEditResult::Invalid);
             }
             if (request.visible) {
                 for (bool hidden : record.previous.layerInvisibleAttributePresent) {
-                    if (hidden) { return reject(OrdinaryEditResult::Invalid); }
+                    if (hidden) { why("member-layer-hidden"); return reject(OrdinaryEditResult::Invalid); }
                 }
             }
             changed = changed || record.previous.invisibleAttributePresent == request.visible;
             record.requested = request;
             ledger.records.push_back(std::move(record));
         }
-        if (!changed) { return reject(OrdinaryEditResult::NoChange); }
-        if (!_host.admitVisibility(ledger)) { return reject(OrdinaryEditResult::Invalid); }
+        if (!changed) { why("no-change"); return reject(OrdinaryEditResult::NoChange); }
+        if (!_host.admitVisibility(ledger)) { why("host-admit"); return reject(OrdinaryEditResult::Invalid); }
         for (const auto& record : ledger.records) {
-            if (!captureMatches(record.previous)) { return reject(OrdinaryEditResult::Invalid); }
+            if (!captureMatches(record.previous)) { why("member-capture-mismatch"); return reject(OrdinaryEditResult::Invalid); }
         }
         _pending.emplace(std::move(ledger));
         _leaseLifetime = lifetime;
         _activeToken = ++_nextToken;
         const auto began = _command.begin(_document);
         if (began != OrdinaryCommandBeginResult::Started) {
+            why("command-begin");
             if (began == OrdinaryCommandBeginResult::OutcomeUnknown) {
                 _state = OrdinaryEditState::OutcomeUnknown;
                 return reject(OrdinaryEditResult::OutcomeUnknown);
@@ -2154,6 +2163,7 @@ OrdinaryEditLease OrdinaryEditController::beginVisibility(
         _state = OrdinaryEditState::OpenOwned;
         return OrdinaryEditLease(self, _activeToken, lifetime);
     } catch (...) {
+        why("exception");
         if (_command.isRetained()) {
             _state = OrdinaryEditState::OutcomeUnknown;
             return reject(OrdinaryEditResult::OutcomeUnknown);

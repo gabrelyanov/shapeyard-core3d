@@ -225,6 +225,13 @@ __attribute__((objc_subclassing_restricted))
 
 @property (nonatomic, assign, readonly) BOOL isEmptyOfDisplayedObjects;
 @property (nonatomic, assign, readonly) NSInteger numberOfDisplayedShapes;
+/// Clean view (CTO 29 Nov 16:20): YES hides the grid, the axis lines and the edge lines of unselected
+/// parts on one plain mid-grey background. A view state only: never saved, exported or undone.
+@property (nonatomic, assign) BOOL cleanViewLook;
+#ifdef DEBUG
+/// cleanon, grid, triad, outlines of the OpenGL view (empty when it is not set up).
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState;
+#endif
 @property (nonatomic, assign, readonly) NSUInteger viewportRenderedFrameCount;
 @property (nonatomic, assign, readonly) CGSize viewportDrawableSize;
 @property (nonatomic, assign, readonly, getter=isViewportRenderLoopRunning) BOOL viewportRenderLoopRunning;
@@ -2131,6 +2138,8 @@ __attribute__((objc_subclassing_restricted))
 //! Read-only detached observer/whole-result native probes.
 //! Last cut create/edit refusal gate; empty after a successful operation.
 - (NSString *)debugLastCylindricalCutRefusalReason NS_SWIFT_NAME(debugLastCylindricalCutRefusalReason());
+//! Fix list A9: the check the last Groups edit (create, rename, ungroup, hide, show, origin) refused on; empty after a commit.
+- (NSString *)debugLastSavedGroupRefusalReason NS_SWIFT_NAME(debugLastSavedGroupRefusalReason());
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe NS_SWIFT_NAME(debugLoftCutProofProbe());
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity
     NS_SWIFT_NAME(debugSavedBooleanWedgeGeometry(_:));
