@@ -1825,32 +1825,44 @@ bool CaptureTreatmentCarrierBytesR2(const Handle(TDocStd_Document)& document, co
 // closed.
 bool CaptureNamedOwnerCompanionSide(const Handle(TDocStd_Document)& document, const TDF_Label& owner,
     std::vector<treatment_history::NamingState>& naming, std::vector<std::uint8_t>& ownerBytes,
-    bool& syetPresent, std::vector<std::uint8_t>& syetBytes) noexcept {
+    bool& syetPresent, std::vector<std::uint8_t>& syetBytes, bool admitSavedCut = false) noexcept {
     namespace vro = core3d::variable_radius_fillet::owner;
     syetPresent = false; syetBytes.clear(); ownerBytes.clear();
+    // Fix list A4 (29 Nov): name the record that makes this owner refuse.
+    const auto says = [](const char* why) noexcept {
+        try {
+            if (vro::LastStageRefusal().empty())
+                vro::LastStageRefusal() = std::string("owner history: ") + why;
+        } catch (...) {}
+        return false;
+    };
     try {
         core3d::profile::Record profile;
         core3d::enclosure::Record enclosure;
         core3d::loft_persistence::Record loft;
-        if (!core3d::profile::Read(document, owner, profile)
-            || !core3d::enclosure::Read(document, owner, enclosure)
-            || !core3d::loft_persistence::Read(document, owner, loft)
-            || !profile.label.IsNull() || !enclosure.label.IsNull()
-            || !loft.label.IsNull()
-            || core3d::retained_solid::HasRecord(owner)) return false;
+        if (!core3d::profile::Read(document, owner, profile)) return says("profile record unreadable");
+        if (!core3d::enclosure::Read(document, owner, enclosure)) return says("enclosure record unreadable");
+        if (!core3d::loft_persistence::Read(document, owner, loft)) return says("loft record unreadable");
+        if (!profile.label.IsNull()) return says("a saved profile record");
+        if (!enclosure.label.IsNull()) return says("a saved enclosure record");
+        if (!loft.label.IsNull()) return says("a saved loft record");
+        // Fix list A4: a Ramp that made the saved hole a fixed size admits
+        // that hole's record on its side before (and after one Undo).
+        if (!admitSavedCut && core3d::retained_solid::HasRecord(owner))
+            return says("a retained solid record");
         for (TDF_ChildIterator it(owner, Standard_False); it.More(); it.Next()) {
             Handle(TDF_Attribute) attribute;
             if (it.Value().FindAttribute(
                     core3d::composite_recipe::AttributeID(), attribute))
-                return false;
+                return says("a composite recipe child");
         }
-        if (!CaptureTreatmentSubtreeNaming(owner, naming)) return false;
+        if (!CaptureTreatmentSubtreeNaming(owner, naming)) return says("subtree naming");
         Handle(TDataStd_NamedData) properties;
         if (!owner.FindAttribute(TDataStd_NamedData::GetID(), properties))
             return true;
-        if (properties.IsNull()) return false;
+        if (properties.IsNull()) return says("null named data");
         const TCollection_ExtendedString key(vro::PropertyKey);
-        if (!properties->HasArrayOfIntegers(key)) return false;
+        if (!properties->HasArrayOfIntegers(key)) return says("named data without the Ramp key");
         const Handle(TColStd_HArray1OfInteger)& stored =
             properties->GetArrayOfIntegers(key);
         if (stored.IsNull() || stored->Lower() != 0 || stored->Length() <= 0
@@ -26369,9 +26381,14 @@ Standard_Boolean OcctDocument::StageReplaceExactFreeLabel(
 #if DEBUG
             if (failed) std::fprintf(
                 stderr, "R179_REPLACE_EXACT predicate=%s failed=1\n", predicate);
-#else
-            (void)predicate;
 #endif
+            // Fix list A4: a refused Ramp names this check.
+            if (failed) {
+                try {
+                    core3d::variable_radius_fillet::owner::LastStageRefusal() =
+                        std::string("replace exact label: ") + predicate;
+                } catch (...) {}
+            }
             return failed;
         };
         OcctExactLabelReceipt current, source;
@@ -26482,6 +26499,10 @@ Standard_Boolean OcctDocument::StageReplaceExactFreeLabel(
             std::fprintf(stderr,
                 "R179_REPLACE_EXACT predicate=presentation.%s failed=1\n", field);
 #endif
+            try {
+                core3d::variable_radius_fillet::owner::LastStageRefusal() =
+                    "replace exact label: presentation";
+            } catch (...) {}
             receipt = {}; return Standard_False;
         }
         return Standard_True;
@@ -27847,6 +27868,13 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
     core3d::variable_radius_fillet::owner::Capture& capture) noexcept {
     namespace owner = core3d::variable_radius_fillet::owner;
     capture = {};
+    // Fix list A4 (29 Nov): name the check that says no, for the Ramp's words.
+    const auto refuse = [](const char* step) noexcept {
+        try {
+            if (owner::LastStageRefusal().empty())
+                owner::LastStageRefusal() = std::string("source stage: ") + step;
+        } catch (...) {}
+    };
     // The measured history companion follows the existing document-owned
     // treatment-history settlement contract exactly: the before/after sides
     // are captured around the real staging, a refused stage parks the pending
@@ -27869,10 +27897,18 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
         owner::UUID feature{};
         std::uint32_t topologyIndex = 0;
         std::vector<std::uint8_t> law, base;
-        if (![NSThread isMainThread] || !before.valid() || candidate.IsNull()
-            || myPendingTreatmentCompanion
-            || !owner::DecodeOwner(ownerBytes, feature, topologyIndex, law, base))
+        if (![NSThread isMainThread] || !before.valid() || candidate.IsNull()) {
+            refuse("not main thread, no capture or no candidate");
             return Standard_False;
+        }
+        if (myPendingTreatmentCompanion) {
+            refuse("another edit's history companion is still pending");
+            return Standard_False;
+        }
+        if (!owner::DecodeOwner(ownerBytes, feature, topologyIndex, law, base)) {
+            refuse("owner bytes do not decode");
+            return Standard_False;
+        }
         const auto stager = [&](const TDF_Label& label) -> Standard_Boolean {
             try {
                 const Handle(TDataStd_NamedData) properties =
@@ -27910,32 +27946,66 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
         companion->ownerEntry = ownerEntry.ToCString();
         companion->undoDepthBefore = myOcafDoc->GetAvailableUndos();
         companion->ownerShapeBefore = before.current;
+        // Fix list A4 (CTO 29 Nov 16:20, choice a): a part drilled by the Hole
+        // tool carries its saved hole (the record behind the hole's size
+        // handle). The Ramp makes that hole a fixed size inside this same
+        // command, so the Ramp applies and ONE Undo gives back the resizable
+        // hole. Only a saved cut the face tools may bake (Bevel and Shell take
+        // the same rule) is admitted; any other recipe still refuses.
+        const bool bakeSavedCut = core3d::retained_solid::HasRecord(ownerLabel);
+        if (bakeSavedCut && !CanBakeSavedCutForFaceEdit(ownerLabel)) {
+            refuse("a saved cut that cannot be made a fixed size");
+            return fail();
+        }
+        companion->bakedSavedCut = bakeSavedCut;
         if (!CaptureNamedOwnerCompanionSide(myOcafDoc, ownerLabel,
                 companion->before, companion->sourceBytesBefore,
-                companion->syetBefore, companion->syetBytesBefore)
+                companion->syetBefore, companion->syetBytesBefore, bakeSavedCut)
             || !CaptureTreatmentTransientFlags(
-                before.current, companion->flagsBefore))
+                before.current, companion->flagsBefore)) {
+            refuse("capturing the part's history before");
             return fail();
+        }
         beforeCaptured = true;
+        OcctExactLabelReceipt source = before.exact;
+        if (bakeSavedCut) {
+            OcctExactLabelReceipt unchanged;
+            if (!ExactLeaseOwns(myOcafDoc, lease)
+                || !ReadExactFreeLabel(before.exact, unchanged)
+                || !PrepareBooleanResultForFaceEdit(ownerLabel)
+                || core3d::retained_solid::HasRecord(ownerLabel)
+                || !XCAFDoc_ShapeTool::GetShape(ownerLabel).IsEqual(before.current)
+                || !CaptureExactFreeLabel(ownerLabel, source)) {
+                refuse("making the saved hole a fixed size");
+                return fail();
+            }
+        }
         OcctPreparedLabelClone clone;
-        clone.source = before.exact;
+        clone.source = source;
         clone.detachedShape = candidate;
         clone.representation =
-            before.exact.visibility.object.object.resolvedRepresentation;
+            source.visibility.object.object.resolvedRepresentation;
         OcctExactLabelReceipt staged;
-        if (!StageReplaceExactFreeLabel(lease, before.exact, clone, staged, stager)
-            || !CaptureVariableRadiusFilletOwner(ownerLabel, capture)
-            || !capture.present || capture.ownerBytes != ownerBytes)
+        if (!StageReplaceExactFreeLabel(lease, source, clone, staged, stager)) {
+            refuse("replacing the part's shape");
             return fail();
+        }
+        if (!CaptureVariableRadiusFilletOwner(ownerLabel, capture)
+            || !capture.present || capture.ownerBytes != ownerBytes) {
+            refuse("reading the new Ramp owner back");
+            return fail();
+        }
         companion->ownerShapeAfter = candidate;
         if (!CaptureNamedOwnerCompanionSide(myOcafDoc, ownerLabel,
                 companion->after, companion->sourceBytesAfter,
-                companion->syetAfter, companion->syetBytesAfter))
+                companion->syetAfter, companion->syetBytesAfter)) {
+            refuse("capturing the part's history after");
             return fail();
+        }
         companion->afterCaptured = true;
         myPendingTreatmentCompanion = std::move(companion);
         return Standard_True;
-    } catch (...) { return fail(); }
+    } catch (...) { refuse("exception"); return fail(); }
 }
 
 Standard_Boolean OcctDocument::ReadVariableRadiusFilletOwner(
@@ -32152,7 +32222,7 @@ Standard_Boolean OcctDocument::SettleTreatmentHistoryCompanionOnPrior() noexcept
         bool syetNow = false;
         if (!(companion.namedOwnerCarrier
                 ? CaptureNamedOwnerCompanionSide(myOcafDoc, companion.ownerLabel,
-                    now, sourceNow, syetNow, syetBytesNow)
+                    now, sourceNow, syetNow, syetBytesNow, companion.bakedSavedCut)
                 : CaptureTreatmentCompanionSide(myOcafDoc, companion.ownerLabel,
                     now, sourceNow, syetNow, syetBytesNow))
             || !SameTreatmentNamingSet(companion.before, now, false)
@@ -32615,7 +32685,7 @@ Standard_Boolean OcctDocument::ApplyTreatmentHistoryAfterHistoryChange(
         bool syetNow = false;
         if (!(companion->namedOwnerCarrier
                 ? CaptureNamedOwnerCompanionSide(myOcafDoc, companion->ownerLabel,
-                    now, sourceNow, syetNow, syetBytesNow)
+                    now, sourceNow, syetNow, syetBytesNow, companion->bakedSavedCut)
                 : CaptureTreatmentCompanionSide(myOcafDoc, companion->ownerLabel,
                     now, sourceNow, syetNow, syetBytesNow))
             || !SameTreatmentNamingSet(side, now, false)

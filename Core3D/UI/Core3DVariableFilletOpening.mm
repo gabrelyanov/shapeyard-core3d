@@ -669,6 +669,7 @@ Core3DVariableFilletOwnerValuesForDocument(
 @property(nonatomic, assign, readwrite) NSInteger historyDepth;
 @property(nonatomic, assign, readwrite) NSInteger dependentReplayCount;
 @property(nonatomic, assign, readwrite) NSInteger measuredHistoryDelta;
+@property(nonatomic, copy, readwrite, nullable) NSString *lastApplyRefusalStep;
 @end
 
 @implementation Core3DVariableFilletOpening {
@@ -1442,6 +1443,10 @@ Core3DVariableFilletOwnerValuesForDocument(
         return Core3DVariableFilletApplyResultUnavailable;
     const vro::Result result = vro::Apply(*_document, *_prepared, *_cancelled);
     self.measuredHistoryDelta = result.measuredHistoryDelta;
+    self.lastApplyRefusalStep = result.refusedAt.empty()
+        ? @""
+        : [NSString stringWithFormat:@"%s (replay refusal %d)", result.refusedAt.c_str(),
+              static_cast<int>(result.replayRefusal)];
     if (result.settledByRedraw) [self refreshControllerAfterDocumentRedraw];
     switch (result.outcome) {
         case vro::Outcome::Refused: return Core3DVariableFilletApplyResultRefused;
