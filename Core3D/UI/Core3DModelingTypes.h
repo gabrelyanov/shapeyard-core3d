@@ -1206,6 +1206,10 @@ typedef NS_ENUM(NSInteger, Core3DRoundFailureKind) {
     //! R9-C3 (CTO 22 Nov 18:47): the picked edge is where two faces already
     //! meet smoothly (the side of a round): no Bevel can be made there.
     Core3DRoundFailureKindSmoothEdge,
+    //! 5 (boolean's request, CTO 28 Nov 10:07): too large for the part, and
+    //! refused even at the smallest named size (0.1 mm): no size fits, so the
+    //! screen must not say "Try a smaller value".
+    Core3DRoundFailureKindNoSizeFits,
 };
 
 typedef struct {

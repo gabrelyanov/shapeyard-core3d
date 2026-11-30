@@ -59,6 +59,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <condition_variable>
 #include <iomanip>
@@ -1274,6 +1275,24 @@ BevelFailureKind ClassifyFailedPlainBevel(
     }
 }
 
+//! Boolean 28 Nov (CTO 10:07): the size a "no size fits" check tries after
+//! the reach guard refused theDistance: the smallest size the HintLine names
+//! (theNamedSizeStep, 0.1 mm in stored units), or half of theDistance when the
+//! person typed that step or less. 0 (no check) when the step is unknown.
+Standard_Real SmallestNamedBevelProbe(
+    const Standard_Real theDistance,
+    const Standard_Real theNamedSizeStep) noexcept
+{
+    if (!std::isfinite(theDistance) || !std::isfinite(theNamedSizeStep)
+        || !(theNamedSizeStep > Precision::Confusion())
+        || !(theDistance > Precision::Confusion())) {
+        return 0.0;
+    }
+    const Standard_Real aProbe = theNamedSizeStep < theDistance
+        ? theNamedSizeStep : 0.5 * theDistance;
+    return aProbe > Precision::Confusion() ? aProbe : 0.0;
+}
+
 BevelFailureKind ClassifyFailedPlainChamfer(
     const BevelPreviewWorkerSource& theSource,
     const Standard_Real theDistance,
@@ -1724,6 +1743,38 @@ private:
                 // guard (PlainBevelBuildsAt).
                 if (fillet_reach::ReachesFarBorder(
                         aSource.shape, aSource.edges, aDistance, isChamfer)) {
+                    // Boolean 28 Nov (CTO 10:07): say when NO size fits. The
+                    // same edges are tried once at the smallest size the
+                    // HintLine names (0.1 mm, or half the amount when that is
+                    // smaller); refused there too (by this guard, or by the
+                    // builder on a plain part) = no size fits, so the screen
+                    // never says "Try a smaller value" for it. A typed 100 mm
+                    // on a box, where 3 mm works, stays "too large".
+                    const Standard_Real aSmallest =
+                        SmallestNamedBevelProbe(aDistance,
+                            theRequest.namedSizeStep);
+                    if (aSmallest > 0.0) {
+                        const Standard_Boolean aSmallestRefused =
+                            fillet_reach::ReachesFarBorder(aSource.shape,
+                                aSource.edges, aSmallest, isChamfer)
+                            || (!aSource.retainedInput
+                                && !PlainBevelBuildsAt(aSource, aSmallest,
+                                    isChamfer, theRequest.cancellation,
+                                    aNodesBefore, aSolidsBefore,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids));
+                        if (wasCancelled()) {
+                            aResult.outcome =
+                                BevelPreviewWorkerOutcome::Cancelled;
+                            aResult.failureKind = BevelFailureKind::None;
+                            aResult.results.clear();
+                            return aResult;
+                        }
+                        if (aSmallestRefused) {
+                            aResult.failureKind = BevelFailureKind::NoSizeFits;
+                            return aResult;
+                        }
+                    }
                     if (!aSource.retainedInput && !isChamfer
                         && theRequest.sources.size() == 1) {
                         ClassifyFailedPlainBevel(
@@ -1761,7 +1812,21 @@ private:
                     for (const TopoDS_Edge& anEdge : aChamferInput.edges) {
                         aBuilder.Add(aDistance, anEdge);
                     }
+#if DEBUG
+                    // Fix list A1 (29 Nov): how long the flat build and the
+                    // size search after a refusal take, for the joint check.
+                    const auto aBuildStart = std::chrono::steady_clock::now();
+#endif
                     aBuilder.Build(aProgress->Start());
+#if DEBUG
+                    std::fprintf(stderr,
+                        "BEVELTIME flat build distance=%g edges=%zu done=%d ms=%lld\n",
+                        aDistance, aChamferInput.edges.size(),
+                        aBuilder.IsDone() ? 1 : 0,
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                     if (!aBuilder.IsDone()) {
                         // P1 (Fable engine review 6): no value works when the
                         // seam could not be merged on a painted part; say so.
@@ -1788,6 +1853,12 @@ private:
                             aCandidate, aChamferInput.seamsToRestore,
                             theRequest.cancellation);
                     }
+#if DEBUG
+                    std::fprintf(stderr, "BEVELTIME %s ms=%lld\n", "flat seams restored",
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                     // A slanted face's plane frame can flip between two
                     // last-digit versions on every save, so the part never
                     // reads back as written. Settle it here (a last-bit nudge
@@ -1796,6 +1867,12 @@ private:
                     if (!aCandidate.IsNull()) {
                         (void)plane_frames::SettlePlaneFramesForFile(aCandidate);
                     }
+#if DEBUG
+                    std::fprintf(stderr, "BEVELTIME %s ms=%lld\n", "plane frames settled",
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                 } else {
                     BRepFilletAPI_MakeFillet aBuilder(aSource.shape);
                     for (const TopoDS_Edge& anEdge : aSource.edges) {
@@ -1840,20 +1917,65 @@ private:
                     aResult.results.clear();
                     return aResult;
                 }
-                if (aCandidate.IsNull()
-                    || aCandidate.IsSame(aSource.shape)
-                    || !IsValidSolidResult(
+#if DEBUG
+                const auto aCheckStart = std::chrono::steady_clock::now();
+                const auto aCheckMs = [&]() {
+                    return static_cast<long long>(std::chrono::duration_cast<
+                        std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - aCheckStart).count());
+                };
+#endif
+                const bool aValidResult = !aCandidate.IsNull()
+                    && !aCandidate.IsSame(aSource.shape)
+                    && IsValidSolidResult(
                         aCandidate,
                         theRequest.maximumResultTopologyNodes,
                         theRequest.maximumResultSolids,
                         anAggregateResultTopologyNodes,
-                        anAggregateResultSolids)) {
+                        anAggregateResultSolids);
+#if DEBUG
+                std::fprintf(stderr, "BEVELTIME validity valid=%d ms=%lld\n",
+                    aValidResult ? 1 : 0, aCheckMs());
+#endif
+                if (!aValidResult) {
                     // A plain chamfer may "build" a broken solid when the
                     // distance runs past a neighbouring edge (phone stand:
                     // Bevel 2 on a 2 mm Push-pull step).
                     if (!aSource.retainedInput
                         && !aCandidate.IsNull()
                         && !aCandidate.IsSame(aSource.shape)) {
+                        // Fix list A1 (29 Nov): a broken result at or below
+                        // the smallest size the HintLine names (0.1 mm) is
+                        // tried once at half the amount; broken there too =
+                        // no size fits, without the size search (on boolean's
+                        // joint that search outlived 40 s and held up every
+                        // Bevel after it).
+                        const Standard_Real aStep = theRequest.namedSizeStep;
+                        if (std::isfinite(aStep)
+                            && aStep > Precision::Confusion()
+                            && aDistance <= aStep + Precision::Confusion()) {
+                            const Standard_Real aHalf =
+                                SmallestNamedBevelProbe(aDistance, aStep);
+                            const Standard_Boolean aHalfRefused =
+                                !(aHalf > 0.0)
+                                || !PlainBevelBuildsAt(aSource, aHalf,
+                                    isChamfer, theRequest.cancellation,
+                                    aNodesBefore, aSolidsBefore,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids);
+                            if (wasCancelled()) {
+                                aResult.outcome =
+                                    BevelPreviewWorkerOutcome::Cancelled;
+                                aResult.failureKind = BevelFailureKind::None;
+                                aResult.results.clear();
+                                return aResult;
+                            }
+                            if (aHalfRefused) {
+                                aResult.failureKind =
+                                    BevelFailureKind::NoSizeFits;
+                                return aResult;
+                            }
+                        }
                         aResult.failureKind = ClassifyFailedPlainBevel(
                             aSource, aDistance, isChamfer,
                             theRequest.cancellation,
@@ -1864,6 +1986,11 @@ private:
                                 ? &aResult.largestFittingValue
                                 : nullptr,
                             theRequest.namedSizeStep);
+#if DEBUG
+                        std::fprintf(stderr,
+                            "BEVELTIME size search kind=%d ms=%lld\n",
+                            static_cast<int>(aResult.failureKind), aCheckMs());
+#endif
                     }
                     return aResult;
                 }
@@ -2960,7 +3087,8 @@ BevelOperationController::failureObservation() const noexcept
         || myFailureObservation.kind == BevelFailureKind::RadiusRefused
         || myFailureObservation.kind
             == BevelFailureKind::FlatSeamOnPaintedPart
-        || myFailureObservation.kind == BevelFailureKind::SmoothEdge) {
+        || myFailureObservation.kind == BevelFailureKind::SmoothEdge
+        || myFailureObservation.kind == BevelFailureKind::NoSizeFits) {
         return myFailureObservation;
     }
     return BevelFailureObservation{myGeneration, BevelFailureKind::None};

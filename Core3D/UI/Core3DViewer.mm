@@ -1,6 +1,7 @@
 extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov)
 #include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <BRepClass_FaceClassifier.hxx>
+#include <BRepTools.hxx>
 #include <Bnd_Box.hxx>
 #include <gp_Pnt2d.hxx>
 #include "../OCCTKit/NativeMeshVertexMove.hxx"
@@ -2702,8 +2703,19 @@ bool Core3DViewer::holeAnchor(const std::string& entity, std::uint32_t faceIndex
         BRepAdaptor_Surface surface(face,Standard_True);
         const Handle(Geom_Surface) geometry=BRep_Tool::Surface(face);
         GeomAPI_ProjectPointOnSurf projection(area.CentreOfMass(),geometry);
-        if(!projection.IsDone()||projection.NbPoints()==0)return false;
-        double u=0,v=0;projection.LowerDistanceParameters(u,v);
+        double u=0,v=0;
+        if(projection.IsDone()&&projection.NbPoints()>0)projection.LowerDistanceParameters(u,v);
+        else{
+            // Round 17 model 9 (M9-2): the round side of a cylinder has its centre of mass on the
+            // axis, where every point of the side is equally near, so the projection finds no
+            // point and the Hole said "Try a solid part". The middle of the face's own parameters
+            // (halfway round, halfway up) is the centre then; a tap on the face still wins below.
+            Standard_Real u0=0,u1=0,v0=0,v1=0;BRepTools::UVBounds(face,u0,u1,v0,v1);
+            if(!std::isfinite(u0)||!std::isfinite(u1)||!std::isfinite(v0)||!std::isfinite(v1))return false;
+            u=(u0+u1)/2;v=(v0+v1)/2;
+            BRepClass_FaceClassifier middle(face,gp_Pnt2d(u,v),Precision::Confusion());
+            if(middle.State()!=TopAbs_IN)return false;
+        }
         const gp_Trsf toWorld=presentation->LocalTransformation();
         // Where the user tapped, when the last pick landed on this face; close to
         // the face centre it snaps to the centre.
@@ -2741,6 +2753,15 @@ bool Core3DViewer::isBooleanResult(const std::string& entity) noexcept {
         Handle(AIS_Shape) presentation;TDF_Label label;
         return FindEntityPresentation(myContext,myDoc,entity,presentation,label)
             &&myDoc->IsBooleanResultLabel(label);
+    }catch(...){return false;}
+}
+
+bool Core3DViewer::hasResizableSavedHole(const std::string& entity) noexcept {
+    if(![NSThread isMainThread]||myContext.IsNull()||myDoc.IsNull())return false;
+    try{
+        Handle(AIS_Shape) presentation;TDF_Label label;
+        return FindEntityPresentation(myContext,myDoc,entity,presentation,label)
+            &&core3d::retained_solid::HasRecord(label)&&myDoc->CanBakeSavedCutForFaceEdit(label);
     }catch(...){return false;}
 }
 
@@ -13059,6 +13080,18 @@ bool Core3DViewer::rebuildTransform(const OrdinaryTransformLedger& ledger, bool 
         || ledger.records.empty() || ledger.records.size() > 1024) { return false; }
     AIS_ListOfInteractive previousPresentations;
     bool touchedDisplay = false;
+    // M14-1 part 1B2. This redraw shows every part of the project again, and since part 1B it
+    // runs on a normal route (a size change that carried colours of single faces), not only
+    // after a fault. Showing a part can change the Checked mark of its shapes and the Free flag
+    // of its root, and both are written into the saved bytes. Keep them as they are on entry
+    // and put them back on every exit, as the Undo redraw (HistoryRedrawCheckedBits) and
+    // redrawDocument (root Free flags) do, so parts nobody touched save the same bytes and
+    // Undo gives the project's bytes back. Declared before the try: the restore below is covered.
+    std::optional<HistoryRedrawCheckedBits> keepCheckedBits;
+    struct RebuildRootFreeFlags final {
+        std::vector<std::pair<TopoDS_Shape, Standard_Boolean>> roots;
+        ~RebuildRootFreeFlags() { for (auto& entry : roots) entry.first.Free(entry.second); }
+    } keepRootFree;
     try {
         OCC_CATCH_SIGNALS
         const auto document = myDoc->Document();
@@ -13070,6 +13103,16 @@ bool Core3DViewer::rebuildTransform(const OrdinaryTransformLedger& ledger, bool 
             OcctObjectTransformState actual;
             if (!myDoc->CaptureObjectTransformStateForLabel(saved.label, actual)
                 || !actual.IsEqual(saved)) { return false; }
+        }
+        keepCheckedBits.emplace(document);
+        {
+            const Handle(XCAFDoc_ShapeTool) partShapes = XCAFDoc_DocumentTool::ShapeTool(document->Main());
+            TDF_LabelSequence partRoots;
+            if (!partShapes.IsNull()) partShapes->GetFreeShapes(partRoots);
+            for (Standard_Integer index = 1; index <= partRoots.Length(); ++index) {
+                const TopoDS_Shape root = XCAFDoc_ShapeTool::GetShape(partRoots.Value(index));
+                if (!root.IsNull()) keepRootFree.roots.emplace_back(root, root.Free());
+            }
         }
         myContext->DisplayedObjects(AIS_KOI_Shape, -1, previousPresentations);
         touchedDisplay = true;

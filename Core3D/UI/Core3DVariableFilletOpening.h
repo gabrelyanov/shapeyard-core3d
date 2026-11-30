@@ -218,6 +218,9 @@ __attribute__((objc_subclassing_restricted))
 @property(nonatomic, assign, readonly) NSInteger dependentReplayCount;
 //! Measured native history delta of the last apply (one only on commit).
 @property(nonatomic, assign, readonly) NSInteger measuredHistoryDelta;
+//! Fix list A4 (29 Nov): which step of the last apply refused, in plain
+//! words, with the replay refusal number ("" after a commit or before apply).
+@property(nonatomic, copy, readonly, nullable) NSString *lastApplyRefusalStep;
 
 //! Captures an opening from the controller's current single-edge selection.
 //! The selected edge must be a real open straight native edge with exactly
