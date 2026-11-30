@@ -21968,6 +21968,9 @@ static bool Core3DPublishCommittedSpatialSweep(
                 }
                 if(result!=Core3DProfileConstructionResultCommitted)CORE3D_CUT_NOTE("commit.ordinary-result");
 #if DEBUG
+                if(result!=Core3DProfileConstructionResultCommitted)std::fprintf(stderr,"M111_COMMIT ordinary=%d result=%d\n",int(native),int(result));
+#endif
+#if DEBUG
                 if(deadlineTicket)deadlineTicket->_phase.store(Core3DDebugNativeSolidDeadlinePhase::CommitReturned);
 #endif
 #if DEBUG

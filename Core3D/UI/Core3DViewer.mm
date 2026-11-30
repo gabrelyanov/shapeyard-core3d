@@ -10174,7 +10174,11 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareStoredEnclosureRebuild(
             // actually rebuilt stage, never replayed with stale midpoints.
             et::SourceRebindRoles roles;et::ReplayBudget rebindBudget=original.edgeTreatment->chargedBudget_;et::Refusal rebindRefusal=et::Refusal::ReplayMismatch;
             if(!et::CaptureSourceRebindRoles(original.edgeTreatment->base_,*original.edgeTreatment->definition_,
-                original.edgeTreatment->definitionBytes_,rebindBudget,rebindRefusal,roles))return {};
+                original.edgeTreatment->definitionBytes_,rebindBudget,rebindRefusal,roles)){
+#if DEBUG
+                std::fprintf(stderr,"M111_ENCLOSURE_PREPARE capture refused refusal=%d steps=%zu\n",int(rebindRefusal),original.edgeTreatment->definition_->steps.size());
+#endif
+                return {};}
             auto enclosureGeometry=std::get<std::shared_ptr<EnclosureSolidGeometry>>(work->geometry);
             enclosureGeometry->treatmentRebind=std::move(roles);enclosureGeometry->treatmentRebuildSource=parameters;enclosureGeometry->treatmentBudget=rebindBudget;
             work->edgeTreatmentSnapshot=original.edgeTreatment;work->edgeTreatmentEdit=retained_edge_treatment::RebuildSource{parameters};
@@ -10838,7 +10842,15 @@ bool Core3DViewer::buildNativeSolidGeometry(const NativeSolidGeometryPayload& pa
                     &&canonicalDigest==reopenedDigest)(*p)->result.solid=canonical;
             }
         }
-        if((*p)->built&&(*p)->treatmentRebind&&(*p)->treatmentRebuildSource){(*p)->treatmentBase=(*p)->result.solid;retained_edge_treatment::SourceRebindResult rebound;retained_edge_treatment::Refusal refusal=retained_edge_treatment::Refusal::BuildFailed;if(!retained_edge_treatment::ApplySourceRebind(*(*p)->treatmentRebind,*(*p)->treatmentRebuildSource,(*p)->treatmentBase,(*p)->treatmentBudget,refusal,rebound))return (*p)->built=false;(*p)->treatmentDefinition=rebound.definition;(*p)->treatmentProofs=rebound.proofs;(*p)->result.solid=rebound.treated;}
+        if((*p)->built&&(*p)->treatmentRebind&&(*p)->treatmentRebuildSource){(*p)->treatmentBase=(*p)->result.solid;retained_edge_treatment::SourceRebindResult rebound;retained_edge_treatment::Refusal refusal=retained_edge_treatment::Refusal::BuildFailed;if(!retained_edge_treatment::ApplySourceRebind(*(*p)->treatmentRebind,*(*p)->treatmentRebuildSource,(*p)->treatmentBase,(*p)->treatmentBudget,refusal,rebound)){
+#if DEBUG
+            std::size_t selectorSteps=0,rawSteps=0;for(const auto& step:(*p)->treatmentRebind->original.steps)(step.selector?selectorSteps:rawSteps)++;
+            std::fprintf(stderr,"M111_ENCLOSURE_REBIND refused refusal=%d selectorSteps=%zu rawSteps=%zu rawRoles=%zu\n",int(refusal),selectorSteps,rawSteps,(*p)->treatmentRebind->rawSteps.size());
+#endif
+            return (*p)->built=false;}(*p)->treatmentDefinition=rebound.definition;(*p)->treatmentProofs=rebound.proofs;(*p)->result.solid=rebound.treated;}
+#if DEBUG
+        if(!(*p)->built)std::fprintf(stderr,"M111_ENCLOSURE_REBIND enclosure build failed\n");
+#endif
         return (*p)->built;
     }
     return false;
