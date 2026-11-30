@@ -45,6 +45,9 @@ typedef NS_ENUM(NSInteger, Core3DProfileConstructionResult) {
     Core3DProfileConstructionResultCancelled,
     Core3DProfileConstructionResultUnchanged,
     Core3DProfileConstructionResultRefusedRestored,
+    // A Case (enclosure) size edit that keeps its Bevel/Round needs more than
+    // one operation's topology allowance; nothing changed.
+    Core3DProfileConstructionResultTooManyBevelledEdges,
 };
 
 typedef NS_ENUM(NSInteger, Core3DBoundedCurvePreparationResult) {

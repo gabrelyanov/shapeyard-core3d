@@ -10993,6 +10993,13 @@ bool Core3DViewer::attachModelingRebuildPermit(const std::shared_ptr<NativeSolid
     }catch(...){return false;}
 }
 
+bool Core3DViewer::isCaseEditWithKeptEdgeTreatment(const std::shared_ptr<NativeSolidWork>& work) noexcept {
+    if(!work||!work->edgeTreatmentSnapshot||!work->edgeTreatmentEdit)return false;
+    const auto* rebuild=std::get_if<retained_edge_treatment::RebuildSource>(&*work->edgeTreatmentEdit);
+    return rebuild&&std::holds_alternative<enclosure::Parameters>(rebuild->requested)
+        &&std::holds_alternative<std::shared_ptr<EnclosureSolidGeometry>>(work->geometry);
+}
+
 OrdinaryEditResult Core3DViewer::commitNativeSolid(const std::shared_ptr<NativeSolidWork>& work) noexcept {
 #if DEBUG
     DebugHistoryCostScope measured(_debugHistoryCosts, 4);
