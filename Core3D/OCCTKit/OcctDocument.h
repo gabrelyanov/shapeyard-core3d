@@ -735,6 +735,12 @@ Standard_EXPORT Standard_Boolean OcctObjectNameIsValid(
 
 //! Export formats supported directly by the persisted geometry contract.
 //! Values are bit flags returned by SupportedGeometryExportFormats().
+enum : Standard_Integer
+{
+    OcctRootHoldsSolid = 1 << 0,
+    OcctRootHoldsMesh = 1 << 1,
+};
+
 enum class OcctGeometryExportFormat : Standard_Integer
 {
     Obj = 1 << 0,
@@ -1378,8 +1384,17 @@ public:
   Standard_EXPORT Standard_Boolean CanDuplicateGeometryDefinitions(
       const std::vector<OcctGeometryDuplicationRequest>& requests) const;
   //! Return the document-wide intersection of safe export formats. Invalid or
-  //! empty documents return zero; any TriangleMesh definition removes STEP.
+  //! empty documents return zero; STEP needs at least one solid (BRep or
+  //! legacy) definition: its export leaves TriangleMesh parts out (A8).
   Standard_EXPORT Standard_Integer SupportedGeometryExportFormats() const;
+  //! OcctRootHoldsSolid / OcctRootHoldsMesh bits for one root (a part, or a
+  //! group through its components); 0 when unreadable.
+  Standard_EXPORT Standard_Integer GeometryKindsForRoot(const TDF_Label& root) const;
+  //! The same bits over every root part the user has not hidden (own
+  //! visibility, hidden layer, suppressed Repeat copy), as the export reads it.
+  //! The optional count is the number of those roots that hold only mesh.
+  Standard_EXPORT Standard_Integer ShownRootGeometryKinds(
+      Standard_Integer* meshOnlyRootCount = nullptr) const;
   Standard_EXPORT Standard_Boolean CanExportGeometry(
       OcctGeometryExportFormat format) const;
   //! Distinguish a valid committed empty document from an invalid document.

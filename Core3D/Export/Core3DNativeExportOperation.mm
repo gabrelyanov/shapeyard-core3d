@@ -3142,6 +3142,71 @@ NativeExportResult RunNativeExport(
         }
 
         if (state->exportType == ExportTypeStep) {
+            // Fix list A8 (CTO 30 Nov 10:07): STEP holds solid parts only. A
+            // mesh part is left out of the file instead of refusing STEP for
+            // the whole model; a group keeps its solid parts. Only this
+            // private snapshot's open export transaction is touched.
+            TDF_LabelSequence solidRoots;
+            std::function<void(const TDF_Label&, int)> dropMeshComponents =
+                [&](const TDF_Label& assembly, const int depth) {
+                if (depth > 64) {
+                    throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                        "A group of this model is nested too deeply for STEP.");
+                }
+                TDF_LabelSequence components;
+                XCAFDoc_ShapeTool::GetComponents(assembly, components, Standard_False);
+                for (TDF_LabelSequence::Iterator component(components);
+                     component.More(); component.Next()) {
+                    const Standard_Integer kinds =
+                        document->GeometryKindsForRoot(component.Value());
+                    if (kinds == 0) {
+                        throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                            "A part of this model could not be read for STEP.");
+                    }
+                    if ((kinds & OcctRootHoldsSolid) == 0) {
+                        shapeTool->RemoveComponent(component.Value());
+                        continue;
+                    }
+                    if ((kinds & OcctRootHoldsMesh) != 0) {
+                        TDF_Label referred;
+                        if (!XCAFDoc_ShapeTool::GetReferredShape(component.Value(), referred)
+                            || !XCAFDoc_ShapeTool::IsAssembly(referred)) {
+                            throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                                "A part of this model could not be read for STEP.");
+                        }
+                        dropMeshComponents(referred, depth + 1);
+                    }
+                }
+            };
+            bool droppedInsideGroup = false;
+            for (TDF_LabelSequence::Iterator root(rootLabels); root.More(); root.Next()) {
+                const Standard_Integer kinds = document->GeometryKindsForRoot(root.Value());
+                if (kinds == 0) {
+                    throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                        "A part of this model could not be read for STEP.");
+                }
+                if ((kinds & OcctRootHoldsSolid) == 0) {
+                    continue;
+                }
+                if ((kinds & OcctRootHoldsMesh) != 0) {
+                    if (!XCAFDoc_ShapeTool::IsAssembly(root.Value())) {
+                        throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                            "A part of this model could not be read for STEP.");
+                    }
+                    dropMeshComponents(root.Value(), 0);
+                    droppedInsideGroup = true;
+                }
+                solidRoots.Append(root.Value());
+            }
+            if (droppedInsideGroup) {
+                shapeTool->UpdateAssemblies();
+            }
+            if (solidRoots.IsEmpty()) {
+                throw NativeExportFailure(
+                    Core3DNativeExportErrorNoGeometry,
+                    "STEP holds solid parts only, and this model has only mesh parts to export.");
+            }
+            rootLabels = solidRoots;
             // A root part with no name of its own (a Case) gets the name
             // Objects shows for it ("Case 1"), so the STEP PRODUCT carries
             // it. Only this private snapshot's open export transaction is
