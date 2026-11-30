@@ -1473,6 +1473,14 @@ static NSString *sLastBakedBooleanPreviewRefusal = @"";
     } catch (...) { return NO; }
 }
 
+- (BOOL)hasResizableSavedHoleOnEntity:(NSString *)entity {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return NO;
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    return viewer && viewer->hasResizableSavedHole(entity.UTF8String ?: "") ? YES : NO;
+}
+
 - (BOOL)isBooleanResultEntity:(NSString *)entity {
     if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return NO;
     GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]

@@ -48,6 +48,11 @@ enum class BevelFailureKind : std::uint8_t {
     //! R9-C3 (CTO 22 Nov 18:47): a picked edge where two faces already meet
     //! smoothly (the side of a round): no Bevel can be made there.
     SmoothEdge,
+    //! Boolean's request of 28 Nov (CTO 28 Nov 10:07, "a refusal must say the
+    //! truth"): the amount reaches the far border of a face beside the edges
+    //! and the same edges are refused even at the smallest size the HintLine
+    //! names (0.1 mm), so no smaller value helps.
+    NoSizeFits,
 };
 
 struct BevelFailureObservation {
@@ -150,7 +155,7 @@ public:
     //! variable SHAPEYARD_BEVEL_MAX_EDGES (1...1024) to measure what a larger
     //! limit costs (CTO 22 Nov 18:47). A user's build always takes kMaxSelectedEdges.
     static Standard_Size MaxSelectedEdges() noexcept;
-    static constexpr Standard_Size kMaxSourceTopologyNodes = 1'024;
+    static constexpr Standard_Size kMaxSourceTopologyNodes = 2'048;
     static constexpr Standard_Size kMaxCaptureTopologyNodes = 8'192;
     static constexpr Standard_Size kMaxStyledSubshapeLabels = 1'024;
     static constexpr Standard_Size kMaxResultTopologyNodes = 32'768;
