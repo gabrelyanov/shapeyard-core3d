@@ -14787,54 +14787,19 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         const double reach = std::sqrt(box.SquareExtent()) + hole.radius + radius;
         const double linear = std::max(reach * 1e-7, Precision::Confusion());
         if (std::abs(radius - hole.radius) <= linear) { refusal = "unchanged"; return Standard_False; }
-        // 1. Close the hole: its wall goes (and the floor of a blind hole: the face whose
-        //    every edge is an edge of the wall); the faces around it grow over the gap.
-        TopTools_IndexedMapOfShape wallEdges;
-        for (const TopoDS_Face& wall : hole.walls) TopExp::MapShapes(wall, TopAbs_EDGE, wallEdges);
-        BRepAlgoAPI_Defeaturing closing;
-        closing.SetShape(source);
-        for (const TopoDS_Face& wall : hole.walls) closing.AddFaceToRemove(wall);
-        if (hole.depth > 0) {
-            for (TopExp_Explorer it(source, TopAbs_FACE); it.More(); it.Next()) {
-                bool isWall = false;
-                for (const TopoDS_Face& wall : hole.walls)
-                    if (wall.IsSame(it.Current())) { isWall = true; break; }
-                if (isWall) continue;
-                bool any = false, all = true;
-                for (TopExp_Explorer edge(it.Current(), TopAbs_EDGE); edge.More(); edge.Next()) {
-                    any = true;
-                    if (!wallEdges.Contains(edge.Current())) { all = false; break; }
-                }
-                if (any && all) closing.AddFaceToRemove(it.Current());
-            }
-        }
-        closing.SetRunParallel(Standard_False);
-        closing.Build();
-        if (!closing.IsDone() || closing.HasErrors()) { refusal = "cannot-close"; return Standard_False; }
-        TopoDS_Shape closed = SingleSolidOf(closing.Shape());
-        if (closed.IsNull() || closed.ShapeType() != TopAbs_SOLID
-            || !BRepCheck_Analyzer(closed, Standard_True).IsValid()) {
-            refusal = "cannot-close"; return Standard_False;
-        }
-        // Round 9 R9-C1: closing tidies the faces around the hole into one where they lie in one
-        // plane, so a Split line the hole crossed was wiped and one face's colour spread over
-        // both. Closing must give back every face but the removed ones; when it merged faces,
-        // a bigger hole is drilled straight into the part instead (a Cut keeps every face), and
-        // a smaller one is refused as before ("Undo the Hole and make it again at the new size").
-        TopTools_IndexedMapOfShape sourceFaces, closedFaces;
-        TopExp::MapShapes(source, TopAbs_FACE, sourceFaces);
-        TopExp::MapShapes(closed, TopAbs_FACE, closedFaces);
-        TopTools_IndexedMapOfShape removedFaces;
-        for (Standard_Integer i = 1; i <= sourceFaces.Extent(); ++i)
-            if (closing.IsDeleted(sourceFaces(i))) removedFaces.Add(sourceFaces(i));
-        const Standard_Integer removed = removedFaces.Extent();
-        // Build 11 S2F1: a smaller hole, or a blind hole, first tries closing that keeps every line the hole does
-        // not cross (a Join's flat seam, a Split line beside it); only when that too loses a line is it refused.
-        TopoDS_Shape keptLines;
-        if (closedFaces.Extent() < sourceFaces.Extent() - removed
-            && ((radius > hole.radius && hole.depth <= 0)
-                || !CloseHoleKeepingLines(source, closed, removedFaces, sourceFaces.Extent() - removed, keptLines))) {
-            if (!(radius > hole.radius) || hole.depth > 0) { refusal = "merges-faces"; return Standard_False; }
+        // A bigger through hole can always be drilled straight along the old wall instead of closing it first
+        // (a Cut keeps every face). Round 17 model 9, M9-6: on a dome's flat bottom the hole comes out through the
+        // round top, and closing it there fails (Defeaturing cannot grow the sphere back over the gap), so Hole
+        // size 2.5 -> 3 on a dome's vent said "Couldn't resize this hole. Remake it." `why` names the reason in
+        // debug builds only.
+        const bool canWiden = radius > hole.radius && hole.depth <= 0;
+        const auto widen = [&](const char* why) -> Standard_Boolean {
+#ifdef DEBUG
+            fprintf(stderr, "HOLE_RESIZE widen along the old wall (%s): radius %g -> %g, length %g\n",
+                    why, hole.radius, radius, hole.length);
+#else
+            (void)why;
+#endif
             // Along the old wall only (its length and a little past the far end, so no skin is
             // left there), never on through the line into other material behind the part.
             const double past = std::min(hole.radius, std::max(hole.length * 0.05, linear * 10));
@@ -14862,12 +14827,73 @@ Standard_Boolean OcctDocument::BuildHoleResize(
                 refusal = "hole-leaves-part"; return Standard_False;
             }
             if (widened.size() != holes.size()) { refusal = "holes-overlap"; return Standard_False; }
-            TopTools_IndexedMapOfShape widerFaces;
+            TopTools_IndexedMapOfShape sourceFaceMap, widerFaces;
+            TopExp::MapShapes(source, TopAbs_FACE, sourceFaceMap);
             TopExp::MapShapes(widerSolid, TopAbs_FACE, widerFaces);
-            if (widerFaces.Extent() < sourceFaces.Extent()) { refusal = "merges-faces"; return Standard_False; }
+            if (widerFaces.Extent() < sourceFaceMap.Extent()) { refusal = "merges-faces"; return Standard_False; }
             output = widerSolid;
             refusal.clear();
             return Standard_True;
+        };
+        const auto cannotClose = [&](const char* where) -> Standard_Boolean {
+#ifdef DEBUG
+            fprintf(stderr, "HOLE_RESIZE cannot close the hole (%s): radius %g -> %g, depth %g, walls %zu\n",
+                    where, hole.radius, radius, hole.depth, hole.walls.size());
+#else
+            (void)where;
+#endif
+            if (canWiden) return widen(where);
+            refusal = "cannot-close"; return Standard_False;
+        };
+        // 1. Close the hole: its wall goes (and the floor of a blind hole: the face whose
+        //    every edge is an edge of the wall); the faces around it grow over the gap.
+        TopTools_IndexedMapOfShape wallEdges;
+        for (const TopoDS_Face& wall : hole.walls) TopExp::MapShapes(wall, TopAbs_EDGE, wallEdges);
+        BRepAlgoAPI_Defeaturing closing;
+        closing.SetShape(source);
+        for (const TopoDS_Face& wall : hole.walls) closing.AddFaceToRemove(wall);
+        if (hole.depth > 0) {
+            for (TopExp_Explorer it(source, TopAbs_FACE); it.More(); it.Next()) {
+                bool isWall = false;
+                for (const TopoDS_Face& wall : hole.walls)
+                    if (wall.IsSame(it.Current())) { isWall = true; break; }
+                if (isWall) continue;
+                bool any = false, all = true;
+                for (TopExp_Explorer edge(it.Current(), TopAbs_EDGE); edge.More(); edge.Next()) {
+                    any = true;
+                    if (!wallEdges.Contains(edge.Current())) { all = false; break; }
+                }
+                if (any && all) closing.AddFaceToRemove(it.Current());
+            }
+        }
+        closing.SetRunParallel(Standard_False);
+        closing.Build();
+        if (!closing.IsDone() || closing.HasErrors()) return cannotClose("closing failed");
+        TopoDS_Shape closed = SingleSolidOf(closing.Shape());
+        if (closed.IsNull() || closed.ShapeType() != TopAbs_SOLID
+            || !BRepCheck_Analyzer(closed, Standard_True).IsValid()) {
+            return cannotClose("closed part not valid");
+        }
+        // Round 9 R9-C1: closing tidies the faces around the hole into one where they lie in one
+        // plane, so a Split line the hole crossed was wiped and one face's colour spread over
+        // both. Closing must give back every face but the removed ones; when it merged faces,
+        // a bigger hole is drilled straight into the part instead (a Cut keeps every face), and
+        // a smaller one is refused as before ("Undo the Hole and make it again at the new size").
+        TopTools_IndexedMapOfShape sourceFaces, closedFaces;
+        TopExp::MapShapes(source, TopAbs_FACE, sourceFaces);
+        TopExp::MapShapes(closed, TopAbs_FACE, closedFaces);
+        TopTools_IndexedMapOfShape removedFaces;
+        for (Standard_Integer i = 1; i <= sourceFaces.Extent(); ++i)
+            if (closing.IsDeleted(sourceFaces(i))) removedFaces.Add(sourceFaces(i));
+        const Standard_Integer removed = removedFaces.Extent();
+        // Build 11 S2F1: a smaller hole, or a blind hole, first tries closing that keeps every line the hole does
+        // not cross (a Join's flat seam, a Split line beside it); only when that too loses a line is it refused.
+        TopoDS_Shape keptLines;
+        if (closedFaces.Extent() < sourceFaces.Extent() - removed
+            && ((radius > hole.radius && hole.depth <= 0)
+                || !CloseHoleKeepingLines(source, closed, removedFaces, sourceFaces.Extent() - removed, keptLines))) {
+            if (!(radius > hole.radius) || hole.depth > 0) { refusal = "merges-faces"; return Standard_False; }
+            return widen("merges-faces");
         }
         if (!keptLines.IsNull()) closed = keptLines;
         GProp_GProps before, between;
@@ -14875,13 +14901,13 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         BRepGProp::VolumeProperties(closed, between);
         if (!(between.Mass() > before.Mass())
             || RoundHolesOfSolid(closed).size() + 1 != holes.size()) {
-            refusal = "cannot-close"; return Standard_False;
+            return cannotClose("closed part has no more material or other holes");
         }
         // 2. Drill it again with the Hole rule: same axis, same side, same floor.
         const gp_Vec into(hole.into);
         const gp_Pnt outside = hole.entry.Translated(into * -reach);
         const double enter = HoleEntryAlong(closed, outside, hole.into, reach, 2 * reach);
-        if (enter < 0) { refusal = "cannot-close"; return Standard_False; }
+        if (enter < 0) return cannotClose("no surface to drill from");
         const gp_Pnt start = outside.Translated(into * enter);
         const double depth = hole.depth > 0 ? hole.depth + (reach - enter) : 0;
         if (hole.depth > 0 && !(depth > linear)) { refusal = "cannot-close"; return Standard_False; }
