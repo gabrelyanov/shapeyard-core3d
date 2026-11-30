@@ -604,8 +604,12 @@ protected:
             u0 = std::min(u0, uv.X()); u1 = std::max(u1, uv.X());
             v0 = std::min(v0, uv.Y()); v1 = std::max(v1, uv.Y());
         }
+        // CTO 30 Nov 08:13 (4): only a face whose coordinates lie outside 0..1 (0.001 of slack) is fitted; one
+        // already inside is written as it is. Known gap: a pictured face smaller than 1 mm stays unfitted.
+        const bool inside = u0 >= -0.001 && v0 >= -0.001 && u1 <= 1.001 && v1 <= 1.001;
         const double du = u1 - u0, dv = v1 - v0;
-        const bool fitsU = std::isfinite(du) && du > 0.0, fitsV = std::isfinite(dv) && dv > 0.0;
+        const bool fitsU = !inside && std::isfinite(du) && du > 0.0;
+        const bool fitsV = !inside && std::isfinite(dv) && dv > 0.0;
         for (Standard_Integer node = face.NodeLower(); node <= face.NodeUpper() && progress.More();
              ++node, progress.Next()) {
             const gp_Pnt2d uv = face.NodeTexCoord(node);
