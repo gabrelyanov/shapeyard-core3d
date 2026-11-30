@@ -103,7 +103,23 @@ namespace core3d {
 		// Synchronous v1 admission is intentionally far below the absolute
 		// hostile-input requirements (8192/256). This keeps a local feature on
 		// the UI thread bounded while worker/generation-token support is built.
+		//! Unique subshapes of the source, the working copy and the result.
+		//! The largest measured need (fix list A2, 29 Nov, run
+		//! push-pull-20261129-180947-91432) is 455: a 100 x 60 x 30 mm Case,
+		//! all edges rounded 0.8 mm, two 50 x 62 x 0.8 mm slots cut. 1,024 is
+		//! about twice that and is this cap's value before A2.
 		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 1024;
+		//! Push-pull's own admission budget, counted by occurrence (each edge
+		//! once per face, each vertex once per edge) like Shell's 1,024, which
+		//! it borrowed until fix list A2 (29 Nov): a 50 mm cube with a 3 mm
+		//! bevel, eight 4 x 3 x 20 mm pockets and one 0.3 mm rounded lip needs
+		//! 1,038 (1,006 before the round), the slotted rounded Case above
+		//! 1,037, so every face of them was refused ("Tap one flat face of a
+		//! solid"). 2,048 is about twice the larger need: the offer check runs
+		//! a full validity check on the main thread at every tool-list
+		//! refresh, so the cap stays near what real parts need (CTO 29 Nov
+		//! 16:50). Shell keeps its own cap.
+		constexpr Standard_Size kMaximumExtrusionSourceOccurrences = 2048;
 		constexpr Standard_Size kMaximumExtrusionProfileEdges = 64;
 		constexpr Standard_Real kMaximumExtrusionDistance = 100.0;
 		constexpr std::size_t kMaximumExtrusionWorkingShapeBytes =
@@ -1658,7 +1674,7 @@ namespace core3d {
 				myDoc,
 				aPresentation,
 				aFace,
-				ShellOperationController::kMaximumSourceTopologyNodes,
+				kMaximumExtrusionSourceOccurrences,
 				ShellOperationController::
 					kMaximumStyledSubshapeLabels,
 				theProof, Standard_True, Standard_True, Standard_True);
@@ -1759,8 +1775,11 @@ namespace core3d {
 					aSourceSubshapeCount,
 					aProfileEdgeCount);
 			}
+			// Shell is judged against its own, smaller cap, exactly as before A2.
 			if (_shellController != nullptr
-				&& !_shellController->hasActiveOperation()) {
+				&& !_shellController->hasActiveOperation()
+				&& aProof.topologyNodeCount
+					<= ShellOperationController::kMaximumSourceTopologyNodes) {
 				ShellSourceSelection aSelection;
 				aSelection.proof = aProof;
 				aSelection.selectionMode =
@@ -1832,7 +1851,7 @@ namespace core3d {
                 || faces.size() != 1) return Standard_False;
             FaceOperationSourceProof captured;
             if (!TryPrepareFaceOperationSource(myContext, myDoc, presentation, faces.front(),
-                    ShellOperationController::kMaximumSourceTopologyNodes,
+                    kMaximumExtrusionSourceOccurrences,
                     ShellOperationController::kMaximumStyledSubshapeLabels,
                     captured, Standard_True, Standard_True, Standard_True)) return Standard_False;
             TDF_Label admitted;
@@ -2033,8 +2052,7 @@ namespace core3d {
 					ShellOperationController::
 						kMaximumStyledSubshapeLabels, Standard_True, Standard_True)
 				|| theProof.topologyNodeCount
-					> ShellOperationController::
-						kMaximumSourceTopologyNodes) {
+					> kMaximumExtrusionSourceOccurrences) {
 				return Standard_False;
 			}
 			Standard_Size aProfileEdgeCount = 0;
@@ -2607,6 +2625,15 @@ namespace core3d {
 	}
 
 	Standard_Boolean ShapeInteractor::applyExtrusion() noexcept {
+		// Debug readout only: which step refused (lastApplyFailureStage). 0 = applied.
+		Standard_Integer applyStage = 0;
+#ifdef DEBUG
+		const auto noteStage = [this, &applyStage]() noexcept {
+			_lastExtrusionApplyFailureStage = applyStage;
+		};
+#else
+		const auto noteStage = []() noexcept {};
+#endif
 		const Standard_Size resultSubshapeCount =
 			_extrusion.candidateSubshapeCount;
 		const Standard_Size resultSolidCount =
@@ -2673,10 +2700,12 @@ namespace core3d {
 			if (_extrusion.commitOutcomeUnknown
 				&& (state == ExtrusionDocumentState::Unavailable
 					|| state == ExtrusionDocumentState::OtherClosedShape)) {
+				applyStage = 14; noteStage();
 				return Standard_False;
 			}
 			if (!canApplyExtrusion()
 				|| state != ExtrusionDocumentState::OpenCommand) {
+				applyStage = canApplyExtrusion() ? 12 : 11; noteStage();
 				(void)discardExtrusionPreview(Standard_True);
 				return Standard_False;
 			}
@@ -2692,12 +2721,17 @@ namespace core3d {
 				std::vector<TDF_Label> faceLabels;
 				std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>
 					colouredFaces;
-				if (!myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label)
+				applyStage = 2;
+				const Standard_Boolean prepared =
+					myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label);
+				if (prepared) applyStage = 3;
+				if (!prepared
 					|| !myDoc->CaptureFaceColours(
 						_extrusion.label, 1.0, faceLabels, colouredFaces)) {
 					throw Standard_Failure(
 						"Unable to read the face colours before extrusion");
 				}
+				applyStage = 8;
 				gp_Pln pickedPlane;
 				const TopoDS_Face& picked = _extrusion.selectedFace;
 				if (_extrusion.splitReferenceEdge < 0 && !colouredFaces.empty()
@@ -2727,7 +2761,11 @@ namespace core3d {
 					colouredFaces.insert(
 						colouredFaces.end(), grown.begin(), grown.end());
 				}
-				if (!myDoc->ReplaceShape(_extrusion.label, candidate)
+				applyStage = 4;
+				const Standard_Boolean replaced =
+					myDoc->ReplaceShape(_extrusion.label, candidate);
+				if (replaced) applyStage = 5;
+				if (!replaced
 					|| !myDoc->CarryFaceColours(_extrusion.label,
 						candidateShape, faceLabels, colouredFaces,
 						Standard_True)) {
@@ -2736,6 +2774,7 @@ namespace core3d {
 				}
 				// Lamp S6-F3 (20 Nov): an unnamed Case is shown as "Case 1" only while it holds its
 				// Case record, which this edit replaces; the shown name is stored in the same step.
+				applyStage = 6;
 				if (!_extrusion.keptName.IsEmpty()) {
 					OcctObjectNameState named;
 					if (!myDoc->CaptureObjectNameStateForLabel(_extrusion.label, named)) {
@@ -2748,11 +2787,13 @@ namespace core3d {
 						throw Standard_Failure("Unable to keep the part's name");
 					}
 				}
+				applyStage = 7;
 				if (myDoc->GeometryRepresentationForLabel(_extrusion.label)
 					!= OcctGeometryRepresentation::BRep) {
 					throw Standard_Failure(
 						"Extrusion result is not persisted as BRep");
 				}
+				applyStage = 9;
 				Standard_Boolean commitReported =
 					document->CommitCommand();
 #ifdef DEBUG
@@ -2787,14 +2828,17 @@ namespace core3d {
 			if (state == ExtrusionDocumentState::CandidateShape
 				&& myDoc->GeometryRepresentationForLabel(
 					_extrusion.label) == OcctGeometryRepresentation::BRep) {
+				applyStage = 0; noteStage();
 				finishCommitted();
 				return Standard_True;
 			}
 			if (state == ExtrusionDocumentState::OpenCommand
 				|| state == ExtrusionDocumentState::OriginalShape) {
+				noteStage();
 				(void)discardExtrusionPreview(Standard_True);
 				return Standard_False;
 			}
+			applyStage = 10; noteStage();
 			// Unknown state must not be visually rewritten as the old shape or
 			// committed a second time while closed. Keep Apply enabled solely as
 			// a retryable state-inspection action.
@@ -2802,6 +2846,7 @@ namespace core3d {
 			_extrusion.commitOutcomeUnknown = Standard_True;
 			return Standard_False;
 		} catch (...) {
+			applyStage = 100 + applyStage; noteStage();
 			(void)discardExtrusionPreview(Standard_True);
 			return Standard_False;
 		}
@@ -2948,7 +2993,7 @@ namespace core3d {
 			myDoc,
 			presentation,
 			face,
-			ShellOperationController::kMaximumSourceTopologyNodes,
+			kMaximumExtrusionSourceOccurrences,
 			ShellOperationController::kMaximumStyledSubshapeLabels,
 			proof, Standard_True, Standard_True, Standard_True)
 			&& beginExtrusionSelectionImpl(proof);
@@ -2979,6 +3024,7 @@ namespace core3d {
 				? _extrusion.candidateSolidCount
 				: _lastExtrusionResultSolidCount;
 			state.lastFailureStage = _lastExtrusionFailureStage;
+			state.lastApplyFailureStage = _lastExtrusionApplyFailureStage;
 			state.lastFeatureStatus = _lastExtrusionFeatureStatus;
 			state.lastCandidateShapeType =
 				_lastExtrusionCandidateShapeType;
