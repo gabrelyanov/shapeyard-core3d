@@ -55,6 +55,8 @@
 #include <RWObj_ObjMaterialMap.hxx>
 #include <Message_LazyProgressScope.hxx>
 #include <XCAFDoc_VisMaterial.hxx>
+#include <Graphic3d_MaterialAspect.hxx>
+#include <Graphic3d_PBRMaterial.hxx>
 #include <RWStl.hxx>
 #include <STEPCAFControl_Writer.hxx>
 #include <APIHeaderSection_MakeHeader.hxx>
@@ -438,6 +440,12 @@ public:
         return myMaterialScalars;
     }
 
+    //! CTO 1 Dec 07:00 item 2: the roughness a plain (non-PBR) material has in
+    //! the scene snapshot FBX writes from, so OBJ writes it as Pr.
+    const std::unordered_map<std::string, double>& PlainRoughness() const {
+        return myPlainRoughness;
+    }
+
     //! CTO 30 Nov 22:08: one material naming rule in all four formats. The
     //! names OCCT chose ("mat_1", "Shapeyard PBR", "Shapeyard PBR_1") become
     //! the FBX names (ModelEditorFBXExporter colourName): "Colour_<sRGB hex>",
@@ -638,6 +646,28 @@ protected:
             myMaterialOrder.emplace_back(writer.ActiveMaterial().ToCString());
             myMaterialBases.emplace(writer.ActiveMaterial().ToCString(), base);
         }
+        if (!writer.ActiveMaterial().IsEmpty() && !hasPBR
+            && myPlainRoughness.count(writer.ActiveMaterial().ToCString()) == 0) {
+            // The roughness OcctSceneSnapshotBuilder's ResolveMaterial gives a
+            // plain part (FBX writes that one): a common material's from its
+            // specular colour and shininess, else the default look's
+            // (ShinyPlastified). Kd, Ka, Ks and Ns stay as OCCT wrote them.
+            double roughness = Graphic3d_MaterialAspect(Graphic3d_NameOfMaterial_ShinyPlastified)
+                .PBRMaterial().NormalizedRoughness();
+            if (!material.IsNull() && material->HasCommonMaterial()) {
+                roughness = Graphic3d_PBRMaterial::RoughnessFromSpecular(
+                    material->CommonMaterial().SpecularColor, material->CommonMaterial().Shininess);
+            }
+            if (!std::isfinite(roughness) || roughness < 0.0 || roughness > 1.0) {
+                throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
+                    "An OBJ material has an invalid roughness.");
+            }
+            if (myPlainRoughness.size() >= 100'000) {
+                throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
+                    "The OBJ material count exceeds the export budget.");
+            }
+            myPlainRoughness.emplace(writer.ActiveMaterial().ToCString(), roughness);
+        }
         if (!writer.ActiveMaterial().IsEmpty()
             && (hasPBR || myConvention != Core3DOBJColorConventionCurrent)) {
             // Match the writer's effective face color, including occurrence and
@@ -779,6 +809,7 @@ private:
     std::ofstream myPositions;
     std::size_t myPositionCount = 0;
     std::unordered_map<std::string, PBRScalars> myMaterialScalars;
+    std::unordered_map<std::string, double> myPlainRoughness;
     std::vector<std::string> myMaterialOrder;
     std::unordered_map<std::string, std::string> myMaterialBases;
     NCollection_Map<Handle(Image_Texture)> myTextures;
@@ -795,7 +826,8 @@ void PreserveOBJMaterialScalars(
     const std::shared_ptr<NativeExportState>& state,
     const ValidatedOBJWriter& writer) {
     const auto& materials = writer.MaterialScalars();
-    if (materials.empty()) {
+    const auto& plainRoughness = writer.PlainRoughness();
+    if (materials.empty() && plainRoughness.empty()) {
         return;
     }
     auto path = std::filesystem::path(state->primaryPath);
@@ -832,6 +864,12 @@ void PreserveOBJMaterialScalars(
                     output << "Pm " << found->second[3] << '\n'
                            << "Pr " << found->second[4] << '\n';
                 }
+            }
+            const auto plain = plainRoughness.find(active);
+            if (plain != plainRoughness.end()
+                && (found == materials.end() || found->second[5] != 1.0)) {
+                // A plain colour: Pr only (no Pm, read as metal 0 as FBX has it).
+                output << "Pr " << plain->second << '\n';
             }
         } else if (line.rfind("Kd ", 0) == 0 && materials.count(active) != 0) {
             if (!colors.insert(active).second) {
