@@ -2913,6 +2913,10 @@ bool ResolveMaterial(const RWMesh_FaceIterator& theFace,
             && !ApplyPreset(theResult, *theMaterialOverride, theClosed)) {
             return false;
         }
+        if (theMaterialOverride.has_value()) {
+            theResult.presetName =
+                Graphic3d_MaterialAspect(*theMaterialOverride).MaterialName();
+        }
         if (theColorOverride.has_value()) {
             if (*theColorOverride < Quantity_NOC_BLACK
                 || *theColorOverride > Quantity_NOC_WHITE) {
@@ -2921,6 +2925,15 @@ bool ResolveMaterial(const RWMesh_FaceIterator& theFace,
             SetColor(theResult,
                      Quantity_Color(*theColorOverride),
                      theResult.baseColor.w);
+            // The preset's name only while the values are the preset's (CTO
+            // 30 Nov 16:08): picking a preset stores the preset's own colour
+            // (Core3DViewController palette update), so any other colour, a
+            // Steel part recoloured red, is named by its colour, not "Steel".
+            if (theMaterialOverride.has_value()
+                && *theColorOverride != static_cast<Quantity_NameOfColor>(
+                    Graphic3d_MaterialAspect(*theMaterialOverride).Color().Name())) {
+                theResult.presetName.clear();
+            }
         }
     }
     // Authored whole-object materials replace imported appearance, while a
@@ -3006,7 +3019,8 @@ bool AddMaterial(SceneSnapshot& theScene,
                  std::uint32_t& theIndex)
 {
     for (std::size_t anIndex = 0; anIndex < theScene.materials.size(); ++anIndex) {
-        if (MaterialValuesEqual(theScene.materials[anIndex], theMaterial)) {
+        if (MaterialValuesEqual(theScene.materials[anIndex], theMaterial)
+            && theScene.materials[anIndex].presetName == theMaterial.presetName) {
             theIndex = static_cast<std::uint32_t>(anIndex);
             return true;
         }
@@ -6950,7 +6964,8 @@ bool DeepSceneStorageBytes(const SceneSnapshot& scene,
     for (const auto& instance : scene.instances)
         if (!DeepInstanceStorageBytes(instance, total)) return false;
     for (const auto& material : scene.materials)
-        if (!DeepStringStorageBytes(material.identifier, total.privateBytes))
+        if (!DeepStringStorageBytes(material.identifier, total.privateBytes)
+            || !DeepStringStorageBytes(material.presetName, total.privateBytes))
             return false;
     for (const auto& texture : scene.textures)
         if (!DeepStringStorageBytes(texture.identifier, total.privateBytes)
