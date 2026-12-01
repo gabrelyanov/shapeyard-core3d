@@ -308,6 +308,9 @@ CORE3D_SCENE_FINAL_CLASS NS_SWIFT_SENDABLE
 @property (nonatomic, assign, readonly) BOOL hasOcclusionTexture;
 @property (nonatomic, assign, readonly) NSInteger normalTextureIndex;
 @property (nonatomic, assign, readonly) BOOL hasNormalTexture;
+//! The Material preset's name ("Steel", "Chrome") when a preset gives this
+//! material its look and no authored PBR replaces it; nil otherwise.
+@property (nonatomic, copy, readonly, nullable) NSString *presetName;
 
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;

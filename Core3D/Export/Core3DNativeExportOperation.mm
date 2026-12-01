@@ -2174,8 +2174,11 @@ std::vector<TDF_Label> BridgeMetalPresetMaterials(
         }
         const Graphic3d_MaterialAspect aspect(preset);
         const Graphic3d_PBRMaterial& pbr = aspect.PBRMaterial();
-        if (!aspect.MaterialType(Graphic3d_MATERIAL_PHYSIC)
-            || !(pbr.Metallic() > 0.5f)) {
+        // Every preset the scene draws as a metal (ApplyPreset reads the
+        // preset's PBR whatever OCCT's material type), so Metalized, an
+        // ASPECT preset drawn with metal 1.0, is "Metalized" with Pm and Pr
+        // as in FBX, not a plain grey "mat_1" (CTO 30 Nov 16:08).
+        if (!(pbr.Metallic() > 0.5f)) {
             continue;
         }
         Quantity_NameOfColor picked = Quantity_NOC_GRAY80;
@@ -2767,6 +2770,10 @@ void MeshPrivateExportSurfaces(
             double target = attempt == 0 || !qualityPreset ? deflection
                 : std::max(Precision::Confusion(), deflection * factor);
             if (perPartFine) { target = std::max(target, std::min(deflection, ownSizeFloor)); }
+            // Cone part 2 (CTO 30 Nov 22:08): Viewport's one retry asks for half
+            // the deflection, not the same again (a small cone's side face is
+            // meshed at about twice the asked deflection and missed both times).
+            if (!qualityPreset && attempt > 0) { target = deflection * 0.5; }
             BRepMesh_IncrementalMesh mesher;
             mesher.ChangeParameters().Deflection = target;
             mesher.ChangeParameters().Angle = pieceAngle;
@@ -2933,6 +2940,10 @@ NativeExportResult RunNativeExport(
                     "The committed appearance export derivative is invalid.");
             }
             core3d::scene::PrivateExportDerivativeFailure derivativeFailure;
+            // Cone part 3: the derivative builder returns null on any exception;
+            // keep the meshing step's own sentence so USDZ, FBX and GLB say what
+            // STL says instead of the final-UV sentence.
+            std::optional<NativeExportFailure> meshingFailure;
             if (state->meshQuality == Core3DExportMeshQualityViewport) {
                 result.scene = state->sourceScene;
 #ifdef DEBUG
@@ -2964,9 +2975,14 @@ NativeExportResult RunNativeExport(
                         document, *state->sourceScene,
                         state->selectedObjectsOnly,
                         [&](const TopoDS_Shape& shape) {
-                            MeshPrivateExportSurfaces(
-                                shape, state, whole.Next(4),
-                                kOwnSizeFloorMeters / state->sourceScene->metersPerUnit);
+                            try {
+                                MeshPrivateExportSurfaces(
+                                    shape, state, whole.Next(4),
+                                    kOwnSizeFloorMeters / state->sourceScene->metersPerUnit);
+                            } catch (const NativeExportFailure& failure) {
+                                meshingFailure.emplace(failure);
+                                throw;
+                            }
                         }, [&] {
                             return state->cancelled.load(
                                 std::memory_order_acquire);
@@ -3024,6 +3040,7 @@ NativeExportResult RunNativeExport(
                         "Reduce the saved atlas resolution or export fewer "
                         "painted objects.");
                 }
+                if (meshingFailure) { throw *meshingFailure; }
                 throw NativeExportFailure(Core3DNativeExportErrorMeshingFailed,
                     "The private final-UV GLB appearance could not be prepared safely.");
             }
