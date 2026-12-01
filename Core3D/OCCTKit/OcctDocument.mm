@@ -23012,7 +23012,10 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                 }
             }
             PBRGeometryStream stream(geometry);std::ostream out(&stream);out.imbue(std::locale::classic());
-            if(colourSubshapes){
+            // A part stored as a triangle mesh has no surfaces: its triangles
+            // are its geometry, so it keeps the full write below (CTO read
+            // 1 Dec 13:15, change 1).
+            if(colourSubshapes&&e.object.object.object.resolvedRepresentation!=OcctGeometryRepresentation::TriangleMesh){
                 // Colour session only (Object/Face colour). Its first drawing of
                 // a part that was never meshed (a Tube made along a Path) adds
                 // the display mesh and OCCT sets the transient "checked" flag on
