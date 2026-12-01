@@ -3238,6 +3238,19 @@ namespace core3d {
 				theSelection.retainedCapture.reset();
 				return Standard_True;
 			}
+			// Spin Bevel (CTO 1 Dec 07:00): a part made with Spin is bevelled as the
+			// solid it is; its Spin record stays, not current after the Apply. Also
+			// when that record is already not current (a second Bevel, or after a
+			// stretch; CTO 1 Dec 10:50).
+			Standard_Boolean aSpinCurrent = Standard_False;
+			if ((aCoverage == OcctRetainedRecipeCoverage::CurrentProfile
+					|| aCoverage
+						== OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)
+				&& myDoc->IsSpunProfileForPlainBevel(
+					theSelection.documentLabel, aSpinCurrent)) {
+				theSelection.retainedCapture.reset();
+				return Standard_True;
+			}
 			if ((aCoverage != OcctRetainedRecipeCoverage::CurrentProfile
 					&& aCoverage
 						!= OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)

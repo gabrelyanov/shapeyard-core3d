@@ -7,6 +7,7 @@
 #include "CheckedBitsGuard.hxx"
 #include "../OCCTKit/FilletFailureClassifier.hxx"
 #include "../OCCTKit/FilletReachGuard.hxx"
+#include "../OCCTKit/ProfilePersistence.hxx"
 #include "PlaneFrameSettle.hpp"
 
 #include <AIS_ColoredShape.hxx>
@@ -2385,16 +2386,29 @@ Standard_Boolean BevelOperationController::tryPrepareSources(
                 && !bakesBooleanResult
                 && coverage == OcctRetainedRecipeCoverage::PresentOutsideP4Coverage
                 && myDoc->CanBakeRecordForFaceEdit(aSelection.documentLabel);
+            // Spin Bevel (CTO 1 Dec 07:00): a part made with Spin is bevelled as the
+            // solid it is; the Apply replaces its shape and its Spin record stays,
+            // not current (Edit spin says it was changed after it was spun).
+            // Also when that record is already not current (CTO 1 Dec 10:50).
+            Standard_Boolean spinWasCurrent = Standard_False;
+            const Standard_Boolean bevelsSpunSolid = !hasRetainedCapture
+                && !bakesBooleanResult && !bakesSavedCut
+                && (coverage == OcctRetainedRecipeCoverage::CurrentProfile
+                    || coverage == OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)
+                && myDoc->IsSpunProfileForPlainBevel(aSelection.documentLabel, spinWasCurrent);
             if ((hasRetainedCapture
                     && (!RetainedBevelCoverageMatches(
                             coverage, aSelection.retainedCapture)
                         || theSelection.size() != 1
                         || !myRetainedAdapter))
                 || (!hasRetainedCapture && !bakesBooleanResult && !bakesSavedCut
+                    && !bevelsSpunSolid
                     && coverage != OcctRetainedRecipeCoverage::Absent)) {
                 return Standard_False;
             }
             aSource.bakedBooleanRecord = aBakedBooleanRecord;
+            aSource.bevelsSpunSolid = bevelsSpunSolid;
+            aSource.spinWasCurrent = bevelsSpunSolid && spinWasCurrent;
             aSource.retainedCapture=aSelection.retainedCapture;
             aSource.bakesSavedCut=bakesSavedCut;
             aSource.bakesRamp=myDoc->HasVariableRadiusFilletOwner(
@@ -3261,6 +3275,18 @@ BevelApplyResult BevelOperationController::apply() noexcept
 			if (aCoverage == OcctRetainedRecipeCoverage::Absent) {
 				continue;
 			}
+			// A Spin part admitted at begin, its record still in the state it began
+			// in (current or not): bevelled as its solid; its Spin record stays, not
+			// current, in the same command.
+			Standard_Boolean aSpinCurrent = Standard_False;
+			if (source.bevelsSpunSolid
+				&& myDoc->IsSpunProfileForPlainBevel(source.label, aSpinCurrent)
+				&& aSpinCurrent == source.spinWasCurrent
+				&& aCoverage == (aSpinCurrent
+					? OcctRetainedRecipeCoverage::CurrentProfile
+					: OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)) {
+				continue;
+			}
 			// A fresh Join/Cut result admitted at begin: its record is baked in the command.
 			TDF_Label aCurrentRecord;
 			if ((!source.bakedBooleanRecord.IsNull()
@@ -3506,10 +3532,32 @@ BevelApplyResult BevelOperationController::apply() noexcept
                         ||myDoc->PrepareBooleanResultForFaceEdit(source.label))
                     &&(!source.bakesRamp
                         ||myDoc->ForgetVariableRadiusFilletOwner(source.label))
-                    &&myDoc->CaptureFaceColours(source.label,1.0,faceLabels,colouredFaces)
+                    &&myDoc->CaptureFaceColours(source.label,1.0,faceLabels,colouredFaces);
+                // Spin Bevel: the Spin record sits on a child label that holds the shape it
+                // was built from, so the face-colour list takes it for an old face and
+                // would wipe it. It is no face: it stays, and after the new shape it must
+                // read back the same record, not current (Edit spin: changed after it was spun).
+                core3d::profile::Record spinBefore;
+                if(staged&&source.bevelsSpunSolid){
+                    staged=core3d::profile::Read(myDoc->Document(),source.label,spinBefore)
+                        &&!spinBefore.label.IsNull()&&spinBefore.parameters.definition.revolve;
+                    if(staged)faceLabels.erase(std::remove_if(faceLabels.begin(),faceLabels.end(),
+                        [&](const TDF_Label& l){return l.IsEqual(spinBefore.label);}),faceLabels.end());
+                }
+                staged=staged
                     &&myDoc->ReplaceShape(source.label,myPreviewResults[anIndex])
                     &&myDoc->CarryFaceColours(source.label,myPreviewResults[anIndex]->Shape(),
                         faceLabels,colouredFaces);
+                if(staged&&source.bevelsSpunSolid){
+                    core3d::profile::Record spinAfter;
+                    staged=core3d::profile::Read(myDoc->Document(),source.label,spinAfter)
+                        &&!spinAfter.label.IsNull()&&spinAfter.label.IsEqual(spinBefore.label)
+                        &&spinAfter.identifier==spinBefore.identifier
+                        &&spinAfter.values==spinBefore.values
+                        &&!spinAfter.boundShape.IsNull()
+                        &&spinAfter.boundShape.IsEqual(spinBefore.boundShape)
+                        &&!spinAfter.IsCurrent(myDoc->Document(),source.label);
+                }
                 if(staged&&!colouredFaces.empty()) carriedFaceLooks=true;
             }
             if (!staged) {
