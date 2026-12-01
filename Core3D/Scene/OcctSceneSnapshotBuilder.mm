@@ -21731,7 +21731,7 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
         || myState == nullptr || anItemCount == 0
         || anItemCount > kMaxChamferPreviewBodies
         || theSuppressedSourceLabels.size() != anItemCount) {
-        return {};
+        { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
     }
 
     try {
@@ -21744,12 +21744,12 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
                 != myState->documentIdentifier
             || myState->lastFullLabelToInstances == nullptr
             || myState->lastFullEntityIdentifiers == nullptr) {
-            return {};
+            { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
         }
         const Handle(TDF_Data)& aData = aDocument->GetData();
         if (aData.IsNull()
             || aData->Time() != myState->lastFullDocumentTime) {
-            return {};
+            { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
         }
 
         struct SourceResultPair {
@@ -21770,13 +21770,13 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
                 || !aSeenPresentations.insert(aResult.get()).second
                 || !aSeenResultTopologies.insert(
                     aResult->Shape().TShape().get()).second) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
             const OcctGeometryRepresentation aRepresentation =
                 theDocument->GeometryRepresentationForLabel(aLabel);
             if (aRepresentation != OcctGeometryRepresentation::LegacyUnknown
                 && aRepresentation != OcctGeometryRepresentation::BRep) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
             // Presentation overlays intentionally carry no texture resource
             // table. Suppressing a textured committed occurrence and replacing
@@ -21793,20 +21793,20 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
                         || !aPbr.MetallicRoughnessTexture.IsNull()
                         || !aPbr.OcclusionTexture.IsNull()
                         || !aPbr.NormalTexture.IsNull()) {
-                        return {};
+                        { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
                     }
                 }
                 if (aSourceMaterial->HasCommonMaterial()
                     && !aSourceMaterial->CommonMaterial()
                             .DiffuseTexture.IsNull()) {
-                    return {};
+                    { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
                 }
             }
             std::string aLabelIdentifier =
                 theDocument->EntityIdentifierForLabel(aLabel);
             if (!IsValidIdentifier(aLabelIdentifier)
                 || !aSeenSourceLabels.insert(aLabelIdentifier).second) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
             aPairs.push_back({
                 aResult,
@@ -21837,19 +21837,19 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
             // Assembly definitions with multiple occurrences stay on OCCT.
             if (aMapping == myState->lastFullLabelToInstances->end()
                 || aMapping->second.size() != 1) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
             const std::size_t anInstanceIndex = aMapping->second.front();
             if (anInstanceIndex
                     >= myState->lastFullEntityIdentifiers->size()) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
             const std::string& anEntityIdentifier =
                 (*myState->lastFullEntityIdentifiers)[anInstanceIndex];
             if (!IsValidIdentifier(anEntityIdentifier)
                 || !aSeenSuppressedEntities.insert(
                     anEntityIdentifier).second) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
             aContent.suppressedEntityIdentifiers.push_back(
                 anEntityIdentifier);
@@ -21866,7 +21866,7 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
                 || anIndexCount >= kMaxOverlayIndices
                 || aPrimitiveCount >= kMaxOverlayPrimitives
                 || aBindingCount >= kMaxOverlayPrimitiveBindings) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
             const std::string anIdentifier =
                 "chamfer/preview/" + std::to_string(anIndex);
@@ -21884,7 +21884,7 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
                     std::min(kMaxOverlayPrimitives - aPrimitiveCount,
                              kMaxOverlayPrimitiveBindings - aBindingCount),
                     anItem)) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
 
             std::size_t aVertexBytes = 0;
@@ -21918,7 +21918,7 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
                                anIndexBytes,
                                aNumericByteCount)
                 || aNumericByteCount > kMaxOverlayNumericBytes) {
-                return {};
+                { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
             }
             aContent.meshes.push_back(std::move(anItem.mesh));
             aContent.instances.push_back(std::move(anItem.instance));
@@ -21935,9 +21935,9 @@ OcctSceneSnapshotBuilder::PublishChamferPreviewOverlay(
             false,
             false);
     } catch (const Standard_Failure&) {
-        return {};
+        { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
     } catch (...) {
-        return {};
+        { std::fprintf(stderr, "BASEPROBE overlay L%d\n", __LINE__); return {}; }
     }
 }
 
