@@ -107,8 +107,10 @@ namespace core3d {
 		//! The largest measured need (fix list A2, 29 Nov, run
 		//! push-pull-20261129-180947-91432) is 455: a 100 x 60 x 30 mm Case,
 		//! all edges rounded 0.8 mm, two 50 x 62 x 0.8 mm slots cut. 1,024 is
-		//! about twice that and is this cap's value before A2.
-		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 1024;
+		//! about twice that and was this cap's value until M12-3 (1 Dec): the
+		//! joined hollow square bottle (shelled, flat and round Bevel, shoulder
+		//! and neck joined, bore cut) needs 1,264; 2,560 is about twice that.
+		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 2560;
 		//! Push-pull's own admission budget, counted by occurrence (each edge
 		//! once per face, each vertex once per edge) like Shell's 1,024, which
 		//! it borrowed until fix list A2 (29 Nov): a 50 mm cube with a 3 mm
@@ -118,8 +120,10 @@ namespace core3d {
 		//! solid"). 2,048 is about twice the larger need: the offer check runs
 		//! a full validity check on the main thread at every tool-list
 		//! refresh, so the cap stays near what real parts need (CTO 29 Nov
-		//! 16:50). Shell keeps its own cap.
-		constexpr Standard_Size kMaximumExtrusionSourceOccurrences = 2048;
+		//! 16:50). Shell keeps its own cap. M12-3 (1 Dec): the joined hollow
+		//! square bottle needs 3,546 (every face refused); 8,192 is about twice
+		//! that, and opening its front costs 22 ms (Debug, iPad simulator).
+		constexpr Standard_Size kMaximumExtrusionSourceOccurrences = 8192;
 		constexpr Standard_Size kMaximumExtrusionProfileEdges = 64;
 		constexpr Standard_Real kMaximumExtrusionDistance = 100.0;
 		constexpr std::size_t kMaximumExtrusionWorkingShapeBytes =
@@ -1213,7 +1217,9 @@ namespace core3d {
 						// A cycle: settle the flipping plane frames once, start over.
 						if (!settled) {
 							settled = Standard_True;
-							if (SettlePlaneFramesForFile(shape) == 0) {
+							// Planes and (M12-3) circle and ellipse frames.
+							if (SettlePlaneFramesForFile(shape)
+									+ plane_frames::SettleConicFramesForFile(shape) == 0) {
 								std::ostringstream again;
 								BinTools::Write(shape, again);
 								if (!again.good()) { why = 3002; return Standard_False; }
