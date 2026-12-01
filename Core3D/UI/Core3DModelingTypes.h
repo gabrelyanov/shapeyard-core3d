@@ -1213,11 +1213,6 @@ typedef NS_ENUM(NSInteger, Core3DRoundFailureKind) {
     //! refused even at the smallest named size (0.1 mm): no size fits, so the
     //! screen must not say "Try a smaller value".
     Core3DRoundFailureKindNoSizeFits,
-    //! 6 (CTO 1 Dec 10:20 (3)): a Bevel on picked edges that mixes inside
-    //! corners (where two faces meet inward, as the floor of a Case) and
-    //! outside corners is refused; pick only one kind. A whole-part Bevel is
-    //! not a pick and is not refused for this.
-    Core3DRoundFailureKindInsideAndOutsideCorners,
 };
 
 typedef struct {

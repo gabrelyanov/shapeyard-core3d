@@ -19,8 +19,6 @@
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
 #include <BRep_Tool.hxx>
-#include <ChFi3d.hxx>
-#include <ChFiDS_TypeOfConcavity.hxx>
 #include <cstdlib>
 #include <TopTools_ListIteratorOfListOfShape.hxx>
 #include <gp_Pnt2d.hxx>
@@ -1459,47 +1457,6 @@ Standard_Boolean IsSmoothBevelEdge(
     }
 }
 
-// CTO 1 Dec 10:20 (3): true when the picked edges hold at least one inside
-// corner (the two faces meet inward, as the floor of a Case) and at least one
-// outside corner. Unknown geometry counts as neither, so it never refuses.
-static Standard_Boolean PickMixesInsideAndOutsideCorners(
-    const TopoDS_Shape& theShape,
-    const std::vector<TopoDS_Edge>& theEdges) noexcept
-{
-    if (theShape.IsNull() || theEdges.size() < 2) {
-        return Standard_False;
-    }
-    try {
-        OCC_CATCH_SIGNALS
-        TopTools_IndexedDataMapOfShapeListOfShape aFacesOfEdge;
-        TopExp::MapShapesAndAncestors(theShape, TopAbs_EDGE, TopAbs_FACE, aFacesOfEdge);
-        Standard_Boolean anInside = Standard_False, anOutside = Standard_False;
-        for (const TopoDS_Edge& anEdge : theEdges) {
-            const Standard_Integer anIndex = anEdge.IsNull() ? 0 : aFacesOfEdge.FindIndex(anEdge);
-            if (anIndex <= 0) {
-                continue;
-            }
-            TopTools_IndexedMapOfShape aFaces;
-            for (TopTools_ListIteratorOfListOfShape aFace(aFacesOfEdge.FindFromIndex(anIndex));
-                 aFace.More(); aFace.Next()) {
-                aFaces.Add(aFace.Value());
-            }
-            if (aFaces.Extent() != 2) {
-                continue;
-            }
-            const ChFiDS_TypeOfConcavity aType = ChFi3d::DefineConnectType(
-                anEdge, TopoDS::Face(aFaces(1)), TopoDS::Face(aFaces(2)), 1e-6, Standard_False);
-            anInside = anInside || aType == ChFiDS_Concave;
-            anOutside = anOutside || aType == ChFiDS_Convex;
-            if (anInside && anOutside) {
-                return Standard_True;
-            }
-        }
-    } catch (...) {
-    }
-    return Standard_False;
-}
-
 Standard_Size BevelOperationController::MaxSelectedEdges() noexcept
 {
 #ifdef DEBUG
@@ -1889,14 +1846,6 @@ private:
                             theRequest.namedSizeStep);
                     }
                     aResult.failureKind = BevelFailureKind::RadiusRefused;
-                    return aResult;
-                }
-                if (aSource.retainedInput && !aSource.isObjectSelection
-                    && PickMixesInsideAndOutsideCorners(aSource.shape, aSource.edges)) {
-                    // CTO 1 Dec 10:20 (3): a kept-Bevel pick that mixes inside
-                    // and outside corners stays refused. A whole-part Bevel
-                    // (Object mode) is not a pick and builds as before.
-                    aResult.failureKind = BevelFailureKind::InsideAndOutsideCorners;
                     return aResult;
                 }
                 if (aSource.retainedInput) {
@@ -3211,9 +3160,7 @@ BevelOperationController::failureObservation() const noexcept
         || myFailureObservation.kind
             == BevelFailureKind::FlatSeamOnPaintedPart
         || myFailureObservation.kind == BevelFailureKind::SmoothEdge
-        || myFailureObservation.kind == BevelFailureKind::NoSizeFits
-        || myFailureObservation.kind
-            == BevelFailureKind::InsideAndOutsideCorners) {
+        || myFailureObservation.kind == BevelFailureKind::NoSizeFits) {
         return myFailureObservation;
     }
     return BevelFailureObservation{myGeneration, BevelFailureKind::None};

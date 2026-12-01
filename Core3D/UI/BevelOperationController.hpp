@@ -53,10 +53,6 @@ enum class BevelFailureKind : std::uint8_t {
     //! and the same edges are refused even at the smallest size the HintLine
     //! names (0.1 mm), so no smaller value helps.
     NoSizeFits,
-    //! CTO 1 Dec 10:20 (3): a kept-Bevel pick (Edge or Face mode, not a
-    //! whole-part Bevel) that holds both inside and outside corners is refused;
-    //! only a pick of inside corners alone may fill them.
-    InsideAndOutsideCorners,
 };
 
 struct BevelFailureObservation {
