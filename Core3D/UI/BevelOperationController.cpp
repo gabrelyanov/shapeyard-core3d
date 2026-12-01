@@ -7,6 +7,7 @@
 #include "CheckedBitsGuard.hxx"
 #include "../OCCTKit/FilletFailureClassifier.hxx"
 #include "../OCCTKit/FilletReachGuard.hxx"
+#include "../OCCTKit/ProfilePersistence.hxx"
 #include "PlaneFrameSettle.hpp"
 
 #include <AIS_ColoredShape.hxx>
@@ -3522,10 +3523,32 @@ BevelApplyResult BevelOperationController::apply() noexcept
                         ||myDoc->PrepareBooleanResultForFaceEdit(source.label))
                     &&(!source.bakesRamp
                         ||myDoc->ForgetVariableRadiusFilletOwner(source.label))
-                    &&myDoc->CaptureFaceColours(source.label,1.0,faceLabels,colouredFaces)
+                    &&myDoc->CaptureFaceColours(source.label,1.0,faceLabels,colouredFaces);
+                // Spin Bevel: the Spin record sits on a child label that holds the shape it
+                // was built from, so the face-colour list takes it for an old face and
+                // would wipe it. It is no face: it stays, and after the new shape it must
+                // read back the same record, not current (Edit spin: changed after it was spun).
+                core3d::profile::Record spinBefore;
+                if(staged&&source.bevelsSpunSolid){
+                    staged=core3d::profile::Read(myDoc->Document(),source.label,spinBefore)
+                        &&!spinBefore.label.IsNull()&&spinBefore.parameters.definition.revolve;
+                    if(staged)faceLabels.erase(std::remove_if(faceLabels.begin(),faceLabels.end(),
+                        [&](const TDF_Label& l){return l.IsEqual(spinBefore.label);}),faceLabels.end());
+                }
+                staged=staged
                     &&myDoc->ReplaceShape(source.label,myPreviewResults[anIndex])
                     &&myDoc->CarryFaceColours(source.label,myPreviewResults[anIndex]->Shape(),
                         faceLabels,colouredFaces);
+                if(staged&&source.bevelsSpunSolid){
+                    core3d::profile::Record spinAfter;
+                    staged=core3d::profile::Read(myDoc->Document(),source.label,spinAfter)
+                        &&!spinAfter.label.IsNull()&&spinAfter.label.IsEqual(spinBefore.label)
+                        &&spinAfter.identifier==spinBefore.identifier
+                        &&spinAfter.values==spinBefore.values
+                        &&!spinAfter.boundShape.IsNull()
+                        &&spinAfter.boundShape.IsEqual(spinBefore.boundShape)
+                        &&!spinAfter.IsCurrent(myDoc->Document(),source.label);
+                }
                 if(staged&&!colouredFaces.empty()) carriedFaceLooks=true;
             }
             if (!staged) {
