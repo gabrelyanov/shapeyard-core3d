@@ -15113,17 +15113,45 @@ bool Core3DViewer::frameModel(
     const double targetWidth, const double targetHeight,
     const ObjectFrameIdentity* objectIdentity, const bool fillTarget,
     const double* viewFromCenter, const double* viewUp) noexcept {
+#ifdef DEBUG
+    // Fix list C2 (Astra C6-4: Frame All refused a tapered sweep): which check refused; "" after a framing.
+    _debugLastFrameRefusal = "";
+    _debugLastFrameInstances = -1;
+    _debugLastFrameUsed = -1;
+    const auto why = [&](const char* reason) { _debugLastFrameRefusal = reason; };
+    const auto gate = [&]() -> const char* {
+        try {
+            if (_rawR2PreviewPresentation) return "busy-raw-r2-preview";
+            if (_objectInteractor == nullptr || _shapeInteractor == nullptr) return "busy-no-interactor";
+            if (hasUnresolvedOrdinaryEdit()) return "busy-unresolved-ordinary-edit";
+            if (HasActiveOperationLedger(_objectInteractor, _shapeInteractor)) return "busy-active-operation";
+            if (myDoc.IsNull()) return "busy-no-document";
+            if (myDoc->NativeBooleanOwnerBlocksOtherWork()) return "busy-boolean-owner";
+            if (!nativeOpeningReady(0)) return "busy-native-opening";
+            const Handle(TDocStd_Document) document = myDoc->Document();
+            if (document.IsNull()) return "busy-no-ocaf-document";
+            if (document->HasOpenCommand()) return "busy-open-command";
+            return "busy-other";
+        } catch (...) { return "busy-exception"; }
+    };
+#else
+    const auto why = [](const char*) {};
+    const auto gate = []() -> const char* { return ""; };
+#endif
     // Target coordinates are normalized to the full viewport, origin top-left.
     if (!std::isfinite(targetX) || !std::isfinite(targetY)
         || !std::isfinite(targetWidth) || !std::isfinite(targetHeight)
         || targetX < 0.0 || targetY < 0.0
         || targetWidth <= 0.0 || targetHeight <= 0.0
         || targetX + targetWidth > 1.0 || targetY + targetHeight > 1.0) {
+        why("target-rect");
         return false;
     }
-    if (![NSThread isMainThread] || !canBeginCommittedEdit()
-        || myView.IsNull() || myContext.IsNull()
+    if (![NSThread isMainThread]) { why("not-main-thread"); return false; }
+    if (!canBeginCommittedEdit()) { why(gate()); return false; }
+    if (myView.IsNull() || myContext.IsNull()
         || viewportWidth == 0 || viewportHeight == 0) {
+        why("no-view");
         return false;
     }
     // Set only once the camera is about to be turned; the catch below puts it
@@ -15134,9 +15162,10 @@ bool Core3DViewer::frameModel(
         // Reuse the bounded, document-authoritative extraction contract. This
         // reads existing triangulations only and excludes gizmos/preview actors.
         const auto snapshot = captureSceneSnapshot(viewportWidth, viewportHeight);
-        if (snapshot == nullptr
-            || (selectedObjectsOnly
-                && snapshot->selectionMode != scene::ElementKind::Object)) {
+        if (snapshot == nullptr) { why("no-snapshot"); return false; }
+        if (selectedObjectsOnly
+            && snapshot->selectionMode != scene::ElementKind::Object) {
+            why("selected-not-object-mode");
             return false;
         }
         if (objectIdentity != nullptr
@@ -15146,8 +15175,13 @@ bool Core3DViewer::frameModel(
                 || objectIdentity->documentGeneration
                     != snapshot->revisions.documentGeneration
                 || objectIdentity->modelRevision != snapshot->revisions.model)) {
+            why("identity-differs");
             return false;
         }
+#ifdef DEBUG
+        _debugLastFrameInstances = static_cast<int>(snapshot->instances.size());
+        _debugLastFrameUsed = 0;
+#endif
         Bnd_Box bounds;
         for (const auto& instance : snapshot->instances) {
             if (!instance.visible || instance.role != scene::RenderRole::Model
@@ -15156,9 +15190,12 @@ bool Core3DViewer::frameModel(
                     != objectIdentity->entityIdentifier)) {
                 continue;
             }
-            if (instance.meshIndex >= snapshot->meshes.size()) { return false; }
+            if (instance.meshIndex >= snapshot->meshes.size()) { why("mesh-index"); return false; }
             const auto& local = snapshot->meshes[instance.meshIndex].localBounds;
-            if (!local.valid) { return false; }
+            if (!local.valid) { why("mesh-bounds-invalid"); return false; }
+#ifdef DEBUG
+            ++_debugLastFrameUsed;
+#endif
             const auto& m = instance.worldFromObject.values;
             for (const double x : {local.minimum.x, local.maximum.x}) {
                 for (const double y : {local.minimum.y, local.maximum.y}) {
@@ -15167,17 +15204,19 @@ bool Core3DViewer::frameModel(
                         const double wy = m[1]*x + m[5]*y + m[9]*z + m[13];
                         const double wz = m[2]*x + m[6]*y + m[10]*z + m[14];
                         if (!std::isfinite(wx) || !std::isfinite(wy)
-                            || !std::isfinite(wz)) { return false; }
+                            || !std::isfinite(wz)) { why("world-bounds-not-finite"); return false; }
                         bounds.Add(gp_Pnt(wx, wy, wz));
                     }
                 }
             }
         }
-        if (bounds.IsVoid() || bounds.IsWhole() || bounds.IsOpen()) { return false; }
-        if ((viewFromCenter == nullptr) != (viewUp == nullptr)) { return false; }
+        if (bounds.IsVoid() || bounds.IsWhole() || bounds.IsOpen()) { why("bounds-void"); return false; }
+        if ((viewFromCenter == nullptr) != (viewUp == nullptr)) { why("view-direction"); return false; }
         if (viewFromCenter == nullptr) {
-            return FitCameraToBounds(myView, bounds,
+            const bool fitted = FitCameraToBounds(myView, bounds,
                 targetX, targetY, targetWidth, targetHeight, fillTarget);
+            if (!fitted) { why("fit-refused"); }
+            return fitted;
         }
         // Camera only: look at the model from the given side, then fit as
         // above. Any failure puts the exact previous camera back.
@@ -15186,18 +15225,20 @@ bool Core3DViewer::frameModel(
         if (!std::isfinite(from.X()) || !std::isfinite(from.Y()) || !std::isfinite(from.Z())
             || !std::isfinite(up.X()) || !std::isfinite(up.Y()) || !std::isfinite(up.Z())
             || from.Magnitude() < 1e-9 || up.Magnitude() < 1e-9
-            || from.IsParallel(up, 1e-3)) { return false; }
+            || from.IsParallel(up, 1e-3)) { why("view-direction-invalid"); return false; }
         previous = new Graphic3d_Camera(myView->Camera());
         myView->Camera()->SetDirection(gp_Dir(from.Reversed()));
         myView->Camera()->SetUp(gp_Dir(up));
         myView->Camera()->OrthogonalizeUp();
         if (!FitCameraToBounds(myView, bounds,
                 targetX, targetY, targetWidth, targetHeight, fillTarget)) {
+            why("fit-refused-turned");
             myView->Camera()->Copy(previous);
             return false;
         }
         return true;
     } catch (...) {
+        why("exception");
         if (!previous.IsNull() && !myView.IsNull() && !myView->Camera().IsNull()) {
             try { myView->Camera()->Copy(previous); } catch (...) {}
         }

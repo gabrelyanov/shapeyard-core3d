@@ -104,12 +104,14 @@ inline std::vector<Rejection> Rejections() {
     loop.segments={{200,100,101,ProfileCurveKind::CircularArc,{60,0},60,180,-180},
                    {201,101,102,ProfileCurveKind::CircularArc,{60,0},60,0,-180}};
     cases.push_back({"adjacent-far-contact",std::move(loop),Admission::NonlocalContact});
-    // Conservative documented limit: tiny collinear subdivisions have disjoint
-    // nonadjacent centerlines closer than the tube diameter. No silent merge.
-    auto shortSegments=Fixture(4,0.001);shortSegments.vertices={{100,{0,0}},{101,{20,0}},{102,{21,0}},{103,{40,0}}};
-    shortSegments.segments={{200,100,101,ProfileCurveKind::Line,{},0,0,0},
-        {201,101,102,ProfileCurveKind::Line,{},0,0,0},{202,102,103,ProfileCurveKind::Line,{},0,0,0}};
-    cases.push_back({"conservative-close-subdivision",std::move(shortSegments),Admission::NonlocalContact});
+    // Fix list M8-1: a short segment between two others no longer hides contact. Half a turn out, a 1 mm
+    // Line, half a turn back ends 1 mm from the start. (Tiny collinear subdivisions are now admitted: the
+    // part of the path near a junction, measured along the path, is exempt as for adjacent segments.)
+    auto shortLink=Fixture(4,0.001);shortLink.vertices={{100,{0,0}},{101,{120,0}},{102,{120,-1}},{103,{0,-1}}};
+    shortLink.segments={{200,100,101,ProfileCurveKind::CircularArc,{60,0},60,180,-180},
+        {201,101,102,ProfileCurveKind::Line,{},0,0,0},
+        {202,102,103,ProfileCurveKind::CircularArc,{60,-1},60,0,-180}};
+    cases.push_back({"short-link-far-contact",std::move(shortLink),Admission::NonlocalContact});
     return cases;
 }
 } // namespace core3d::planar_sweep::probe

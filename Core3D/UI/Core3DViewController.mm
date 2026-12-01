@@ -6818,7 +6818,11 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
             for (TDF_ChildIterator child(picture.root, Standard_False); child.More(); child.Next())
                 highWater = std::max(highWater, child.Value().Tag());
             const Handle(TDF_TagSource) tags = TDF_TagSource::Set(picture.root);
-            if (tags.IsNull()) { Core3DAbortCommandNoThrow(transaction); return NO; }
+            if (tags.IsNull()) {
+                Core3DAbortCommandNoThrow(transaction);
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                    @"The texture edit could not be saved.");
+            }
             tags->Set(std::max(highWater, tags->Get()));
             const auto label = shapes->AddSubShape(picture.root, picture.face);
             if (label.IsNull()) {
@@ -10101,6 +10105,15 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     NSString *words=reason?([NSString stringWithUTF8String:reason]?:@""):@"";
     const int record=GLController.viewer->debugLastSavedGroupRefusalRecord();
     return (record<0||words.length==0)?words:[NSString stringWithFormat:@"%@#%d",words,record];
+}
+
+- (NSString *)debugLastFrameRefusalReason {
+    if(!NSThread.isMainThread||!_isSetuped||GLController==nil||GLController.viewer==nullptr)return @"";
+    const char* reason=GLController.viewer->debugLastFrameRefusal();
+    NSString *words=reason?([NSString stringWithUTF8String:reason]?:@""):@"";
+    if(words.length==0)return words;
+    return [NSString stringWithFormat:@"%@ n=%d used=%d",words,
+        GLController.viewer->debugLastFrameInstances(),GLController.viewer->debugLastFrameUsed()];
 }
 
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
