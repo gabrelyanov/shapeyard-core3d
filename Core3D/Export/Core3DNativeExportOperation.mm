@@ -405,9 +405,10 @@ public:
     //! CTO 30 Nov 22:08: one material naming rule in all four formats. The
     //! names OCCT chose ("mat_1", "Shapeyard PBR", "Shapeyard PBR_1") become
     //! the FBX names (ModelEditorFBXExporter colourName): "Colour_<sRGB hex>",
-    //! "_2", "_3" for a second set of values under the same name. Names
-    //! BridgeMetalPresetMaterials gave ("Chrome", "Colour_FF6A6A") are kept and
-    //! reserved first. Every name is letters, digits and "_", so no importer
+    //! "_2", "_3" for a second set of values under the same name. Preset
+    //! names BridgeMetalPresetMaterials gave ("Chrome") are kept and reserved
+    //! first; its recoloured "Colour_<hex>" names are numbered with the plain
+    //! ones in first-seen order, as FBX numbers them. Every name is letters, digits and "_", so no importer
     //! splits a usemtl at a space. Old name -> new name, only for renamed ones.
     std::unordered_map<std::string, std::string> MaterialRenames() const {
         std::set<std::string> used;
@@ -570,7 +571,16 @@ protected:
                 myPresetMaterials.begin(), myPresetMaterials.end(),
                 [&material](const TDF_Label& label) { return material->Label().IsEqual(label); });
             std::string base;
-            if (!bridged) {
+            if (bridged) {
+                // A recoloured preset ("Colour_FF6A6A", or "_2" the bridge
+                // added) is numbered in the same first-seen pass as plain
+                // colours, as FBX numbers it (CTO read 1 Dec 04:21 item 3);
+                // only a true preset name ("Chrome") stays reserved.
+                const std::string bridgedName = writer.ActiveMaterial().ToCString();
+                if (bridgedName.rfind("Colour_", 0) == 0 && bridgedName.size() >= 13) {
+                    base = bridgedName.substr(0, 13);
+                }
+            } else {
                 const Quantity_Color seen = face.HasFaceColor() ? face.FaceColor().GetRGB()
                     : (!material.IsNull() ? material->BaseColor().GetRGB()
                                          : XCAFDoc_VisMaterialCommon().DiffuseColor);
