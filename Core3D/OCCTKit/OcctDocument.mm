@@ -23003,7 +23003,25 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                 }
             }
             PBRGeometryStream stream(geometry);std::ostream out(&stream);out.imbue(std::locale::classic());
-            BRepTools::Write(e.object.object.object.shape,out,Standard_True,Standard_True,TopTools_FormatVersion_VERSION_3);
+            if(!e.colourCurveLabel.IsNull()){
+                // A Tube made along a Path: OCCT sets the transient "checked"
+                // flag on some of its sub-shapes after it is first shown (a
+                // read, not an edit), which would make the session's own
+                // unchanged-proof fail between opening and preview. For this
+                // part kind only, that one flag is written as 0; every other
+                // byte of the shape, mesh and flags is still compared.
+                std::ostringstream text;text.imbue(std::locale::classic());
+                BRepTools::Write(e.object.object.object.shape,text,Standard_True,Standard_True,TopTools_FormatVersion_VERSION_3);
+                if(!text.good())return refused(__LINE__);
+                std::string written=text.str();
+                for(std::size_t start=0;start<written.size();){
+                    auto end=written.find('\n',start);if(end==std::string::npos)end=written.size();
+                    if(end-start==7&&std::all_of(written.begin()+start,written.begin()+end,[](char c){return c=='0'||c=='1';}))
+                        written[start+2]='0';
+                    start=end+1;
+                }
+                out.write(written.data(),static_cast<std::streamsize>(written.size()));
+            }else BRepTools::Write(e.object.object.object.shape,out,Standard_True,Standard_True,TopTools_FormatVersion_VERSION_3);
             if(!out.good()||!stream.finish(e.geometry))return refused(__LINE__);
             PBRWriter raw;for(double x:e.object.object.object.scalars)raw.scalar(x);
             for(const auto* values:{&e.object.object.object.profile.values,&e.object.object.object.enclosure.values,&e.object.object.object.sweep.values,&e.object.object.object.loft.values}){
@@ -23106,10 +23124,56 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
         if(!state->roots.contains(state->target))return refused(__LINE__);return state;
     }catch(...){return refused(__LINE__);}
 }
+#ifdef DEBUG
+namespace {
+// Instrumentation only: names the first part of two colour states that differs.
+std::string DebugPBRStateDifference(const OcctPBRScalarState& e,const OcctPBRScalarState& a){
+    if(e.target!=a.target)return "target";
+    if(std::memcmp(&e.metersPerUnit,&a.metersPerUnit,8))return "units";
+    if(e.colourSubshapes!=a.colourSubshapes)return "subshapes";
+    if(e.faces!=a.faces){
+        if(e.faces.size()!=a.faces.size())return "faces.count:"+std::to_string(e.faces.size())+"/"+std::to_string(a.faces.size());
+        for(const auto& [k,v]:e.faces){auto j=a.faces.find(k);if(j==a.faces.end())return "faces.key:"+k;
+            if(v.root!=j->second.root)return "faces.root:"+k;if(v.stable!=j->second.stable)return "faces.stable:"+k;
+            if(v.sharedLegacyScalar!=j->second.sharedLegacyScalar)return "faces.legacy:"+k;
+            if(v.appearance!=j->second.appearance)return "faces.appearance:"+k;
+            if(!SameTreatmentNamingSet(v.naming,j->second.naming,true))return "faces.naming:"+k;}
+        return "faces";
+    }
+    if(e.materials!=a.materials)return "materials";
+    if(e.links!=a.links)return "links";
+    if(e.objectMaterialAttributes!=a.objectMaterialAttributes)return "objectMaterialAttributes";
+    if(e.roots.size()!=a.roots.size())return "roots.count";
+    if(!e.groups.IsEqual(a.groups))return "groups";
+    if(!e.receipts.matches(a.receipts))return "receipts";
+    for(const auto& [k,v]:e.roots){auto j=a.roots.find(k);if(j==a.roots.end())return "roots.key:"+k;const auto& w=j->second;
+        if(!v.object.IsEqual(w.object))return "root.object:"+k;
+        if(v.geometry!=w.geometry)return "root.geometry:"+k;
+        if(v.raw!=w.raw)return "root.raw:"+k+":"+std::to_string(v.raw.size())+"/"+std::to_string(w.raw.size());
+        if(!v.colourCompositeLabel.IsEqual(w.colourCompositeLabel)||v.colourCompositeBytes!=w.colourCompositeBytes
+            ||v.colourCompositeSources!=w.colourCompositeSources)return "root.composite:"+k;
+        if(!v.colourCurveLabel.IsEqual(w.colourCurveLabel))return "root.curveLabel:"+k;
+        if(v.colourCurveBytes!=w.colourCurveBytes)return "root.curveBytes:"+k;
+        if(v.colourCarrierNaming.size()!=w.colourCarrierNaming.size())return "root.naming.count:"+k;
+        for(std::size_t n=0;n<v.colourCarrierNaming.size();++n){const auto& x=v.colourCarrierNaming[n];const auto& y=w.colourCarrierNaming[n];
+            if(x.labelEntry!=y.labelEntry)return "root.naming.entry:"+k;if(x.evolution!=y.evolution)return "root.naming.evolution:"+k;
+            if(x.version!=y.version)return "root.naming.version:"+k+":"+std::to_string(x.version)+"/"+std::to_string(y.version);
+            if(!SameTreatmentNamingSet({x},{y},false))return "root.naming.shape:"+k;}
+    }
+    return "unknown";
+}
+}
+#endif
 bool OcctDocument::PBRScalarStateMatches(const std::shared_ptr<const OcctPBRScalarState>& expected) const noexcept {
     if(myOcafDoc.IsNull()||!expected||expected->data!=myOcafDoc->GetData())return false;
     const auto i=expected->roots.find(expected->target);if(i==expected->roots.end())return false;
-    const auto live=CapturePBRScalarState(i->second.object.object.object.label,expected->colourSubshapes);return live&&live->equals(*expected);
+    const auto live=CapturePBRScalarState(i->second.object.object.object.label,expected->colourSubshapes);
+#ifdef DEBUG
+    if(live&&expected->colourSubshapes&&!live->equals(*expected)){
+        try{DebugRecordColourFailure("colour.state:"+DebugPBRStateDifference(*expected,*live));}catch(...){}
+    }
+#endif
+    return live&&live->equals(*expected);
 }
 
 // This guard deliberately does not change the scalar/sweep capture contract.
@@ -23752,9 +23816,15 @@ bool OcctDocument::SealSavedCutPlacementState(const std::shared_ptr<const OcctSa
 Handle(XCAFDoc_VisMaterial) OcctDocument::PrepareExactPBRMaterial(
     const TDF_Label& target, const OcctPBRScalarPatch& patch, bool& changed) const noexcept {
     changed=false;
+    const auto refused=[&](int line)->Handle(XCAFDoc_VisMaterial){
+#ifdef DEBUG
+        DebugRecordColourFailure("colour.exact:"+std::to_string(line));
+#endif
+        (void)line;return {};
+    };
     if(!patch.IsValid()||![NSThread isMainThread])return {};
     try{
-        if(!SupportsScalarPBRMaterialEditingForLabel(target))return {};
+        if(!SupportsScalarPBRMaterialEditingForLabel(target))return refused(__LINE__);
         auto old=XCAFDoc_VisMaterialTool::GetShapeMaterial(target);
         XCAFDoc_VisMaterialPBR p;
         const bool hasEffective=TryEffectivePBRMaterialForLabel(target,p);
@@ -23764,10 +23834,10 @@ Handle(XCAFDoc_VisMaterial) OcctDocument::PrepareExactPBRMaterial(
         }
         if(!old.IsNull()&&old->HasPbrMaterial()){
             const auto& stored=old->PbrMaterial();
-            if(!hasEffective&&(!patch.baseColorSRGB||!patch.metallic||!patch.roughness))return {};
+            if(!hasEffective&&(!patch.baseColorSRGB||!patch.metallic||!patch.roughness))return refused(__LINE__);
             if(hasEffective&&!patch.baseColorSRGB){
                 const auto& a=stored.BaseColor.GetRGB();const auto& b=p.BaseColor.GetRGB();
-                if(a.Red()!=b.Red()||a.Green()!=b.Green()||a.Blue()!=b.Blue())return {};
+                if(a.Red()!=b.Red()||a.Green()!=b.Green()||a.Blue()!=b.Blue())return refused(__LINE__);
             }
             p=stored; // Omitted persistent values never take the display round trip.
         }
@@ -23779,7 +23849,7 @@ Handle(XCAFDoc_VisMaterial) OcctDocument::PrepareExactPBRMaterial(
         bool identical=equalFloat(p.Metallic,original.Metallic)&&equalFloat(p.Roughness,original.Roughness);
         for(int i=0;i<3;++i){const double a=(i==0?p.BaseColor.GetRGB().Red():i==1?p.BaseColor.GetRGB().Green():p.BaseColor.GetRGB().Blue()),b=(i==0?original.BaseColor.GetRGB().Red():i==1?original.BaseColor.GetRGB().Green():original.BaseColor.GetRGB().Blue());identical=identical&&std::memcmp(&a,&b,8)==0;}
         auto material=CreatePersistedPBRMaterial(p,old);
-        if(material.IsNull())return {};
+        if(material.IsNull())return refused(__LINE__);
         // OCCT7.8 ConvertToCommonMaterial mapping, applied only to requested
         // inputs. Existing deliberate Common/PBR disagreement remains elsewhere.
         if(!old.IsNull()){
@@ -23840,10 +23910,16 @@ std::shared_ptr<const OcctPBRColourPreparation> OcctDocument::PreparePBRColourPa
     changed=false;
     OcctPBRScalarPatch patch;patch.baseColorSRGB=sRGB;
     if(![NSThread isMainThread]||!patch.IsValid()||targets.empty()||targets.size()>64||faces.size()>64)return {};
+    const auto refused=[&](int line)->std::shared_ptr<const OcctPBRColourPreparation>{
+#ifdef DEBUG
+        DebugRecordColourFailure("colour.prepare:"+std::to_string(line));
+#endif
+        (void)line;return {};
+    };
     try {
         auto prepared=std::make_shared<OcctPBRColourPreparation>();
         prepared->source=CapturePBRColourState(targets);
-        if(!prepared->source)return {};
+        if(!prepared->source)return refused(__LINE__);
         prepared->targets=targets;prepared->faces=faces;
         std::vector<OcctPBRMaterialUpdate> updates;
         std::vector<Handle(XCAFDoc_VisMaterial)> exact;
@@ -23852,24 +23928,24 @@ std::shared_ptr<const OcctPBRColourPreparation> OcctDocument::PreparePBRColourPa
         if(faces.empty())for(const auto& root:targets)endpoints.push_back({root,root,{}});
         for(std::size_t index=0;index<endpoints.size();++index){
             const auto& endpoint=endpoints[index];const auto& label=endpoint.label;
-            if(std::count_if(targets.begin(),targets.end(),[&](const auto& root){return root.IsEqual(endpoint.root);})!=1)return {};
+            if(std::count_if(targets.begin(),targets.end(),[&](const auto& root){return root.IsEqual(endpoint.root);})!=1)return refused(__LINE__);
             auto sourceLabel=label;
             if(!faces.empty()){
                 if(endpoint.face.IsNull()||endpoint.face.ShapeType()!=TopAbs_FACE
-                    ||!IsFaceOfCurrentShape(endpoint.root,endpoint.face))return {};
+                    ||!IsFaceOfCurrentShape(endpoint.root,endpoint.face))return refused(__LINE__);
                 TDF_Label actual;shapes->FindSubShape(endpoint.root,endpoint.face,actual);
-                if(!actual.IsEqual(label))return {};
+                if(!actual.IsEqual(label))return refused(__LINE__);
                 for(std::size_t j=0;j<index;++j)
-                    if(endpoints[j].root.IsEqual(endpoint.root)&&endpoints[j].face.IsSame(endpoint.face))return {};
+                    if(endpoints[j].root.IsEqual(endpoint.root)&&endpoints[j].face.IsSame(endpoint.face))return refused(__LINE__);
                 Graphic3d_NameOfMaterial legacy;Quantity_NameOfColor colour;
                 if(label.IsNull()||(XCAFDoc_VisMaterialTool::GetShapeMaterial(label).IsNull()
                     &&!TryMaterialNameForLabel(label,legacy)&&!TryColorNameForLabel(label,colour)))sourceLabel=endpoint.root;
             }
             bool different=false;
             auto material=PrepareExactPBRMaterial(sourceLabel,patch,different);
-            if(material.IsNull())return {};
+            if(material.IsNull())return refused(__LINE__);
             // Per-face tangent-basis authoring is not supported by this writer.
-            if(!faces.empty()&&!material->PbrMaterial().NormalTexture.IsNull())return {};
+            if(!faces.empty()&&!material->PbrMaterial().NormalTexture.IsNull())return refused(__LINE__);
             if(!different)continue;
             std::size_t bytes=0;
             prepared->changed.push_back({label,material,PBRMaterialBytes(material,bytes),endpoint.root,endpoint.face});
@@ -23878,9 +23954,9 @@ std::shared_ptr<const OcctPBRColourPreparation> OcctDocument::PreparePBRColourPa
             exact.push_back(material);
         }
         std::vector<TDF_Label> reclaim;
-        if(!updates.empty()&&!CanSaveObjectPBRMaterials(updates,&reclaim,{},&exact,!faces.empty()))return {};
+        if(!updates.empty()&&!CanSaveObjectPBRMaterials(updates,&reclaim,{},&exact,!faces.empty()))return refused(__LINE__);
         for(const auto& label:reclaim)prepared->reclaim.insert(PBRLabelKey(label));
-        if(!PBRScalarStateMatches(prepared->source))return {};
+        if(!PBRScalarStateMatches(prepared->source))return refused(__LINE__);
         changed=!prepared->changed.empty();
         return prepared;
     }catch(...){changed=false;return {};}
@@ -24188,13 +24264,19 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     const std::vector<Handle(XCAFDoc_VisMaterial)>* exactMaterials,
     const bool virtualFaceEndpoints) const
 {
-    if(virtualFaceEndpoints&&!exactMaterials)return Standard_False;
-    if (!scalarMaterial.IsNull() && updates.size()!=1) return Standard_False;
+    const auto refused=[&](int line){
+#ifdef DEBUG
+        DebugRecordColourFailure("colour.cansave:"+std::to_string(line));
+#endif
+        (void)line;return Standard_False;
+    };
+    if(virtualFaceEndpoints&&!exactMaterials)return refused(__LINE__);
+    if (!scalarMaterial.IsNull() && updates.size()!=1) return refused(__LINE__);
     // Preserve the scalar singleton contract. Only the private Colour path
     // supplies a complete exact vector, never a partially overridden batch.
     if (exactMaterials && (!scalarMaterial.IsNull() || exactMaterials->size()!=updates.size()
         || std::any_of(exactMaterials->begin(), exactMaterials->end(),
-            [](const auto& material){return material.IsNull();}))) return Standard_False;
+            [](const auto& material){return material.IsNull();}))) return refused(__LINE__);
     const bool exact = exactMaterials || !scalarMaterial.IsNull();
     if (reclaimMaterialLabels != nullptr) {
         reclaimMaterialLabels->clear();
@@ -24205,12 +24287,12 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 kMaximumVisualMaterialDefinitions)
         || !XCAFDoc_DocumentTool::CheckVisMaterialTool(
             myOcafDoc->Main())) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     const Handle(XCAFDoc_VisMaterialTool) aTool =
         XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());
     if (aTool.IsNull()) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     const Standard_Size aMaximumDefinitions = std::min(
         myMaximumVisualMaterialDefinitions,
@@ -24221,11 +24303,11 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     // material bindings, including hidden objects and unchanged normal maps.
     // 64 bytes includes every admitted source field plus a float4 tangent.
     const auto shapeTool = XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
-    if (shapeTool.IsNull()) return Standard_False;
+    if (shapeTool.IsNull()) return refused(__LINE__);
     TDF_LabelSequence roots; shapeTool->GetFreeShapes(roots);
-    if (roots.Length() < 0 || roots.Length() > 50000) return Standard_False;
+    if (roots.Length() < 0 || roots.Length() > 50000) return refused(__LINE__);
     Standard_Size normalBytes = 0;
-    if (!Core3DValidateAuthoredFrameOwners(myOcafDoc, normalBytes)) return Standard_False;
+    if (!Core3DValidateAuthoredFrameOwners(myOcafDoc, normalBytes)) return refused(__LINE__);
     for (int index = 1; index <= roots.Length(); ++index) {
         const auto& root = roots.Value(index);
         const auto update = std::find_if(updates.begin(), updates.end(),
@@ -24237,7 +24319,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
         Standard_Size bytes = 0;
         const auto basis = Core3DNormalTextureBasisForLabel(myOcafDoc, root, &bytes);
         if (basis == 0 || (update == updates.end() && Core3DNormalTextureRecipeForLabel(root) != basis)
-            || !AddMultipliedWithinLimit(normalBytes, bytes, 1U, 64U * 1024U * 1024U)) return Standard_False;
+            || !AddMultipliedWithinLimit(normalBytes, bytes, 1U, 64U * 1024U * 1024U)) return refused(__LINE__);
     }
 
     struct ExistingDefinition {
@@ -24250,7 +24332,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     if (existingLabels.Length() < 0
         || existingLabels.Length()
             > kMaximumVisualMaterialDefinitions) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     std::vector<ExistingDefinition> existingDefinitions;
     TDF_LabelMap tableMaterialLabels;
@@ -24262,14 +24344,14 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
         const Handle(XCAFDoc_VisMaterial) aMaterial =
             XCAFDoc_VisMaterialTool::GetMaterial(aLabel);
         if (aLabel.IsNull() || aMaterial.IsNull()) {
-            return Standard_False;
+            return refused(__LINE__);
         }
         tableMaterialLabels.Add(aLabel);
         existingDefinitions.push_back({aLabel, aMaterial, false});
     }
     const Handle(TDF_Data)& documentData = myOcafDoc->GetData();
     if (documentData.IsNull()) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     const auto hasUnregisteredDirectMaterial =
         [&](const TDF_Label& label) {
@@ -24281,7 +24363,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                     || !tableMaterialLabels.Contains(label));
         };
     if (hasUnregisteredDirectMaterial(documentData->Root())) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     Standard_Size labelCount = 0;
     for (TDF_ChildIterator iterator(
@@ -24289,7 +24371,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
          iterator.More(); iterator.Next()) {
         if (++labelCount > kMaximumDocumentLabels
             || hasUnregisteredDirectMaterial(iterator.Value())) {
-            return Standard_False;
+            return refused(__LINE__);
         }
     }
 
@@ -24314,11 +24396,11 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     };
     for (const OcctPBRMaterialUpdate& update : updates) {
         if (update.label.IsNull()&&!virtualFaceEndpoints) {
-            return Standard_False;
+            return refused(__LINE__);
         }
         for (const ProjectedUpdate& projected : projectedUpdates) {
             if (!update.label.IsNull()&&projected.label.IsEqual(update.label)) {
-                return Standard_False;
+                return refused(__LINE__);
             }
         }
 
@@ -24331,7 +24413,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 : scalarMaterial.IsNull() ? CreatePersistedPBRMaterial(
                     update.material, aPreviousMaterial) : scalarMaterial);
         if (aCandidate.IsNull()) {
-            return Standard_False;
+            return refused(__LINE__);
         }
 
         Standard_Integer aTargetExisting = -1;
@@ -24420,13 +24502,13 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     Standard_Size finalDefinitionCount =
         static_cast<Standard_Size>(newDefinitions.size());
     if (finalDefinitionCount > aMaximumDefinitions) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     for (const ExistingDefinition& existing : existingDefinitions) {
         if (!existing.reclaim) {
             if (finalDefinitionCount
                 >= aMaximumDefinitions) {
-                return Standard_False;
+                return refused(__LINE__);
             }
             ++finalDefinitionCount;
         }
@@ -24446,7 +24528,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 aTextureBudget,
                 aMaximumSerializedBytes,
                 aMaximumDecodedBytes)) {
-            return Standard_False;
+            return refused(__LINE__);
         }
     }
     for (const Handle(XCAFDoc_VisMaterial)& material :
@@ -24456,7 +24538,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 aTextureBudget,
                 aMaximumSerializedBytes,
                 aMaximumDecodedBytes)) {
-            return Standard_False;
+            return refused(__LINE__);
         }
     }
     if (reclaimMaterialLabels != nullptr) {
