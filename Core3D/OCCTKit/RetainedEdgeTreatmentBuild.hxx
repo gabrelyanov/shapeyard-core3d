@@ -1036,6 +1036,11 @@ struct SourceRebindRoles {
     // The measured old-stage roles let phase two prove a unique one-to-one
     // raw-target correspondence without a midpoint or first-match oracle.
     std::vector<std::pair<UUID, std::vector<SelectorUseRole>>> rawSteps;
+    // M11-1 4c (CTO 30 Nov 08:13): parallel to rawSteps; for an Enclosure
+    // step, every edge measured on the old pre-step stage (bevelled or not),
+    // so a Case edit can prove its nearest-edge match is mutual for the whole
+    // class of edges sharing the anchor's role. Empty for other families.
+    std::vector<std::vector<SelectorUseRole>> rawStepsOldEdges;
 };
 struct SourceRebindResult {
     Definition definition{};
@@ -1090,6 +1095,9 @@ inline bool TransformSourceRebindRoles(const SourceRebindRoles& source,
                 if (!transformRole(role)) return false;
         for (auto& step : transformed.rawSteps)
             for (SelectorUseRole& role : step.second)
+                if (!transformRole(role)) return false;
+        for (auto& step : transformed.rawStepsOldEdges)
+            for (SelectorUseRole& role : step)
                 if (!transformRole(role)) return false;
         destination = std::move(transformed);
         return true;
@@ -1295,6 +1303,124 @@ inline bool RebindRawStep(const TopoDS_Shape& stage,
                 }
             }
             if (found < 0) { refusal = Refusal::AnchorMissing; return false; }
+            consumed.insert(found);
+            Anchor& anchor = step.anchors[anchorIndex];
+            const SelectorUseRole& role = measured[std::size_t(found)];
+            anchor.curve = role.curve;
+            anchor.pointMM = role.pointMM;
+            anchor.tangent = role.tangent;
+            anchor.normalA = role.normalA;
+            anchor.normalB = role.normalB;
+            anchor.circleRadiusMM = role.circleRadiusMM;
+        }
+        refusal = Refusal::None;
+        return true;
+    } catch (...) { refusal = Refusal::BuildFailed; return false; }
+}
+
+// Round 17 model 11, M11-1: a raw-anchor step of an edited Case (Enclosure
+// source). A Case edit can change its corner radius, so a corner arc's radius
+// and every edge's position move; the role that survives is the curve kind,
+// the directed tangent and the ordered outward normals of its two faces. Where
+// several new edges share that role (the inner top arc and the inner floor arc
+// of one corner), the one nearest the old witness wins, and two equally near
+// refuse. Each new edge is taken once.
+// 4c (CTO 30 Nov 08:13): "nearest" alone can depend on the new sizes (the
+// inner rim edge and the inner floor edge share their role). A match is kept
+// only when it is mutual for the whole class of the role: the chosen new edge
+// is nearer to this old edge than to any other old edge of that role (bevelled
+// or not, from oldEdges), and no other old edge of that role has the chosen new
+// edge as its own nearest. Otherwise the edit refuses (AnchorAmbiguous).
+inline bool RebindRawStepNearest(const TopoDS_Shape& stage,
+    const std::vector<SelectorUseRole>& oldRoles,
+    const std::vector<SelectorUseRole>& oldEdges, ReplayBudget& budget,
+    Step& step, Refusal& refusal) noexcept {
+    try {
+        if (oldRoles.size() != step.anchors.size()
+            || (!oldRoles.empty() && oldEdges.empty())) {
+            refusal = Refusal::ReplayMismatch; return false;
+        }
+        auto sameRole = [](const SelectorUseRole& a, const SelectorUseRole& b) {
+            return a.curve == b.curve && SameDirection(a.tangent, b.tangent)
+                && SameDirection(a.normalA, b.normalA)
+                && SameDirection(a.normalB, b.normalB);
+        };
+        auto apart = [](const SelectorUseRole& a, const SelectorUseRole& b) {
+            const double dx = a.pointMM[0] - b.pointMM[0],
+                dy = a.pointMM[1] - b.pointMM[1], dz = a.pointMM[2] - b.pointMM[2];
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+        std::vector<SelectorUseRole> measured;
+        if (!MeasureStageRawEdgeWitnesses(stage, 0.001, budget,
+                tb::Site::C18SourceRebindNew, measured)) {
+            refusal = budget.exhausted ? Refusal::Budget : Refusal::UnsupportedEdge;
+            return false;
+        }
+        std::set<int> consumed;
+        for (std::size_t anchorIndex = 0; anchorIndex < step.anchors.size();
+            ++anchorIndex) {
+            const SelectorUseRole& oldRole = oldRoles[anchorIndex];
+            if (oldRole.anchorKey != step.anchors[anchorIndex].key) {
+                refusal = Refusal::ReplayMismatch; return false;
+            }
+            int found = -1;
+            double best = 0, second = -1;
+            for (std::size_t useIndex = 0; useIndex < measured.size(); ++useIndex) {
+                if (!budget.visit(1, tb::Site::C18SourceRebindNew)) {
+                    refusal = Refusal::Budget; return false;
+                }
+                if (consumed.count(int(useIndex))) continue;
+                const SelectorUseRole& candidate = measured[useIndex];
+                if (candidate.curve != oldRole.curve
+                    || !SameDirection(candidate.tangent, oldRole.tangent)
+                    || !SameDirection(candidate.normalA, oldRole.normalA)
+                    || !SameDirection(candidate.normalB, oldRole.normalB)) continue;
+                const double dx = candidate.pointMM[0] - oldRole.pointMM[0],
+                    dy = candidate.pointMM[1] - oldRole.pointMM[1],
+                    dz = candidate.pointMM[2] - oldRole.pointMM[2];
+                const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (!std::isfinite(distance)) { refusal = Refusal::ReplayMismatch; return false; }
+                if (found < 0 || distance < best) {
+                    if (found >= 0) second = best;
+                    found = int(useIndex); best = distance;
+                } else if (second < 0 || distance < second) {
+                    second = distance;
+                }
+            }
+            if (found < 0) { refusal = Refusal::AnchorMissing; return false; }
+            if (second >= 0 && second - best <= 1e-6) {
+                refusal = Refusal::AnchorAmbiguous; return false;
+            }
+            // 4c: mutual for the whole class of this role.
+            const SelectorUseRole& chosen = measured[std::size_t(found)];
+            bool ownSeen = false;
+            for (const SelectorUseRole& other : oldEdges) {
+                if (!budget.visit(1, tb::Site::C18SourceRebindNew)) {
+                    refusal = Refusal::Budget; return false;
+                }
+                if (!sameRole(other, oldRole)) continue;
+                if (!ownSeen && SameWitnessPoint(other.pointMM, oldRole.pointMM)) {
+                    ownSeen = true; continue;
+                }
+                const double toChosen = apart(other, chosen);
+                if (!std::isfinite(toChosen) || toChosen <= best + 1e-6) {
+                    refusal = Refusal::AnchorAmbiguous; return false;
+                }
+                // The other old edge's own nearest new edge of the role.
+                double otherBest = -1;
+                for (const SelectorUseRole& candidate : measured) {
+                    if (!budget.visit(1, tb::Site::C18SourceRebindNew)) {
+                        refusal = Refusal::Budget; return false;
+                    }
+                    if (!sameRole(candidate, oldRole)) continue;
+                    const double d = apart(other, candidate);
+                    if (otherBest < 0 || d < otherBest) otherBest = d;
+                }
+                if (otherBest >= 0 && toChosen - otherBest <= 1e-6) {
+                    refusal = Refusal::AnchorAmbiguous; return false;
+                }
+            }
+            if (!ownSeen) { refusal = Refusal::ReplayMismatch; return false; }
             consumed.insert(found);
             Anchor& anchor = step.anchors[anchorIndex];
             const SelectorUseRole& role = measured[std::size_t(found)];
@@ -1552,7 +1678,9 @@ inline bool CaptureSourceRebindRolesImpl(const TopoDS_Shape& oldStage,
                     ordered.push_back(role);
                 }
                 pending.selectorSteps.push_back({step.feature, std::move(ordered)});
-            } else if (original.base.family == SourceFamily::Profile) {
+            } else if (original.base.family == SourceFamily::Profile
+                || original.base.family == SourceFamily::Enclosure) {
+                // M11-1: an Enclosure raw step is captured the same way.
                 // CLOUD-8242: a raw-anchor step of an admitted Profile source
                 // captures complete measured roles on the actual old pre-step
                 // stage, and every stored anchor must be reproduced by exactly
@@ -1587,6 +1715,9 @@ inline bool CaptureSourceRebindRolesImpl(const TopoDS_Shape& oldStage,
                     ordered.push_back(role);
                 }
                 pending.rawSteps.push_back({step.feature, std::move(ordered)});
+                pending.rawStepsOldEdges.push_back(
+                    original.base.family == SourceFamily::Enclosure
+                        ? measured : std::vector<SelectorUseRole>{});
             }
             StepProof proof;
             if (!detail::BuildWorkingStage(original, step, sequence, proof,
@@ -1822,9 +1953,12 @@ inline bool ApplySourceRebindImpl(const SourceRebindRoles& roles,
                 }
                 step.selector = std::move(receipt);
                 }
-            } else if (rebound.base.family == SourceFamily::Profile) {
+            } else if (rebound.base.family == SourceFamily::Profile
+                || rebound.base.family == SourceFamily::Enclosure) {
                 // Rebind a Profile raw-anchor step through the same unique
                 // role correspondence on its actual working pre-step stage.
+                // M11-1: an Enclosure step takes the nearest edge of the same
+                // role (a Case edit can change the corner radius).
                 if (rawIndex >= roles.rawSteps.size()
                     || roles.rawSteps[rawIndex].first != step.feature
                     || roles.rawSteps[rawIndex].second.size() != step.anchors.size()) {
@@ -1832,7 +1966,14 @@ inline bool ApplySourceRebindImpl(const SourceRebindRoles& roles,
                 }
                 const auto& oldRoles = roles.rawSteps[rawIndex].second;
                 ++rawIndex;
-                if (!detail::RebindRawStep(current, oldRoles, budget, step,
+                if (rebound.base.family == SourceFamily::Enclosure) {
+                    if (rawIndex - 1 >= roles.rawStepsOldEdges.size()) {
+                        refusal = Refusal::ReplayMismatch; return false;
+                    }
+                    if (!detail::RebindRawStepNearest(current, oldRoles,
+                            roles.rawStepsOldEdges[rawIndex - 1], budget, step,
+                            refusal)) return false;
+                } else if (!detail::RebindRawStep(current, oldRoles, budget, step,
                         refusal, requireSameWitnessPoint)) return false;
             }
             StepProof proof;

@@ -1825,32 +1825,44 @@ bool CaptureTreatmentCarrierBytesR2(const Handle(TDocStd_Document)& document, co
 // closed.
 bool CaptureNamedOwnerCompanionSide(const Handle(TDocStd_Document)& document, const TDF_Label& owner,
     std::vector<treatment_history::NamingState>& naming, std::vector<std::uint8_t>& ownerBytes,
-    bool& syetPresent, std::vector<std::uint8_t>& syetBytes) noexcept {
+    bool& syetPresent, std::vector<std::uint8_t>& syetBytes, bool admitSavedCut = false) noexcept {
     namespace vro = core3d::variable_radius_fillet::owner;
     syetPresent = false; syetBytes.clear(); ownerBytes.clear();
+    // Fix list A4 (29 Nov): name the record that makes this owner refuse.
+    const auto says = [](const char* why) noexcept {
+        try {
+            if (vro::LastStageRefusal().empty())
+                vro::LastStageRefusal() = std::string("owner history: ") + why;
+        } catch (...) {}
+        return false;
+    };
     try {
         core3d::profile::Record profile;
         core3d::enclosure::Record enclosure;
         core3d::loft_persistence::Record loft;
-        if (!core3d::profile::Read(document, owner, profile)
-            || !core3d::enclosure::Read(document, owner, enclosure)
-            || !core3d::loft_persistence::Read(document, owner, loft)
-            || !profile.label.IsNull() || !enclosure.label.IsNull()
-            || !loft.label.IsNull()
-            || core3d::retained_solid::HasRecord(owner)) return false;
+        if (!core3d::profile::Read(document, owner, profile)) return says("profile record unreadable");
+        if (!core3d::enclosure::Read(document, owner, enclosure)) return says("enclosure record unreadable");
+        if (!core3d::loft_persistence::Read(document, owner, loft)) return says("loft record unreadable");
+        if (!profile.label.IsNull()) return says("a saved profile record");
+        if (!enclosure.label.IsNull()) return says("a saved enclosure record");
+        if (!loft.label.IsNull()) return says("a saved loft record");
+        // Fix list A4: a Ramp that made the saved hole a fixed size admits
+        // that hole's record on its side before (and after one Undo).
+        if (!admitSavedCut && core3d::retained_solid::HasRecord(owner))
+            return says("a retained solid record");
         for (TDF_ChildIterator it(owner, Standard_False); it.More(); it.Next()) {
             Handle(TDF_Attribute) attribute;
             if (it.Value().FindAttribute(
                     core3d::composite_recipe::AttributeID(), attribute))
-                return false;
+                return says("a composite recipe child");
         }
-        if (!CaptureTreatmentSubtreeNaming(owner, naming)) return false;
+        if (!CaptureTreatmentSubtreeNaming(owner, naming)) return says("subtree naming");
         Handle(TDataStd_NamedData) properties;
         if (!owner.FindAttribute(TDataStd_NamedData::GetID(), properties))
             return true;
-        if (properties.IsNull()) return false;
+        if (properties.IsNull()) return says("null named data");
         const TCollection_ExtendedString key(vro::PropertyKey);
-        if (!properties->HasArrayOfIntegers(key)) return false;
+        if (!properties->HasArrayOfIntegers(key)) return says("named data without the Ramp key");
         const Handle(TColStd_HArray1OfInteger)& stored =
             properties->GetArrayOfIntegers(key);
         if (stored.IsNull() || stored->Lower() != 0 || stored->Length() <= 0
@@ -2014,7 +2026,28 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
     readback={};refusal=Refusal::StageFailed;
     std::unique_ptr<core3d::treatment_history::Companion> treatmentCompanion;
     bool beforeCaptured = false;
-    const auto fail = [this, &treatmentCompanion, &beforeCaptured]() noexcept {
+#if DEBUG
+    const ReplayBudget* m111Budget = nullptr; const ReplayBudget* m111Entry = nullptr;
+#endif
+    const auto fail = [this, &treatmentCompanion, &beforeCaptured
+#if DEBUG
+        , &m111Budget, &m111Entry, &refusal
+#endif
+        ]() noexcept {
+#if DEBUG
+        if (m111Budget && m111Entry) {
+            std::size_t sites[int(core3d::retained_topology_budget::Site::Count)] = {};
+            for (int k = 0; k < int(core3d::retained_topology_budget::Site::Count); ++k)
+                sites[k] = m111Budget->visitsBySite[k] - m111Entry->visitsBySite[k];
+            { char line[1200]; int at = std::snprintf(line, sizeof line, "M111_SITES entry/stage:");
+              for (int k = 1; k < int(core3d::retained_topology_budget::Site::Count) && at < 1100; ++k)
+                  if (m111Entry->visitsBySite[k] || sites[k]) at += std::snprintf(line + at, sizeof line - at, " c%d=%zu/%zu", k, m111Entry->visitsBySite[k], sites[k]);
+              std::fprintf(stderr, "%s\n", line); }
+            std::fprintf(stderr, "M111_STAGEBUDGET refusal=%d entryVisits=%zu visits=%zu stages=%zu denied=%d req=%zu c14=%zu c15=%zu c16=%zu c17=%zu c18=%zu c13=%zu c11=%zu c12=%zu c28=%zu c01=%zu\n",
+                int(refusal), m111Entry->topologyVisits, m111Budget->topologyVisits, m111Budget->buildStages,
+                int(m111Budget->firstDeniedSite), m111Budget->firstDeniedRequested, sites[14], sites[15], sites[16], sites[17], sites[18], sites[13], sites[11], sites[12], sites[28], sites[1]);
+        }
+#endif
         if (beforeCaptured && treatmentCompanion && !myPendingTreatmentCompanion) {
             treatmentCompanion->afterCaptured = false;
             myPendingTreatmentCompanion = std::move(treatmentCompanion);
@@ -2043,7 +2076,9 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
         // subsequent branch below.
         ReplayBudget stageBudget=built.budget_;
 #if DEBUG
+        m111Budget=&stageBudget;
         const ReplayBudget b2StageEntry=built.budget_;
+        m111Entry=&b2StageEntry;
         const B2BudgetStageGuard b2StageGuard{b2StageEntry,stageBudget,"commit-stage"};
 #endif
         if(!VerifyCurrent(built.base_,built.result_,built.definition_,built.proofs_,stageBudget,refusal))
@@ -2209,8 +2244,18 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
             if(built.sourceRebindProof_){
                 const auto& proof=built.sourceRebindProof_;
                 const auto operation=proof->operation_.lock();
-                if(!operation||operation->sourceRebindProof_!=proof
-                    ||operation->snapshot_.get()!=&original
+                const auto enclosureOperation=proof->enclosureOperation_.lock();
+                // Exactly one live operation issued this proof and still
+                // holds it for this snapshot: a Profile edit's capture or a
+                // Case edit's capture (whose request is a Case recipe).
+                const bool profileBound=operation&&!enclosureOperation
+                    &&operation->sourceRebindProof_==proof&&operation->snapshot_.get()==&original;
+                const bool enclosureBound=enclosureOperation&&!operation
+                    &&enclosureOperation->sourceRebindProof_==proof
+                    &&enclosureOperation->snapshot_.get()==&original
+                    &&enclosureOperation->nonce_==original.nonce_
+                    &&std::holds_alternative<core3d::enclosure::Parameters>(rebuild->requested);
+                if(!(profileBound||enclosureBound)
                     ||proof->snapshot_.get()!=&original||!proof->roles_
                     ||!proof->ownerLabel_.IsEqual(original.ownerLabel_)
                     ||!proof->sourceLabel_.IsEqual(original.sourceLabel_)
@@ -13407,8 +13452,12 @@ namespace {
 // Which parts the plain Join / Cut / Overlap takes: plain parts, earlier Join/Cut results
 // (their record is dropped) and parts with a saved Hole (that cut is baked in the same
 // step). The preview and Apply use this one rule, so a preview is never followed by "no".
+// `admitTube`: Join, Cut and Overlap also take a Tube made along a Path (fix list A3, 29 Nov:
+// Select all > Join of such a Tube and a cylinder said "Use two solid parts", while a Sweep of the
+// same shape joined). Its recipe is baked in the same step, as for a Case or a Sweep, and Undo
+// brings it back. Push-pull and Hole keep their own rule (they pass false).
 bool BakedBooleanAdmits(const OcctDocument& document, const TDF_Label& label,
-    TDF_Label& bakedRecord) noexcept {
+    TDF_Label& bakedRecord, bool admitTube = false) noexcept {
     try {
         bakedRecord.Nullify();
         const auto coverage = document.RetainedRecipeCoverageForLabel(label);
@@ -13416,8 +13465,11 @@ bool BakedBooleanAdmits(const OcctDocument& document, const TDF_Label& label,
             && core3d::composite_recipe::HasRecord(label)) {
             core3d::composite_recipe::Record composite;
             if (!core3d::composite_recipe::Read(document.Document(), label, composite)
-                || !composite.value || composite.label.IsNull()
-                || !OriginalsFeature(composite.value->definition)) return false;
+                || !composite.value || composite.label.IsNull()) return false;
+            // An earlier Join / Cut result, or (Join, Cut, Overlap only) a plain Tube made along
+            // a Path: the engine's own Tube rule, the one Duplicate and Mirror use for a plain copy.
+            if (!OriginalsFeature(composite.value->definition)
+                && !(admitTube && document.CanCopySpatialSweepAsPlainSolid(label))) return false;
             bakedRecord = composite.label;
             return true;
         }
@@ -13466,7 +13518,8 @@ bool BakedBooleanPreviewShape(const Handle(OcctDocument)& document,
     refusal = "unsupported-source";
     if (document.IsNull() || target.IsNull() || tool.IsNull() || target.IsEqual(tool)) return false;
     TDF_Label ignored;
-    if (!BakedBooleanAdmits(*document, target, ignored) || !BakedBooleanAdmits(*document, tool, ignored))
+    if (!BakedBooleanAdmits(*document, target, ignored, true)
+        || !BakedBooleanAdmits(*document, tool, ignored, true))
         return false;
     return BakedBooleanShape(XCAFDoc_ShapeTool::GetShape(target), targetPlacement,
         XCAFDoc_ShapeTool::GetShape(tool), toolPlacement, operation, result, refusal);
@@ -13481,10 +13534,10 @@ bool BakedBooleanBatchPreviewShape(const Handle(OcctDocument)& document,
     try {
         if (document.IsNull() || target.IsNull() || tools.empty()) return false;
         TDF_Label ignored;
-        if (!BakedBooleanAdmits(*document, target, ignored)) return false;
+        if (!BakedBooleanAdmits(*document, target, ignored, true)) return false;
         std::vector<std::pair<TopoDS_Shape, gp_Trsf>> shapes;
         for (const auto& [tool, placement] : tools) {
-            if (tool.IsNull() || tool.IsEqual(target) || !BakedBooleanAdmits(*document, tool, ignored))
+            if (tool.IsNull() || tool.IsEqual(target) || !BakedBooleanAdmits(*document, tool, ignored, true))
                 return false;
             shapes.emplace_back(XCAFDoc_ShapeTool::GetShape(tool), placement);
         }
@@ -14024,7 +14077,7 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
         // Plain parts and earlier Boolean results only (their record is dropped).
         std::vector<TDF_Label> bakedRecords(parts.size());
         for (std::size_t index = 0; index < parts.size(); ++index)
-            if (!BakedBooleanAdmits(*this, parts[index].first, bakedRecords[index])) {
+            if (!BakedBooleanAdmits(*this, parts[index].first, bakedRecords[index], true)) {
 #if DEBUG
                 core3d::g_booleanCaptureLastRefusal = "bake " + std::to_string(index)
                     + ":" + core3d::g_bakeSavedCutRefusal;
@@ -14775,54 +14828,19 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         const double reach = std::sqrt(box.SquareExtent()) + hole.radius + radius;
         const double linear = std::max(reach * 1e-7, Precision::Confusion());
         if (std::abs(radius - hole.radius) <= linear) { refusal = "unchanged"; return Standard_False; }
-        // 1. Close the hole: its wall goes (and the floor of a blind hole: the face whose
-        //    every edge is an edge of the wall); the faces around it grow over the gap.
-        TopTools_IndexedMapOfShape wallEdges;
-        for (const TopoDS_Face& wall : hole.walls) TopExp::MapShapes(wall, TopAbs_EDGE, wallEdges);
-        BRepAlgoAPI_Defeaturing closing;
-        closing.SetShape(source);
-        for (const TopoDS_Face& wall : hole.walls) closing.AddFaceToRemove(wall);
-        if (hole.depth > 0) {
-            for (TopExp_Explorer it(source, TopAbs_FACE); it.More(); it.Next()) {
-                bool isWall = false;
-                for (const TopoDS_Face& wall : hole.walls)
-                    if (wall.IsSame(it.Current())) { isWall = true; break; }
-                if (isWall) continue;
-                bool any = false, all = true;
-                for (TopExp_Explorer edge(it.Current(), TopAbs_EDGE); edge.More(); edge.Next()) {
-                    any = true;
-                    if (!wallEdges.Contains(edge.Current())) { all = false; break; }
-                }
-                if (any && all) closing.AddFaceToRemove(it.Current());
-            }
-        }
-        closing.SetRunParallel(Standard_False);
-        closing.Build();
-        if (!closing.IsDone() || closing.HasErrors()) { refusal = "cannot-close"; return Standard_False; }
-        TopoDS_Shape closed = SingleSolidOf(closing.Shape());
-        if (closed.IsNull() || closed.ShapeType() != TopAbs_SOLID
-            || !BRepCheck_Analyzer(closed, Standard_True).IsValid()) {
-            refusal = "cannot-close"; return Standard_False;
-        }
-        // Round 9 R9-C1: closing tidies the faces around the hole into one where they lie in one
-        // plane, so a Split line the hole crossed was wiped and one face's colour spread over
-        // both. Closing must give back every face but the removed ones; when it merged faces,
-        // a bigger hole is drilled straight into the part instead (a Cut keeps every face), and
-        // a smaller one is refused as before ("Undo the Hole and make it again at the new size").
-        TopTools_IndexedMapOfShape sourceFaces, closedFaces;
-        TopExp::MapShapes(source, TopAbs_FACE, sourceFaces);
-        TopExp::MapShapes(closed, TopAbs_FACE, closedFaces);
-        TopTools_IndexedMapOfShape removedFaces;
-        for (Standard_Integer i = 1; i <= sourceFaces.Extent(); ++i)
-            if (closing.IsDeleted(sourceFaces(i))) removedFaces.Add(sourceFaces(i));
-        const Standard_Integer removed = removedFaces.Extent();
-        // Build 11 S2F1: a smaller hole, or a blind hole, first tries closing that keeps every line the hole does
-        // not cross (a Join's flat seam, a Split line beside it); only when that too loses a line is it refused.
-        TopoDS_Shape keptLines;
-        if (closedFaces.Extent() < sourceFaces.Extent() - removed
-            && ((radius > hole.radius && hole.depth <= 0)
-                || !CloseHoleKeepingLines(source, closed, removedFaces, sourceFaces.Extent() - removed, keptLines))) {
-            if (!(radius > hole.radius) || hole.depth > 0) { refusal = "merges-faces"; return Standard_False; }
+        // A bigger through hole can always be drilled straight along the old wall instead of closing it first
+        // (a Cut keeps every face). Round 17 model 9, M9-6: on a dome's flat bottom the hole comes out through the
+        // round top, and closing it there fails (Defeaturing cannot grow the sphere back over the gap), so Hole
+        // size 2.5 -> 3 on a dome's vent said "Couldn't resize this hole. Remake it." `why` names the reason in
+        // debug builds only.
+        const bool canWiden = radius > hole.radius && hole.depth <= 0;
+        const auto widen = [&](const char* why) -> Standard_Boolean {
+#ifdef DEBUG
+            fprintf(stderr, "HOLE_RESIZE widen along the old wall (%s): radius %g -> %g, length %g\n",
+                    why, hole.radius, radius, hole.length);
+#else
+            (void)why;
+#endif
             // Along the old wall only (its length and a little past the far end, so no skin is
             // left there), never on through the line into other material behind the part.
             const double past = std::min(hole.radius, std::max(hole.length * 0.05, linear * 10));
@@ -14850,12 +14868,73 @@ Standard_Boolean OcctDocument::BuildHoleResize(
                 refusal = "hole-leaves-part"; return Standard_False;
             }
             if (widened.size() != holes.size()) { refusal = "holes-overlap"; return Standard_False; }
-            TopTools_IndexedMapOfShape widerFaces;
+            TopTools_IndexedMapOfShape sourceFaceMap, widerFaces;
+            TopExp::MapShapes(source, TopAbs_FACE, sourceFaceMap);
             TopExp::MapShapes(widerSolid, TopAbs_FACE, widerFaces);
-            if (widerFaces.Extent() < sourceFaces.Extent()) { refusal = "merges-faces"; return Standard_False; }
+            if (widerFaces.Extent() < sourceFaceMap.Extent()) { refusal = "merges-faces"; return Standard_False; }
             output = widerSolid;
             refusal.clear();
             return Standard_True;
+        };
+        const auto cannotClose = [&](const char* where) -> Standard_Boolean {
+#ifdef DEBUG
+            fprintf(stderr, "HOLE_RESIZE cannot close the hole (%s): radius %g -> %g, depth %g, walls %zu\n",
+                    where, hole.radius, radius, hole.depth, hole.walls.size());
+#else
+            (void)where;
+#endif
+            if (canWiden) return widen(where);
+            refusal = "cannot-close"; return Standard_False;
+        };
+        // 1. Close the hole: its wall goes (and the floor of a blind hole: the face whose
+        //    every edge is an edge of the wall); the faces around it grow over the gap.
+        TopTools_IndexedMapOfShape wallEdges;
+        for (const TopoDS_Face& wall : hole.walls) TopExp::MapShapes(wall, TopAbs_EDGE, wallEdges);
+        BRepAlgoAPI_Defeaturing closing;
+        closing.SetShape(source);
+        for (const TopoDS_Face& wall : hole.walls) closing.AddFaceToRemove(wall);
+        if (hole.depth > 0) {
+            for (TopExp_Explorer it(source, TopAbs_FACE); it.More(); it.Next()) {
+                bool isWall = false;
+                for (const TopoDS_Face& wall : hole.walls)
+                    if (wall.IsSame(it.Current())) { isWall = true; break; }
+                if (isWall) continue;
+                bool any = false, all = true;
+                for (TopExp_Explorer edge(it.Current(), TopAbs_EDGE); edge.More(); edge.Next()) {
+                    any = true;
+                    if (!wallEdges.Contains(edge.Current())) { all = false; break; }
+                }
+                if (any && all) closing.AddFaceToRemove(it.Current());
+            }
+        }
+        closing.SetRunParallel(Standard_False);
+        closing.Build();
+        if (!closing.IsDone() || closing.HasErrors()) return cannotClose("closing failed");
+        TopoDS_Shape closed = SingleSolidOf(closing.Shape());
+        if (closed.IsNull() || closed.ShapeType() != TopAbs_SOLID
+            || !BRepCheck_Analyzer(closed, Standard_True).IsValid()) {
+            return cannotClose("closed part not valid");
+        }
+        // Round 9 R9-C1: closing tidies the faces around the hole into one where they lie in one
+        // plane, so a Split line the hole crossed was wiped and one face's colour spread over
+        // both. Closing must give back every face but the removed ones; when it merged faces,
+        // a bigger hole is drilled straight into the part instead (a Cut keeps every face), and
+        // a smaller one is refused as before ("Undo the Hole and make it again at the new size").
+        TopTools_IndexedMapOfShape sourceFaces, closedFaces;
+        TopExp::MapShapes(source, TopAbs_FACE, sourceFaces);
+        TopExp::MapShapes(closed, TopAbs_FACE, closedFaces);
+        TopTools_IndexedMapOfShape removedFaces;
+        for (Standard_Integer i = 1; i <= sourceFaces.Extent(); ++i)
+            if (closing.IsDeleted(sourceFaces(i))) removedFaces.Add(sourceFaces(i));
+        const Standard_Integer removed = removedFaces.Extent();
+        // Build 11 S2F1: a smaller hole, or a blind hole, first tries closing that keeps every line the hole does
+        // not cross (a Join's flat seam, a Split line beside it); only when that too loses a line is it refused.
+        TopoDS_Shape keptLines;
+        if (closedFaces.Extent() < sourceFaces.Extent() - removed
+            && ((radius > hole.radius && hole.depth <= 0)
+                || !CloseHoleKeepingLines(source, closed, removedFaces, sourceFaces.Extent() - removed, keptLines))) {
+            if (!(radius > hole.radius) || hole.depth > 0) { refusal = "merges-faces"; return Standard_False; }
+            return widen("merges-faces");
         }
         if (!keptLines.IsNull()) closed = keptLines;
         GProp_GProps before, between;
@@ -14863,13 +14942,13 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         BRepGProp::VolumeProperties(closed, between);
         if (!(between.Mass() > before.Mass())
             || RoundHolesOfSolid(closed).size() + 1 != holes.size()) {
-            refusal = "cannot-close"; return Standard_False;
+            return cannotClose("closed part has no more material or other holes");
         }
         // 2. Drill it again with the Hole rule: same axis, same side, same floor.
         const gp_Vec into(hole.into);
         const gp_Pnt outside = hole.entry.Translated(into * -reach);
         const double enter = HoleEntryAlong(closed, outside, hole.into, reach, 2 * reach);
-        if (enter < 0) { refusal = "cannot-close"; return Standard_False; }
+        if (enter < 0) return cannotClose("no surface to drill from");
         const gp_Pnt start = outside.Translated(into * enter);
         const double depth = hole.depth > 0 ? hole.depth + (reach - enter) : 0;
         if (hole.depth > 0 && !(depth > linear)) { refusal = "cannot-close"; return Standard_False; }
@@ -14890,9 +14969,12 @@ Standard_Boolean OcctDocument::BuildHoleResize(
 }
 
 // The commit half of ApplyThroughHole, for a solid that is already built.
+// `decidedLooks` (Hole size only, may be null): faces of `result` whose look the caller has already worked
+// out (HoleResizeLooks below). They are matched first, each to itself; every other face is matched as before.
 Standard_Boolean OcctDocument::CommitDrilledShape(
     const TDF_Label& label, const Handle(AIS_Shape)& presentation,
-    const TopoDS_Shape& result, std::string& refusal) noexcept {
+    const TopoDS_Shape& result, std::string& refusal,
+    const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>* decidedLooks) noexcept {
     try {
         if (presentation.IsNull() || result.IsNull() || myOcafDoc.IsNull()
             || myOcafDoc->HasOpenCommand()) { refusal = "unsupported-source"; return Standard_False; }
@@ -14915,6 +14997,9 @@ Standard_Boolean OcctDocument::CommitDrilledShape(
             refusal = "invalid-result";
             return Standard_False;
         }
+        // First match wins in CarryFaceColours: a face of `result` listed here matches itself before any old face.
+        if (decidedLooks && !decidedLooks->empty())
+            colouredFaces.insert(colouredFaces.begin(), decidedLooks->begin(), decidedLooks->end());
         refusal = "stale-source";
         myOcafDoc->NewCommand();
         if (!myOcafDoc->HasOpenCommand()) return Standard_False;
@@ -14956,6 +15041,138 @@ Standard_Boolean OcctDocument::ApplyHoleRow(
     } catch (...) { refusal = "invalid-result"; return Standard_False; }
 }
 
+// ---- Hole size: the looks that follow the hole itself (Fable, 24 Nov 2026; FABLE-HOLE-FOLLOWUPS-20261124.md) ----
+// CarryFaceColours gives a face of the new solid the look of the old painted face that the face's FIRST inside
+// point lies on. For Hole size that rule lost a colour without a word in two places:
+//  1. The wall of the resized hole lies on no old face at all (its radius changed), and the floor of a blind
+//     hole made bigger mostly lies outside the old floor: a painted hole wall went back to the part's colour on
+//     every Hole size.
+//  2. A face that grew over the ring a smaller hole fills back can have its first inside point IN that ring,
+//     where the old face had the hole: a painted face kept or lost its colour by where the hole sat on it.
+// Here every face of the resized solid is asked at a place where the old part still was:
+//  - a wall face of the resized hole: its inside point moved straight in or out to the old wall's radius (the
+//    same height along the hole, the same side of it);
+//  - the flat floor of a resized blind hole: its inside point drawn towards the hole's middle by old radius /
+//    new radius, so it lands on the old floor;
+//  - any other face: an inside point outside the wider of the old and the new hole, where the solid did not
+//    change.
+// A face whose asked point lies on an old painted face is listed with that look, as a face of `result`.
+// CommitDrilledShape matches these first, each to itself. A face not listed is matched exactly as before, and
+// nothing is listed when the resized hole cannot be told from the two solids (then all is as before).
+namespace {
+// An inside point of `face` farther than `clear` from `axis`, on the grids InteriorPointOfFace uses.
+bool InteriorPointClearOfAxis(const TopoDS_Face& face, const gp_Lin& axis, const double clear,
+                              gp_Pnt& point) noexcept {
+    try {
+        Standard_Real u0, u1, v0, v1;
+        BRepTools::UVBounds(face, u0, u1, v0, v1);
+        const Handle(Geom_Surface) surface = BRep_Tool::Surface(face);
+        if (surface.IsNull()) return false;
+        for (const int cells : {8, 64})
+            for (int i = 1; i < cells; ++i)
+                for (int j = 1; j < cells; ++j) {
+                    const gp_Pnt2d uv(u0 + (u1 - u0) * ((i + (i % 2) * 0.088) / cells),
+                                      v0 + (v1 - v0) * ((j + (j % 2) * 0.104) / cells));
+                    const gp_Pnt at = surface->Value(uv.X(), uv.Y());
+                    if (axis.Distance(at) <= clear) continue;
+                    BRepClass_FaceClassifier inside(face, uv, Precision::Confusion());
+                    if (inside.State() == TopAbs_IN) { point = at; return true; }
+                }
+        return false;
+    } catch (...) { return false; }
+}
+
+// `before`: the part's solid as stored; `result`: the resized solid; `radius`: the radius asked for (part frame);
+// `painted`: the part's painted faces as CaptureFaceColours gives them.
+void HoleResizeLooks(const TopoDS_Shape& before, const TopoDS_Shape& result, const double radius,
+    const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& painted,
+    std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& decided) noexcept {
+    decided.clear();
+    try {
+        OCC_CATCH_SIGNALS
+        if (painted.empty() || before.IsNull() || result.IsNull()
+            || before.ShapeType() != TopAbs_SOLID || result.ShapeType() != TopAbs_SOLID) return;
+        Bnd_Box box; BRepBndLib::Add(result, box);
+        if (box.IsVoid()) return;
+        const double reach = std::sqrt(box.SquareExtent());
+        const double linear = std::max(reach * 1e-7, Precision::Confusion());
+        const double tolerance = 1.0e-5 * reach;            // the tolerance MatchFaceLooks uses
+        // The resized hole: a hole of the new solid with the radius asked for, on the axis of a hole of the old
+        // solid that had another radius (the nearest such pair, should two holes share one axis).
+        const std::vector<RoundHoleOfSolid> oldHoles = RoundHolesOfSolid(before);
+        const std::vector<RoundHoleOfSolid> newHoles = RoundHolesOfSolid(result);
+        const RoundHoleOfSolid* was = nullptr;
+        const RoundHoleOfSolid* now = nullptr;
+        double apart = 0;
+        for (const RoundHoleOfSolid& made : newHoles) {
+            if (std::abs(made.radius - radius) > linear * 100) continue;
+            const gp_Lin madeAxis(made.entry, made.into);
+            for (const RoundHoleOfSolid& old : oldHoles) {
+                if (std::abs(old.radius - radius) <= linear * 100 || !old.into.IsParallel(made.into, 1e-7)
+                    || madeAxis.Distance(old.entry) > linear * 100) continue;
+                const double distance = old.entry.Distance(made.entry);
+                if (!was || distance < apart) { was = &old; now = &made; apart = distance; }
+            }
+        }
+        if (!was || !now || !(was->radius > linear) || !(now->radius > linear)) return;
+        const gp_Lin axis(was->entry, was->into);
+        const gp_Vec along(axis.Direction());
+        const double clear = std::max(was->radius, now->radius) + tolerance;
+        const auto lookAt = [&painted, tolerance](const gp_Pnt& point, XCAFDoc_VisMaterialPBR& look) {
+            for (const auto& entry : painted)
+                if (PointOnFace(point, entry.first, tolerance)) { look = entry.second; return true; }
+            return false;
+        };
+        TopTools_MapOfShape wallFaces;
+        TopTools_IndexedMapOfShape wallEdges;
+        for (const TopoDS_Face& wall : now->walls) {
+            wallFaces.Add(wall);
+            TopExp::MapShapes(wall, TopAbs_EDGE, wallEdges);
+        }
+        TopTools_IndexedMapOfShape faces;
+        TopExp::MapShapes(result, TopAbs_FACE, faces);
+        for (Standard_Integer index = 1; index <= faces.Extent(); ++index) {
+            // A face OCCT cannot handle is only left to the ordinary matching.
+            try {
+                const TopoDS_Face face = TopoDS::Face(faces(index));
+                gp_Pnt point, asked;
+                if (wallFaces.Contains(face)) {
+                    if (!InteriorPointOfFace(face, point)) continue;
+                    const gp_Pnt foot = axis.Location().Translated(
+                        along.Multiplied(gp_Vec(axis.Location(), point).Dot(along)));
+                    const gp_Vec outward(foot, point);
+                    if (!(outward.Magnitude() > linear)) continue;
+                    asked = foot.Translated(outward.Multiplied(was->radius / outward.Magnitude()));
+                } else {
+                    bool any = false, all = true;
+                    for (TopExp_Explorer edge(face, TopAbs_EDGE); edge.More(); edge.Next()) {
+                        any = true;
+                        if (!wallEdges.Contains(edge.Current())) { all = false; break; }
+                    }
+                    if (any && all) {
+                        // The floor of a blind hole (every edge of it is an edge of the wall, as BuildHoleResize reads it).
+                        const BRepAdaptor_Surface surface(face, Standard_True);
+                        if (surface.GetType() != GeomAbs_Plane || !InteriorPointOfFace(face, point)) continue;
+                        const gp_Pln plane = surface.Plane();
+                        const gp_Vec normal(plane.Axis().Direction());
+                        const double slope = normal.Dot(along);
+                        if (std::abs(slope) < 1e-9) continue;
+                        const gp_Pnt middle = axis.Location().Translated(
+                            along.Multiplied(gp_Vec(axis.Location(), plane.Location()).Dot(normal) / slope));
+                        asked = middle.Translated(gp_Vec(middle, point).Multiplied(was->radius / now->radius));
+                    } else {
+                        if (!InteriorPointClearOfAxis(face, axis, clear, point)) continue;
+                        asked = point;
+                    }
+                }
+                XCAFDoc_VisMaterialPBR look;
+                if (lookAt(asked, look)) decided.emplace_back(face, look);
+            } catch (...) {}
+        }
+    } catch (...) { decided.clear(); }
+}
+} // namespace
+
 Standard_Boolean OcctDocument::ApplyHoleResize(
     const TDF_Label& label, const Handle(AIS_Shape)& presentation,
     double radius, const gp_Pnt* nearPoint, std::string& refusal) noexcept {
@@ -14963,7 +15180,17 @@ Standard_Boolean OcctDocument::ApplyHoleResize(
         if (presentation.IsNull()) { refusal = "unsupported-source"; return Standard_False; }
         TopoDS_Shape result;
         if (!BuildHoleResize(label, radius, nearPoint, result, refusal)) return Standard_False;
-        return CommitDrilledShape(label, presentation, result, refusal);
+        // A part with no painted face takes none of this (the list stays empty).
+        std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> decidedLooks;
+        {
+            TopoDS_Shape before; std::string unusedCode;
+            std::vector<TDF_Label> unusedLabels;
+            std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> painted;
+            if (CaptureFaceColours(label, 1.0, unusedLabels, painted) && !painted.empty()
+                && HoleEditSource(label, before, unusedCode, Standard_False))
+                HoleResizeLooks(before, result, radius, painted, decidedLooks);
+        }
+        return CommitDrilledShape(label, presentation, result, refusal, &decidedLooks);
     } catch (...) { refusal = "invalid-result"; return Standard_False; }
 }
 
@@ -18006,6 +18233,88 @@ Standard_Boolean OcctDocument::PrepareBooleanResultForFaceEdit(
     }
 }
 
+Standard_Boolean OcctDocument::DropKeptEdgeTreatmentForFaceEdit(
+    const TDF_Label& label) noexcept {
+    try {
+        OCC_CATCH_SIGNALS
+        if (![NSThread isMainThread] || myOcafDoc.IsNull()
+            || !myOcafDoc->HasOpenCommand()
+            || label.IsNull() || label.Data() != myOcafDoc->GetData()
+            || !IsEditableFreeSimpleDefinitionLabel(label)) return Standard_False;
+        TDF_Label carrier;
+        Handle(core3d::retained_edge_treatment::Attribute) treatment;
+        Standard_Integer count = 0;
+        for (TDF_ChildIterator it(label); it.More(); it.Next()) {
+            Handle(TDF_Attribute) raw;
+            if (!it.Value().FindAttribute(
+                    core3d::retained_edge_treatment::AttributeID(), raw)) continue;
+            treatment = Handle(core3d::retained_edge_treatment::Attribute)::DownCast(raw);
+            carrier = it.Value();
+            ++count;
+        }
+        if (count == 0) return Standard_True;
+        if (count != 1 || treatment.IsNull()) return Standard_False;
+        // Only the B1 arm (a Case's or Profile's kept Bevel). R2 keeps its own rules.
+        if (!treatment->value() || treatment->valueR2()) return Standard_True;
+        // The record must read whole and current before this edit: never drop
+        // a malformed record silently.
+        std::optional<core3d::retained_edge_treatment::Record> record;
+        core3d::retained_edge_treatment::Refusal refusal =
+            core3d::retained_edge_treatment::Refusal::None;
+        if (!core3d::retained_edge_treatment::Read(myOcafDoc, label, record, refusal)
+            || !record || !record->label.IsEqual(carrier)) return Standard_False;
+        // Only the treatment attribute: the Case or Profile record on the same
+        // label stays (not current after the edit, as on a plain Case).
+        if (!carrier.ForgetAttribute(core3d::retained_edge_treatment::AttributeID()))
+            return Standard_False;
+        return !carrier.IsAttribute(core3d::retained_edge_treatment::AttributeID());
+    } catch (...) {
+        return Standard_False;
+    }
+}
+
+Standard_Boolean OcctDocument::IsSpunProfileForPlainBevel(
+    const TDF_Label& label, Standard_Boolean& current) const noexcept {
+    current = Standard_False;
+    try {
+        OCC_CATCH_SIGNALS
+        if (myOcafDoc.IsNull() || label.IsNull()
+            || label.Data() != myOcafDoc->GetData()
+            || !IsEditableFreeSimpleDefinitionLabel(label)) return Standard_False;
+        // The Spin record must be the part's ONLY record: none of the other five kinds
+        // (read as RetainedRecipeCoverageForLabel does; a partial record refuses).
+        core3d::composite_recipe::Record composite;
+        core3d::retained_solid::Record retained;
+        core3d::enclosure::Record enclosure;
+        core3d::sweep_persistence::Record sweep;
+        core3d::loft_persistence::Record loft;
+        core3d::profile::Record record;
+        if (!core3d::composite_recipe::Read(myOcafDoc, label, composite)
+            || !core3d::retained_solid::Read(myOcafDoc, label, retained)
+            || !core3d::enclosure::Read(myOcafDoc, label, enclosure)
+            || !core3d::sweep_persistence::Read(myOcafDoc, label, sweep)
+            || !core3d::loft_persistence::Read(myOcafDoc, label, loft)
+            || !core3d::profile::Read(myOcafDoc, label, record)
+            || composite.value || retained.value || !enclosure.label.IsNull()
+            || !sweep.label.IsNull() || !loft.label.IsNull()
+            || record.label.IsNull()
+            || !record.parameters.definition.revolve) return Standard_False;
+        const Standard_Boolean isCurrent = record.IsCurrent(myOcafDoc, label);
+        // No kept Bevel on it yet (that route refuses a turned outline anyway).
+        for (TDF_ChildIterator it(label); it.More(); it.Next()) {
+            if (it.Value().IsAttribute(
+                    core3d::retained_edge_treatment::AttributeID())) return Standard_False;
+        }
+        const TopoDS_Shape root = XCAFDoc_ShapeTool::GetShape(label);
+        if (root.IsNull() || root.ShapeType() != TopAbs_SOLID) return Standard_False;
+        current = isCurrent;
+        return Standard_True;
+    } catch (...) {
+        current = Standard_False;
+        return Standard_False;
+    }
+}
+
 Standard_Boolean OcctDocument::CanCopySpatialSweepAsPlainSolid(
     const TDF_Label& label) const noexcept {
     try {
@@ -18335,6 +18644,7 @@ Standard_Integer OcctDocument::SupportedGeometryExportFormats() const
             | static_cast<Standard_Integer>(OcctGeometryExportFormat::Gltf)
             | static_cast<Standard_Integer>(OcctGeometryExportFormat::Step);
         Standard_Size aDefinitionCount = 0;
+        Standard_Size aSolidDefinitionCount = 0;
         for (Standard_Integer anIndex = 1;
              anIndex <= aLabels.Length(); ++anIndex) {
             const TDF_Label& aLabel = aLabels.Value(anIndex);
@@ -18356,16 +18666,141 @@ Standard_Integer OcctDocument::SupportedGeometryExportFormats() const
                 GeometryRepresentationForLabel(aLabel);
             if (aRepresentation
                 == OcctGeometryRepresentation::TriangleMesh) {
-                aFormats &= ~static_cast<Standard_Integer>(
-                    OcctGeometryExportFormat::Step);
+                continue;
             } else if (aRepresentation
                     != OcctGeometryRepresentation::LegacyUnknown
                 && aRepresentation
                     != OcctGeometryRepresentation::BRep) {
                 return 0;
             }
+            ++aSolidDefinitionCount;
+        }
+        // Fix list A8 (CTO 30 Nov 10:07): a mesh part no longer switches STEP
+        // off for the whole project. STEP stays while one solid definition
+        // exists; the STEP export leaves mesh parts out and says so.
+        if (aSolidDefinitionCount == 0) {
+            aFormats &= ~static_cast<Standard_Integer>(
+                OcctGeometryExportFormat::Step);
         }
         return aDefinitionCount > 0 ? aFormats : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+Standard_Integer OcctDocument::GeometryKindsForRoot(
+    const TDF_Label& root) const
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (myOcafDoc.IsNull() || root.IsNull()
+            || root.Data() != myOcafDoc->GetData()
+            || !XCAFDoc_DocumentTool::CheckShapeTool(myOcafDoc->Main())) {
+            return 0;
+        }
+        const Handle(XCAFDoc_ShapeTool) aShapeTool =
+            XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
+        Standard_Integer aKinds = 0;
+        Standard_Size aVisited = 0;
+        std::function<bool(const TDF_Label&, int)> visit =
+            [&](const TDF_Label& theLabel, const int theDepth) -> bool {
+            if (theDepth > 64 || ++aVisited > kMaximumGeometryDocumentLabels) {
+                return false;
+            }
+            TDF_Label aDefinition = theLabel;
+            if (XCAFDoc_ShapeTool::IsReference(aDefinition)) {
+                TDF_Label aReferred;
+                if (!XCAFDoc_ShapeTool::GetReferredShape(aDefinition, aReferred)) {
+                    return false;
+                }
+                aDefinition = aReferred;
+            }
+            if (XCAFDoc_ShapeTool::IsAssembly(aDefinition)) {
+                TDF_LabelSequence aComponents;
+                XCAFDoc_ShapeTool::GetComponents(aDefinition, aComponents, Standard_False);
+                for (TDF_LabelSequence::Iterator aComponent(aComponents);
+                     aComponent.More(); aComponent.Next()) {
+                    if (!visit(aComponent.Value(), theDepth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (!IsGeometryDefinitionLabel(myOcafDoc, aShapeTool, aDefinition)) {
+                return true;
+            }
+            const OcctGeometryRepresentation aRepresentation =
+                GeometryRepresentationForLabel(aDefinition);
+            if (aRepresentation == OcctGeometryRepresentation::TriangleMesh) {
+                aKinds |= OcctRootHoldsMesh;
+            } else if (aRepresentation == OcctGeometryRepresentation::BRep
+                || aRepresentation == OcctGeometryRepresentation::LegacyUnknown) {
+                aKinds |= OcctRootHoldsSolid;
+            } else {
+                return false;
+            }
+            return true;
+        };
+        return visit(root, 0) ? aKinds : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+Standard_Integer OcctDocument::ShownRootGeometryKinds(
+    Standard_Integer* theMeshOnlyRootCount) const
+{
+    if (theMeshOnlyRootCount != nullptr) {
+        *theMeshOnlyRootCount = 0;
+    }
+    RetainedValidationOperationScope validationOperation;
+    try {
+        OCC_CATCH_SIGNALS
+        if (myOcafDoc.IsNull()
+            || !XCAFDoc_DocumentTool::CheckShapeTool(myOcafDoc->Main())) {
+            return 0;
+        }
+        const Handle(XCAFDoc_ShapeTool) aShapeTool =
+            XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
+        Handle(XCAFDoc_LayerTool) aLayerTool;
+        if (XCAFDoc_DocumentTool::CheckLayerTool(myOcafDoc->Main())) {
+            aLayerTool = XCAFDoc_DocumentTool::LayerTool(myOcafDoc->Main());
+        }
+        core3d::pattern_owner::RetainedPresentationIndex aRetained;
+        if (!core3d::pattern_owner::CaptureRetainedPresentationIndex(
+                myOcafDoc, aRetained)) {
+            return 0;
+        }
+        TDF_LabelSequence aRoots;
+        aShapeTool->GetFreeShapes(aRoots);
+        Standard_Integer aKinds = 0;
+        for (TDF_LabelSequence::Iterator aRoot(aRoots); aRoot.More(); aRoot.Next()) {
+            const TDF_Label& aLabel = aRoot.Value();
+            if (aShapeTool->GetShape(aLabel).IsNull()) {
+                continue;
+            }
+            // The export operation's own rule for a part the user hid.
+            bool aLayersVisible = true;
+            TDF_LabelSequence aLayers;
+            if (!aLayerTool.IsNull() && aLayerTool->GetLayers(aLabel, aLayers)) {
+                for (TDF_LabelSequence::Iterator aLayer(aLayers); aLayer.More(); aLayer.Next()) {
+                    if (!aLayerTool->IsVisible(aLayer.Value())) { aLayersVisible = false; break; }
+                }
+            }
+            if (!core3d::pattern_owner::EffectiveVisibility(
+                    XCAFDoc_ColorTool::IsVisible(aLabel) == Standard_True, aLayersVisible,
+                    core3d::pattern_owner::StateForEntityIdentifier(
+                        aRetained, EntityIdentifierForLabel(aLabel)))) {
+                continue;
+            }
+            const Standard_Integer aRootKinds = GeometryKindsForRoot(aLabel);
+            if (theMeshOnlyRootCount != nullptr
+                && aRootKinds == OcctRootHoldsMesh) {
+                ++*theMeshOnlyRootCount;
+            }
+            aKinds |= aRootKinds;
+        }
+        return aKinds;
     } catch (...) {
         return 0;
     }
@@ -22433,11 +22868,18 @@ struct PBRRootEntry {
     TDF_Label colourCompositeLabel;
     PBRBytes colourCompositeBytes;
     std::vector<PBRDigest> colourCompositeSources;
+    // A Tube made along a Path keeps the Path's construction curve as a
+    // strict Core3D_BoundedCurve record under the part. It is not a face:
+    // colour leaves it untouched and holds its exact bytes and binding.
+    TDF_Label colourCurveLabel;
+    PBRBytes colourCurveBytes;
     bool equals(const PBRRootEntry& b)const noexcept {
         return object.IsEqual(b.object)&&geometry==b.geometry&&raw==b.raw
             &&colourCompositeLabel.IsEqual(b.colourCompositeLabel)
             &&colourCompositeBytes==b.colourCompositeBytes
             &&colourCompositeSources==b.colourCompositeSources
+            &&colourCurveLabel.IsEqual(b.colourCurveLabel)
+            &&colourCurveBytes==b.colourCurveBytes
             &&SameTreatmentNamingSet(colourCarrierNaming,b.colourCarrierNaming,true);
     }
 };
@@ -22517,7 +22959,16 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
             ||!XCAFDoc_DocumentTool::CheckVisMaterialTool(myOcafDoc->Main()))return refused(__LINE__);
         auto state=std::make_shared<OcctPBRScalarState>();state->data=myOcafDoc->GetData();state->target=PBRLabelKey(target);
         state->colourSubshapes=colourSubshapes;
-        if(!XCAFDoc_DocumentTool::GetLengthUnit(myOcafDoc,state->metersPerUnit)||!std::isfinite(state->metersPerUnit)||state->metersPerUnit<=0||!CaptureSavedGroups(state->groups))return refused(__LINE__);
+        if(!XCAFDoc_DocumentTool::GetLengthUnit(myOcafDoc,state->metersPerUnit)){
+            // A project made by 5.34 or earlier stores no length unit (5.34 never wrote one; opening
+            // and saving here adds none). A colour changes no size, so the colour session records
+            // the unit as absent (0) and its unchanged-proof compares that exactly: a unit that
+            // appears during the session is a change and refuses. Nothing is written. Every other
+            // caller of this capture keeps refusing such a project as before.
+            if(!colourSubshapes)return refused(__LINE__);
+            state->metersPerUnit=0;
+        }else if(!std::isfinite(state->metersPerUnit)||state->metersPerUnit<=0)return refused(__LINE__);
+        if(!CaptureSavedGroups(state->groups))return refused(__LINE__);
         const auto receiptStatus=core3d::receipt::Read(myOcafDoc,state->receipts);if(receiptStatus!=core3d::receipt::ReadStatus::Absent&&receiptStatus!=core3d::receipt::ReadStatus::Valid)return refused(__LINE__);
         auto tool=XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());TDF_LabelSequence materials;tool->GetMaterials(materials);
         if(materials.Length()>kMaximumVisualMaterialDefinitions)return refused(__LINE__);std::size_t textures=0,geometry=0;
@@ -22566,6 +23017,20 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                 e.colourCarrierNaming.push_back(std::move(naming));
             }
             if(colourSubshapes){
+                // A part's own kept record (a typed profile, a Case's enclosure,
+                // a Sweep or a Loft) is a shape under the part, not a face. Its
+                // record is compared in object.IsEqual; its naming history is
+                // held here so the colour session leaves it exactly as it was
+                // (CTO read 1 Dec 13:30, Sweep case).
+                const auto& own=e.object.object.object;
+                for(const TDF_Label* record:{&own.profile.label,&own.enclosure.label,&own.sweep.label,&own.loft.label}){
+                    if(record->IsNull())continue;
+                    bool hasNaming=false;core3d::treatment_history::NamingState naming;
+                    if(!CaptureTreatmentNamingState(*record,hasNaming,naming))return refused(__LINE__);
+                    if(hasNaming)e.colourCarrierNaming.push_back(std::move(naming));
+                }
+            }
+            if(colourSubshapes){
                 // A Join/Cut recipe is a whole-result NamedShape carrier, not
                 // an editable face. Admit only the strict reader's exact
                 // carrier, retaining its canonical recipe, original shapes
@@ -22588,9 +23053,46 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                         e.colourCompositeSources.push_back(digest);
                     }
                 }
+                // The strict reader admits only an exact, owner-bound record
+                // whose binding is one forward wire with no other attribute.
+                core3d::bounded_curve::Record curve;
+                if(!core3d::bounded_curve::Read(myOcafDoc,l,curve))return refused(__LINE__);
+                if(curve.value){
+                    e.colourCurveLabel=curve.label;
+                    e.colourCurveBytes=curve.value->definitionBytes;
+                    e.colourCurveBytes.insert(e.colourCurveBytes.end(),curve.value->ownerBytes.begin(),curve.value->ownerBytes.end());
+                    bool hasNaming=false;core3d::treatment_history::NamingState naming;
+                    if(!CaptureTreatmentNamingState(curve.label,hasNaming,naming)
+                        ||!hasNaming)return refused(__LINE__);
+                    e.colourCarrierNaming.push_back(std::move(naming));
+                }
             }
             PBRGeometryStream stream(geometry);std::ostream out(&stream);out.imbue(std::locale::classic());
-            BRepTools::Write(e.object.object.object.shape,out,Standard_True,Standard_True,TopTools_FormatVersion_VERSION_3);
+            // A part stored as a triangle mesh has no surfaces: its triangles
+            // are its geometry, so it keeps the full write below (CTO read
+            // 1 Dec 13:15, change 1).
+            if(colourSubshapes&&e.object.object.object.resolvedRepresentation!=OcctGeometryRepresentation::TriangleMesh){
+                // Colour session only (Object/Face colour). Its first drawing of
+                // a part that was never meshed (a Tube made along a Path) adds
+                // the display mesh and OCCT sets the transient "checked" flag on
+                // sub-shapes: caches, not edits. Both made the session's own
+                // unchanged-proof fail between opening and preview, so the
+                // swatch was refused. Here the mesh is left out and that one
+                // flag is written as 0; geometry, topology, tolerances and the
+                // other flags are still compared exactly. The scalar PBR path
+                // (colourSubshapes false) is unchanged.
+                std::ostringstream text;text.imbue(std::locale::classic());
+                BRepTools::Write(e.object.object.object.shape,text,Standard_False,Standard_False,TopTools_FormatVersion_VERSION_3);
+                if(!text.good())return refused(__LINE__);
+                std::string written=text.str();
+                for(std::size_t start=0;start<written.size();){
+                    auto end=written.find('\n',start);if(end==std::string::npos)end=written.size();
+                    if(end-start==7&&std::all_of(written.begin()+start,written.begin()+end,[](char c){return c=='0'||c=='1';}))
+                        written[start+2]='0';
+                    start=end+1;
+                }
+                out.write(written.data(),static_cast<std::streamsize>(written.size()));
+            }else BRepTools::Write(e.object.object.object.shape,out,Standard_True,Standard_True,TopTools_FormatVersion_VERSION_3);
             if(!out.good()||!stream.finish(e.geometry))return refused(__LINE__);
             PBRWriter raw;for(double x:e.object.object.object.scalars)raw.scalar(x);
             for(const auto* values:{&e.object.object.object.profile.values,&e.object.object.object.enclosure.values,&e.object.object.object.sweep.values,&e.object.object.object.loft.values}){
@@ -22623,6 +23125,16 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                     if(!retained.label.IsNull()&&child.IsEqual(retained.label))continue;
                     const auto& compositeLabel=state->roots.at(key).colourCompositeLabel;
                     if(!compositeLabel.IsNull()&&child.IsEqual(compositeLabel))continue;
+                    const auto& curveLabel=state->roots.at(key).colourCurveLabel;
+                    if(!curveLabel.IsNull()&&child.IsEqual(curveLabel))continue;
+                    // Only this part's own profile, enclosure, Sweep and Loft
+                    // record labels; any other child that is not a face still
+                    // refuses.
+                    const auto& own=state->roots.at(key).object.object.object;
+                    bool ownRecord=false;
+                    for(const TDF_Label* record:{&own.profile.label,&own.enclosure.label,&own.sweep.label,&own.loft.label})
+                        if(!record->IsNull()&&child.IsEqual(*record))ownRecord=true;
+                    if(ownRecord)continue;
                     if(face.IsNull()||face.ShapeType()!=TopAbs_FACE){
 #if DEBUG
                         std::string detail="colour.non-face:"+PBRLabelKey(child)
@@ -22691,10 +23203,56 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
         if(!state->roots.contains(state->target))return refused(__LINE__);return state;
     }catch(...){return refused(__LINE__);}
 }
+#ifdef DEBUG
+namespace {
+// Instrumentation only: names the first part of two colour states that differs.
+std::string DebugPBRStateDifference(const OcctPBRScalarState& e,const OcctPBRScalarState& a){
+    if(e.target!=a.target)return "target";
+    if(std::memcmp(&e.metersPerUnit,&a.metersPerUnit,8))return "units";
+    if(e.colourSubshapes!=a.colourSubshapes)return "subshapes";
+    if(e.faces!=a.faces){
+        if(e.faces.size()!=a.faces.size())return "faces.count:"+std::to_string(e.faces.size())+"/"+std::to_string(a.faces.size());
+        for(const auto& [k,v]:e.faces){auto j=a.faces.find(k);if(j==a.faces.end())return "faces.key:"+k;
+            if(v.root!=j->second.root)return "faces.root:"+k;if(v.stable!=j->second.stable)return "faces.stable:"+k;
+            if(v.sharedLegacyScalar!=j->second.sharedLegacyScalar)return "faces.legacy:"+k;
+            if(v.appearance!=j->second.appearance)return "faces.appearance:"+k;
+            if(!SameTreatmentNamingSet(v.naming,j->second.naming,true))return "faces.naming:"+k;}
+        return "faces";
+    }
+    if(e.materials!=a.materials)return "materials";
+    if(e.links!=a.links)return "links";
+    if(e.objectMaterialAttributes!=a.objectMaterialAttributes)return "objectMaterialAttributes";
+    if(e.roots.size()!=a.roots.size())return "roots.count";
+    if(!e.groups.IsEqual(a.groups))return "groups";
+    if(!e.receipts.matches(a.receipts))return "receipts";
+    for(const auto& [k,v]:e.roots){auto j=a.roots.find(k);if(j==a.roots.end())return "roots.key:"+k;const auto& w=j->second;
+        if(!v.object.IsEqual(w.object))return "root.object:"+k;
+        if(v.geometry!=w.geometry)return "root.geometry:"+k;
+        if(v.raw!=w.raw)return "root.raw:"+k+":"+std::to_string(v.raw.size())+"/"+std::to_string(w.raw.size());
+        if(!v.colourCompositeLabel.IsEqual(w.colourCompositeLabel)||v.colourCompositeBytes!=w.colourCompositeBytes
+            ||v.colourCompositeSources!=w.colourCompositeSources)return "root.composite:"+k;
+        if(!v.colourCurveLabel.IsEqual(w.colourCurveLabel))return "root.curveLabel:"+k;
+        if(v.colourCurveBytes!=w.colourCurveBytes)return "root.curveBytes:"+k;
+        if(v.colourCarrierNaming.size()!=w.colourCarrierNaming.size())return "root.naming.count:"+k;
+        for(std::size_t n=0;n<v.colourCarrierNaming.size();++n){const auto& x=v.colourCarrierNaming[n];const auto& y=w.colourCarrierNaming[n];
+            if(x.labelEntry!=y.labelEntry)return "root.naming.entry:"+k;if(x.evolution!=y.evolution)return "root.naming.evolution:"+k;
+            if(x.version!=y.version)return "root.naming.version:"+k+":"+std::to_string(x.version)+"/"+std::to_string(y.version);
+            if(!SameTreatmentNamingSet({x},{y},false))return "root.naming.shape:"+k;}
+    }
+    return "unknown";
+}
+}
+#endif
 bool OcctDocument::PBRScalarStateMatches(const std::shared_ptr<const OcctPBRScalarState>& expected) const noexcept {
     if(myOcafDoc.IsNull()||!expected||expected->data!=myOcafDoc->GetData())return false;
     const auto i=expected->roots.find(expected->target);if(i==expected->roots.end())return false;
-    const auto live=CapturePBRScalarState(i->second.object.object.object.label,expected->colourSubshapes);return live&&live->equals(*expected);
+    const auto live=CapturePBRScalarState(i->second.object.object.object.label,expected->colourSubshapes);
+#ifdef DEBUG
+    if(live&&expected->colourSubshapes&&!live->equals(*expected)){
+        try{DebugRecordColourFailure("colour.state:"+DebugPBRStateDifference(*expected,*live));}catch(...){}
+    }
+#endif
+    return live&&live->equals(*expected);
 }
 
 // This guard deliberately does not change the scalar/sweep capture contract.
@@ -23337,9 +23895,15 @@ bool OcctDocument::SealSavedCutPlacementState(const std::shared_ptr<const OcctSa
 Handle(XCAFDoc_VisMaterial) OcctDocument::PrepareExactPBRMaterial(
     const TDF_Label& target, const OcctPBRScalarPatch& patch, bool& changed) const noexcept {
     changed=false;
+    const auto refused=[&](int line)->Handle(XCAFDoc_VisMaterial){
+#ifdef DEBUG
+        DebugRecordColourFailure("colour.exact:"+std::to_string(line));
+#endif
+        (void)line;return {};
+    };
     if(!patch.IsValid()||![NSThread isMainThread])return {};
     try{
-        if(!SupportsScalarPBRMaterialEditingForLabel(target))return {};
+        if(!SupportsScalarPBRMaterialEditingForLabel(target))return refused(__LINE__);
         auto old=XCAFDoc_VisMaterialTool::GetShapeMaterial(target);
         XCAFDoc_VisMaterialPBR p;
         const bool hasEffective=TryEffectivePBRMaterialForLabel(target,p);
@@ -23349,10 +23913,10 @@ Handle(XCAFDoc_VisMaterial) OcctDocument::PrepareExactPBRMaterial(
         }
         if(!old.IsNull()&&old->HasPbrMaterial()){
             const auto& stored=old->PbrMaterial();
-            if(!hasEffective&&(!patch.baseColorSRGB||!patch.metallic||!patch.roughness))return {};
+            if(!hasEffective&&(!patch.baseColorSRGB||!patch.metallic||!patch.roughness))return refused(__LINE__);
             if(hasEffective&&!patch.baseColorSRGB){
                 const auto& a=stored.BaseColor.GetRGB();const auto& b=p.BaseColor.GetRGB();
-                if(a.Red()!=b.Red()||a.Green()!=b.Green()||a.Blue()!=b.Blue())return {};
+                if(a.Red()!=b.Red()||a.Green()!=b.Green()||a.Blue()!=b.Blue())return refused(__LINE__);
             }
             p=stored; // Omitted persistent values never take the display round trip.
         }
@@ -23364,7 +23928,7 @@ Handle(XCAFDoc_VisMaterial) OcctDocument::PrepareExactPBRMaterial(
         bool identical=equalFloat(p.Metallic,original.Metallic)&&equalFloat(p.Roughness,original.Roughness);
         for(int i=0;i<3;++i){const double a=(i==0?p.BaseColor.GetRGB().Red():i==1?p.BaseColor.GetRGB().Green():p.BaseColor.GetRGB().Blue()),b=(i==0?original.BaseColor.GetRGB().Red():i==1?original.BaseColor.GetRGB().Green():original.BaseColor.GetRGB().Blue());identical=identical&&std::memcmp(&a,&b,8)==0;}
         auto material=CreatePersistedPBRMaterial(p,old);
-        if(material.IsNull())return {};
+        if(material.IsNull())return refused(__LINE__);
         // OCCT7.8 ConvertToCommonMaterial mapping, applied only to requested
         // inputs. Existing deliberate Common/PBR disagreement remains elsewhere.
         if(!old.IsNull()){
@@ -23425,10 +23989,16 @@ std::shared_ptr<const OcctPBRColourPreparation> OcctDocument::PreparePBRColourPa
     changed=false;
     OcctPBRScalarPatch patch;patch.baseColorSRGB=sRGB;
     if(![NSThread isMainThread]||!patch.IsValid()||targets.empty()||targets.size()>64||faces.size()>64)return {};
+    const auto refused=[&](int line)->std::shared_ptr<const OcctPBRColourPreparation>{
+#ifdef DEBUG
+        DebugRecordColourFailure("colour.prepare:"+std::to_string(line));
+#endif
+        (void)line;return {};
+    };
     try {
         auto prepared=std::make_shared<OcctPBRColourPreparation>();
         prepared->source=CapturePBRColourState(targets);
-        if(!prepared->source)return {};
+        if(!prepared->source)return refused(__LINE__);
         prepared->targets=targets;prepared->faces=faces;
         std::vector<OcctPBRMaterialUpdate> updates;
         std::vector<Handle(XCAFDoc_VisMaterial)> exact;
@@ -23437,24 +24007,24 @@ std::shared_ptr<const OcctPBRColourPreparation> OcctDocument::PreparePBRColourPa
         if(faces.empty())for(const auto& root:targets)endpoints.push_back({root,root,{}});
         for(std::size_t index=0;index<endpoints.size();++index){
             const auto& endpoint=endpoints[index];const auto& label=endpoint.label;
-            if(std::count_if(targets.begin(),targets.end(),[&](const auto& root){return root.IsEqual(endpoint.root);})!=1)return {};
+            if(std::count_if(targets.begin(),targets.end(),[&](const auto& root){return root.IsEqual(endpoint.root);})!=1)return refused(__LINE__);
             auto sourceLabel=label;
             if(!faces.empty()){
                 if(endpoint.face.IsNull()||endpoint.face.ShapeType()!=TopAbs_FACE
-                    ||!IsFaceOfCurrentShape(endpoint.root,endpoint.face))return {};
+                    ||!IsFaceOfCurrentShape(endpoint.root,endpoint.face))return refused(__LINE__);
                 TDF_Label actual;shapes->FindSubShape(endpoint.root,endpoint.face,actual);
-                if(!actual.IsEqual(label))return {};
+                if(!actual.IsEqual(label))return refused(__LINE__);
                 for(std::size_t j=0;j<index;++j)
-                    if(endpoints[j].root.IsEqual(endpoint.root)&&endpoints[j].face.IsSame(endpoint.face))return {};
+                    if(endpoints[j].root.IsEqual(endpoint.root)&&endpoints[j].face.IsSame(endpoint.face))return refused(__LINE__);
                 Graphic3d_NameOfMaterial legacy;Quantity_NameOfColor colour;
                 if(label.IsNull()||(XCAFDoc_VisMaterialTool::GetShapeMaterial(label).IsNull()
                     &&!TryMaterialNameForLabel(label,legacy)&&!TryColorNameForLabel(label,colour)))sourceLabel=endpoint.root;
             }
             bool different=false;
             auto material=PrepareExactPBRMaterial(sourceLabel,patch,different);
-            if(material.IsNull())return {};
+            if(material.IsNull())return refused(__LINE__);
             // Per-face tangent-basis authoring is not supported by this writer.
-            if(!faces.empty()&&!material->PbrMaterial().NormalTexture.IsNull())return {};
+            if(!faces.empty()&&!material->PbrMaterial().NormalTexture.IsNull())return refused(__LINE__);
             if(!different)continue;
             std::size_t bytes=0;
             prepared->changed.push_back({label,material,PBRMaterialBytes(material,bytes),endpoint.root,endpoint.face});
@@ -23463,9 +24033,9 @@ std::shared_ptr<const OcctPBRColourPreparation> OcctDocument::PreparePBRColourPa
             exact.push_back(material);
         }
         std::vector<TDF_Label> reclaim;
-        if(!updates.empty()&&!CanSaveObjectPBRMaterials(updates,&reclaim,{},&exact,!faces.empty()))return {};
+        if(!updates.empty()&&!CanSaveObjectPBRMaterials(updates,&reclaim,{},&exact,!faces.empty()))return refused(__LINE__);
         for(const auto& label:reclaim)prepared->reclaim.insert(PBRLabelKey(label));
-        if(!PBRScalarStateMatches(prepared->source))return {};
+        if(!PBRScalarStateMatches(prepared->source))return refused(__LINE__);
         changed=!prepared->changed.empty();
         return prepared;
     }catch(...){changed=false;return {};}
@@ -23773,13 +24343,19 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     const std::vector<Handle(XCAFDoc_VisMaterial)>* exactMaterials,
     const bool virtualFaceEndpoints) const
 {
-    if(virtualFaceEndpoints&&!exactMaterials)return Standard_False;
-    if (!scalarMaterial.IsNull() && updates.size()!=1) return Standard_False;
+    const auto refused=[&](int line){
+#ifdef DEBUG
+        DebugRecordColourFailure("colour.cansave:"+std::to_string(line));
+#endif
+        (void)line;return Standard_False;
+    };
+    if(virtualFaceEndpoints&&!exactMaterials)return refused(__LINE__);
+    if (!scalarMaterial.IsNull() && updates.size()!=1) return refused(__LINE__);
     // Preserve the scalar singleton contract. Only the private Colour path
     // supplies a complete exact vector, never a partially overridden batch.
     if (exactMaterials && (!scalarMaterial.IsNull() || exactMaterials->size()!=updates.size()
         || std::any_of(exactMaterials->begin(), exactMaterials->end(),
-            [](const auto& material){return material.IsNull();}))) return Standard_False;
+            [](const auto& material){return material.IsNull();}))) return refused(__LINE__);
     const bool exact = exactMaterials || !scalarMaterial.IsNull();
     if (reclaimMaterialLabels != nullptr) {
         reclaimMaterialLabels->clear();
@@ -23790,12 +24366,12 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 kMaximumVisualMaterialDefinitions)
         || !XCAFDoc_DocumentTool::CheckVisMaterialTool(
             myOcafDoc->Main())) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     const Handle(XCAFDoc_VisMaterialTool) aTool =
         XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());
     if (aTool.IsNull()) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     const Standard_Size aMaximumDefinitions = std::min(
         myMaximumVisualMaterialDefinitions,
@@ -23806,11 +24382,11 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     // material bindings, including hidden objects and unchanged normal maps.
     // 64 bytes includes every admitted source field plus a float4 tangent.
     const auto shapeTool = XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
-    if (shapeTool.IsNull()) return Standard_False;
+    if (shapeTool.IsNull()) return refused(__LINE__);
     TDF_LabelSequence roots; shapeTool->GetFreeShapes(roots);
-    if (roots.Length() < 0 || roots.Length() > 50000) return Standard_False;
+    if (roots.Length() < 0 || roots.Length() > 50000) return refused(__LINE__);
     Standard_Size normalBytes = 0;
-    if (!Core3DValidateAuthoredFrameOwners(myOcafDoc, normalBytes)) return Standard_False;
+    if (!Core3DValidateAuthoredFrameOwners(myOcafDoc, normalBytes)) return refused(__LINE__);
     for (int index = 1; index <= roots.Length(); ++index) {
         const auto& root = roots.Value(index);
         const auto update = std::find_if(updates.begin(), updates.end(),
@@ -23822,7 +24398,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
         Standard_Size bytes = 0;
         const auto basis = Core3DNormalTextureBasisForLabel(myOcafDoc, root, &bytes);
         if (basis == 0 || (update == updates.end() && Core3DNormalTextureRecipeForLabel(root) != basis)
-            || !AddMultipliedWithinLimit(normalBytes, bytes, 1U, 64U * 1024U * 1024U)) return Standard_False;
+            || !AddMultipliedWithinLimit(normalBytes, bytes, 1U, 64U * 1024U * 1024U)) return refused(__LINE__);
     }
 
     struct ExistingDefinition {
@@ -23835,7 +24411,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     if (existingLabels.Length() < 0
         || existingLabels.Length()
             > kMaximumVisualMaterialDefinitions) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     std::vector<ExistingDefinition> existingDefinitions;
     TDF_LabelMap tableMaterialLabels;
@@ -23847,14 +24423,14 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
         const Handle(XCAFDoc_VisMaterial) aMaterial =
             XCAFDoc_VisMaterialTool::GetMaterial(aLabel);
         if (aLabel.IsNull() || aMaterial.IsNull()) {
-            return Standard_False;
+            return refused(__LINE__);
         }
         tableMaterialLabels.Add(aLabel);
         existingDefinitions.push_back({aLabel, aMaterial, false});
     }
     const Handle(TDF_Data)& documentData = myOcafDoc->GetData();
     if (documentData.IsNull()) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     const auto hasUnregisteredDirectMaterial =
         [&](const TDF_Label& label) {
@@ -23866,7 +24442,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                     || !tableMaterialLabels.Contains(label));
         };
     if (hasUnregisteredDirectMaterial(documentData->Root())) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     Standard_Size labelCount = 0;
     for (TDF_ChildIterator iterator(
@@ -23874,7 +24450,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
          iterator.More(); iterator.Next()) {
         if (++labelCount > kMaximumDocumentLabels
             || hasUnregisteredDirectMaterial(iterator.Value())) {
-            return Standard_False;
+            return refused(__LINE__);
         }
     }
 
@@ -23899,11 +24475,11 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     };
     for (const OcctPBRMaterialUpdate& update : updates) {
         if (update.label.IsNull()&&!virtualFaceEndpoints) {
-            return Standard_False;
+            return refused(__LINE__);
         }
         for (const ProjectedUpdate& projected : projectedUpdates) {
             if (!update.label.IsNull()&&projected.label.IsEqual(update.label)) {
-                return Standard_False;
+                return refused(__LINE__);
             }
         }
 
@@ -23916,7 +24492,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 : scalarMaterial.IsNull() ? CreatePersistedPBRMaterial(
                     update.material, aPreviousMaterial) : scalarMaterial);
         if (aCandidate.IsNull()) {
-            return Standard_False;
+            return refused(__LINE__);
         }
 
         Standard_Integer aTargetExisting = -1;
@@ -24005,13 +24581,13 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
     Standard_Size finalDefinitionCount =
         static_cast<Standard_Size>(newDefinitions.size());
     if (finalDefinitionCount > aMaximumDefinitions) {
-        return Standard_False;
+        return refused(__LINE__);
     }
     for (const ExistingDefinition& existing : existingDefinitions) {
         if (!existing.reclaim) {
             if (finalDefinitionCount
                 >= aMaximumDefinitions) {
-                return Standard_False;
+                return refused(__LINE__);
             }
             ++finalDefinitionCount;
         }
@@ -24031,7 +24607,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 aTextureBudget,
                 aMaximumSerializedBytes,
                 aMaximumDecodedBytes)) {
-            return Standard_False;
+            return refused(__LINE__);
         }
     }
     for (const Handle(XCAFDoc_VisMaterial)& material :
@@ -24041,7 +24617,7 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 aTextureBudget,
                 aMaximumSerializedBytes,
                 aMaximumDecodedBytes)) {
-            return Standard_False;
+            return refused(__LINE__);
         }
     }
     if (reclaimMaterialLabels != nullptr) {
@@ -26221,9 +26797,14 @@ Standard_Boolean OcctDocument::StageReplaceExactFreeLabel(
 #if DEBUG
             if (failed) std::fprintf(
                 stderr, "R179_REPLACE_EXACT predicate=%s failed=1\n", predicate);
-#else
-            (void)predicate;
 #endif
+            // Fix list A4: a refused Ramp names this check.
+            if (failed) {
+                try {
+                    core3d::variable_radius_fillet::owner::LastStageRefusal() =
+                        std::string("replace exact label: ") + predicate;
+                } catch (...) {}
+            }
             return failed;
         };
         OcctExactLabelReceipt current, source;
@@ -26334,6 +26915,10 @@ Standard_Boolean OcctDocument::StageReplaceExactFreeLabel(
             std::fprintf(stderr,
                 "R179_REPLACE_EXACT predicate=presentation.%s failed=1\n", field);
 #endif
+            try {
+                core3d::variable_radius_fillet::owner::LastStageRefusal() =
+                    "replace exact label: presentation";
+            } catch (...) {}
             receipt = {}; return Standard_False;
         }
         return Standard_True;
@@ -27699,6 +28284,13 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
     core3d::variable_radius_fillet::owner::Capture& capture) noexcept {
     namespace owner = core3d::variable_radius_fillet::owner;
     capture = {};
+    // Fix list A4 (29 Nov): name the check that says no, for the Ramp's words.
+    const auto refuse = [](const char* step) noexcept {
+        try {
+            if (owner::LastStageRefusal().empty())
+                owner::LastStageRefusal() = std::string("source stage: ") + step;
+        } catch (...) {}
+    };
     // The measured history companion follows the existing document-owned
     // treatment-history settlement contract exactly: the before/after sides
     // are captured around the real staging, a refused stage parks the pending
@@ -27721,10 +28313,18 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
         owner::UUID feature{};
         std::uint32_t topologyIndex = 0;
         std::vector<std::uint8_t> law, base;
-        if (![NSThread isMainThread] || !before.valid() || candidate.IsNull()
-            || myPendingTreatmentCompanion
-            || !owner::DecodeOwner(ownerBytes, feature, topologyIndex, law, base))
+        if (![NSThread isMainThread] || !before.valid() || candidate.IsNull()) {
+            refuse("not main thread, no capture or no candidate");
             return Standard_False;
+        }
+        if (myPendingTreatmentCompanion) {
+            refuse("another edit's history companion is still pending");
+            return Standard_False;
+        }
+        if (!owner::DecodeOwner(ownerBytes, feature, topologyIndex, law, base)) {
+            refuse("owner bytes do not decode");
+            return Standard_False;
+        }
         const auto stager = [&](const TDF_Label& label) -> Standard_Boolean {
             try {
                 const Handle(TDataStd_NamedData) properties =
@@ -27762,32 +28362,66 @@ Standard_Boolean OcctDocument::StageVariableRadiusFilletOwner(
         companion->ownerEntry = ownerEntry.ToCString();
         companion->undoDepthBefore = myOcafDoc->GetAvailableUndos();
         companion->ownerShapeBefore = before.current;
+        // Fix list A4 (CTO 29 Nov 16:20, choice a): a part drilled by the Hole
+        // tool carries its saved hole (the record behind the hole's size
+        // handle). The Ramp makes that hole a fixed size inside this same
+        // command, so the Ramp applies and ONE Undo gives back the resizable
+        // hole. Only a saved cut the face tools may bake (Bevel and Shell take
+        // the same rule) is admitted; any other recipe still refuses.
+        const bool bakeSavedCut = core3d::retained_solid::HasRecord(ownerLabel);
+        if (bakeSavedCut && !CanBakeSavedCutForFaceEdit(ownerLabel)) {
+            refuse("a saved cut that cannot be made a fixed size");
+            return fail();
+        }
+        companion->bakedSavedCut = bakeSavedCut;
         if (!CaptureNamedOwnerCompanionSide(myOcafDoc, ownerLabel,
                 companion->before, companion->sourceBytesBefore,
-                companion->syetBefore, companion->syetBytesBefore)
+                companion->syetBefore, companion->syetBytesBefore, bakeSavedCut)
             || !CaptureTreatmentTransientFlags(
-                before.current, companion->flagsBefore))
+                before.current, companion->flagsBefore)) {
+            refuse("capturing the part's history before");
             return fail();
+        }
         beforeCaptured = true;
+        OcctExactLabelReceipt source = before.exact;
+        if (bakeSavedCut) {
+            OcctExactLabelReceipt unchanged;
+            if (!ExactLeaseOwns(myOcafDoc, lease)
+                || !ReadExactFreeLabel(before.exact, unchanged)
+                || !PrepareBooleanResultForFaceEdit(ownerLabel)
+                || core3d::retained_solid::HasRecord(ownerLabel)
+                || !XCAFDoc_ShapeTool::GetShape(ownerLabel).IsEqual(before.current)
+                || !CaptureExactFreeLabel(ownerLabel, source)) {
+                refuse("making the saved hole a fixed size");
+                return fail();
+            }
+        }
         OcctPreparedLabelClone clone;
-        clone.source = before.exact;
+        clone.source = source;
         clone.detachedShape = candidate;
         clone.representation =
-            before.exact.visibility.object.object.resolvedRepresentation;
+            source.visibility.object.object.resolvedRepresentation;
         OcctExactLabelReceipt staged;
-        if (!StageReplaceExactFreeLabel(lease, before.exact, clone, staged, stager)
-            || !CaptureVariableRadiusFilletOwner(ownerLabel, capture)
-            || !capture.present || capture.ownerBytes != ownerBytes)
+        if (!StageReplaceExactFreeLabel(lease, source, clone, staged, stager)) {
+            refuse("replacing the part's shape");
             return fail();
+        }
+        if (!CaptureVariableRadiusFilletOwner(ownerLabel, capture)
+            || !capture.present || capture.ownerBytes != ownerBytes) {
+            refuse("reading the new Ramp owner back");
+            return fail();
+        }
         companion->ownerShapeAfter = candidate;
         if (!CaptureNamedOwnerCompanionSide(myOcafDoc, ownerLabel,
                 companion->after, companion->sourceBytesAfter,
-                companion->syetAfter, companion->syetBytesAfter))
+                companion->syetAfter, companion->syetBytesAfter)) {
+            refuse("capturing the part's history after");
             return fail();
+        }
         companion->afterCaptured = true;
         myPendingTreatmentCompanion = std::move(companion);
         return Standard_True;
-    } catch (...) { return fail(); }
+    } catch (...) { refuse("exception"); return fail(); }
 }
 
 Standard_Boolean OcctDocument::ReadVariableRadiusFilletOwner(
@@ -32004,7 +32638,7 @@ Standard_Boolean OcctDocument::SettleTreatmentHistoryCompanionOnPrior() noexcept
         bool syetNow = false;
         if (!(companion.namedOwnerCarrier
                 ? CaptureNamedOwnerCompanionSide(myOcafDoc, companion.ownerLabel,
-                    now, sourceNow, syetNow, syetBytesNow)
+                    now, sourceNow, syetNow, syetBytesNow, companion.bakedSavedCut)
                 : CaptureTreatmentCompanionSide(myOcafDoc, companion.ownerLabel,
                     now, sourceNow, syetNow, syetBytesNow))
             || !SameTreatmentNamingSet(companion.before, now, false)
@@ -32467,7 +33101,7 @@ Standard_Boolean OcctDocument::ApplyTreatmentHistoryAfterHistoryChange(
         bool syetNow = false;
         if (!(companion->namedOwnerCarrier
                 ? CaptureNamedOwnerCompanionSide(myOcafDoc, companion->ownerLabel,
-                    now, sourceNow, syetNow, syetBytesNow)
+                    now, sourceNow, syetNow, syetBytesNow, companion->bakedSavedCut)
                 : CaptureTreatmentCompanionSide(myOcafDoc, companion->ownerLabel,
                     now, sourceNow, syetNow, syetBytesNow))
             || !SameTreatmentNamingSet(side, now, false)

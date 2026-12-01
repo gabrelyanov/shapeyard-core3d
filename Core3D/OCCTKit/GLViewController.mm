@@ -1513,6 +1513,13 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     CGFloat _selectedSurfaceWidthPixels;
     CGFloat _selectedFaceWashOpacity;
     BOOL _selectedSurfaceAppearanceDirty;
+    // Clean view (CTO 29 Nov 16:20): a view state only, never part of the document.
+    BOOL _cleanViewRequested;   // the View menu switch
+    BOOL _cleanViewLook;        // the look applied now (the switch, in Object mode with no tool open)
+    BOOL _cleanViewSavedBackground;
+    Quantity_Color _cleanViewBackgroundTop;
+    Quantity_Color _cleanViewBackgroundBottom;
+    Aspect_GradientFillMethod _cleanViewBackgroundMethod;
     BOOL _debugForceSelectionOutlineFallback;
     BOOL _selectedSurfaceWasFace;
     Handle(Graphic3d_Structure) _selectedFaceWash;
@@ -1903,6 +1910,18 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 #if DEBUG
         const auto timingDrawStart = std::chrono::steady_clock::now();
 #endif
+        // A picture of the model (saveSnapshot) shows the grid and the axis lines again when it is
+        // done; in Clean view they are taken away again before the next frame.
+        // A tool that needs the grid or the edges (Bevel, Measure, Shell, Extrude: Face or Edge mode; Join,
+        // Cut, Mirror, In a row, In a circle: their handles) gets the normal look while it is open.
+        if (_cleanViewRequested || _cleanViewLook) {
+            const BOOL wanted = _cleanViewRequested && [self cleanViewAllowedNow];
+            if (wanted != _cleanViewLook
+                || (_cleanViewLook && _viewer->V3dViewer()->IsGridActive())) {
+                _cleanViewLook = wanted;
+                try { [self applyCleanViewLook]; } catch (...) {}
+            }
+        }
         // Appearance is optional presentation work. An allocation/OCCT style
         // failure must never suppress the model's normal native frame.
         try { [self updateCommittedBoundaries]; } catch (...) {
@@ -2138,6 +2157,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     try {
         for (const auto& item : scene->instances) {
             if (!item.visible) continue;
+            // Clean view: only the selected parts keep their black edge lines (selection changes mark
+            // these lines dirty in checkSelections, so a tap redraws them at once).
+            if (_cleanViewLook && !item.selected) continue;
             const auto& mesh = scene->meshes.at(item.meshIndex);
             if (item.primitiveBindings.size() != mesh.primitives.size()) {
                 throw std::runtime_error("Native boundary primitive bindings");
@@ -4338,6 +4360,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         case BevelFailureKind::SmoothEdge:
             result.kind = Core3DRoundFailureKindSmoothEdge;
             break;
+        case BevelFailureKind::NoSizeFits:
+            result.kind = Core3DRoundFailureKindNoSizeFits;
+            break;
     }
     return result;
 }
@@ -5228,6 +5253,83 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 - (NSInteger)numberOfDisplayedShapes {
     return _viewer->getShapeInteractor()->getNumberOfDisplayedShapes();
 }
+
+// =======================================================================
+// Clean view (CTO 29 Nov 16:20): no grid, no axis lines (the trihedron), one plain neutral mid-grey
+// background, and no black edge lines on unselected parts (updateCommittedBoundaries). A view state
+// only: nothing here touches the document, Undo or an export. The app sets the switch; each frame
+// (Draw) applies the look only in Object mode with no tool handles open (cleanViewAllowedNow).
+// =======================================================================
+- (void)setCleanViewLook:(BOOL)clean {
+    if (![NSThread isMainThread] || _isPreviewMode) return;
+    if (_cleanViewRequested == clean) return;
+    _cleanViewRequested = clean;
+    // The next frame applies or removes the look (Draw); ask for that frame now.
+    if (_didSetupViewer) [self requestRender];
+}
+
+- (BOOL)isCleanViewLook {
+    return _cleanViewRequested;
+}
+
+- (BOOL)cleanViewAllowedNow {
+    if (_viewer == nullptr || _isPreviewMode) return NO;
+    const auto shapeInteractor = _viewer->getShapeInteractor();
+    if (shapeInteractor && shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape) return NO;
+    switch ([self getGizmoType]) {
+        case PrimitiveGizmoTypeNone:
+        case PrimitiveGizmoTypeMoveRotate:
+        case PrimitiveGizmoTypeScale:
+        case PrimitiveGizmoTypeMaterial:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+- (void)applyCleanViewLook {
+    if (_viewer == nullptr) return;
+    const Handle(V3d_View)& view = _viewer->ActiveView();
+    if (view.IsNull()) return;
+    if (_cleanViewLook) {
+        if (!_cleanViewSavedBackground) {
+            view->GradientBackgroundColors(_cleanViewBackgroundTop, _cleanViewBackgroundBottom);
+            _cleanViewBackgroundMethod = view->GradientBackground().BgGradientFillMethod();
+            _cleanViewSavedBackground = YES;
+        }
+        // Neutral mid-grey shown as 153 of 255 (#999999), the CTO's value (29 Nov 21:50): on 120 the app's
+        // default grey parts sat too close to the background; on 153 dark iron, the default grey, brass and
+        // white enamel all keep their edge against it. This view's framebuffer takes OCCT's colour values as
+        // they are (run editor-20261129-164120-83792: sRGB 0.47 was shown as 48), so the value is plain RGB 0.60.
+        const Quantity_Color grey(0.60, 0.60, 0.60, Quantity_TOC_RGB);
+        view->SetBgGradientColors(grey, grey, Aspect_GradientFillMethod_None, Standard_False);
+        view->SetBackgroundColor(grey);
+        view->TriedronErase();
+        _viewer->showGrid(false);
+    } else {
+        if (_cleanViewSavedBackground) {
+            view->SetBgGradientColors(_cleanViewBackgroundTop, _cleanViewBackgroundBottom,
+                                      _cleanViewBackgroundMethod, Standard_False);
+            _cleanViewSavedBackground = NO;
+        }
+        view->TriedronDisplay(Aspect_TOTP_LEFT_LOWER, Quantity_NOC_WHITE, 0.20, V3d_ZBUFFER);
+        _viewer->applyTriedronLift();
+        _viewer->showGrid(true);
+    }
+    _committedBoundariesDirty = YES;
+    [self requestRender];
+}
+
+#ifdef DEBUG
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState {
+    if (_viewer == nullptr) return @{};
+    const BOOL grid = _viewer->V3dViewer()->IsGridActive() ? YES : NO;
+    return @{@"cleanon": @(_cleanViewLook ? 1 : 0),
+             @"grid": @(grid ? 1 : 0),
+             @"triad": @(_cleanViewLook ? 0 : 1),
+             @"outlines": @(_committedBoundaries.size())};
+}
+#endif
 
 #ifdef DEBUG
 - (void)debugSetDuplicateCommitMode:(NSInteger)mode {
@@ -6707,6 +6809,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         @"candidateSubshapeCount": @(state.candidateSubshapeCount),
         @"candidateSolidCount": @(state.candidateSolidCount),
         @"lastFailureStage": @(state.lastFailureStage),
+        @"lastApplyFailureStage": @(state.lastApplyFailureStage),
         @"lastFeatureStatus": @(state.lastFeatureStatus),
         @"lastCandidateShapeType": @(state.lastCandidateShapeType),
         @"rawDirectChildCount": @(state.rawDirectChildCount),
@@ -7392,6 +7495,10 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
                 shape->Shape(), rootCustomAspects);
         Standard_Integer customMaterialOverrideCount = 0;
         Standard_Integer customColorOverrideCount = 0;
+        // R16F-2: a face look is DRAWN only while its key is a sub-shape of the shape the
+        // presentation holds now. An in-place SetShape (Scale repair) keeps the old faces'
+        // looks in the map: they count above but are drawn nowhere.
+        Standard_Integer customColorDrawnCount = 0;
         Standard_Integer customTextureMapOnCount = 0;
         Standard_Integer customDataMapShaderCount = 0;
         Standard_Integer customNonDefaultAlphaCount = 0;
@@ -7399,6 +7506,10 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         // Live primitives and reloaded XCAF presentations both support face
         // drawers. Inspect the shared base instead of hiding live overrides.
         const auto coloredShape = Handle(AIS_ColoredShape)::DownCast(shape);
+        TopTools_IndexedMapOfShape drawnSubShapes;
+        if (!coloredShape.IsNull() && !coloredShape->Shape().IsNull()) {
+            TopExp::MapShapes(coloredShape->Shape(), drawnSubShapes);
+        }
         if (!coloredShape.IsNull()) {
             for (AIS_DataMapOfShapeDrawer::Iterator anOverride(
                      coloredShape->CustomAspectsMap());
@@ -7410,6 +7521,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
                 }
                 if (!drawer.IsNull() && drawer->HasOwnColor()) {
                     ++customColorOverrideCount;
+                    if (drawnSubShapes.Contains(anOverride.Key())) {
+                        ++customColorDrawnCount;
+                    }
                 }
                 if (!drawer.IsNull() && drawer->HasOwnShadingAspect()
                     && !drawer->ShadingAspect().IsNull()
@@ -7565,6 +7679,8 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
                 customMaterialOverrideCount),
             @"customColorOverrideCount": @(
                 customColorOverrideCount),
+            @"customColorDrawnCount": @(customColorDrawnCount),
+            @"isDocumentPresentation": @(!cafShape.IsNull()),
             @"customTextureMapOnCount": @(
                 customTextureMapOnCount),
             @"hasAppDataMapShader": @(hasAppDataMapShader),
@@ -7680,6 +7796,30 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     }
 #endif
     return written.empty() ? 0 : 1;
+}
+
+- (NSData *)core3d_committedDocumentDataNow
+{
+    if (![NSThread isMainThread] || _viewer == nullptr || _isPreviewMode
+        || _queuedAssetOwner != nil) return nil;
+    NSString *name = [NSString stringWithFormat:@"%@.now.tmp", NSUUID.UUID.UUIDString];
+    NSURL *baseURL = [[NSFileManager.defaultManager temporaryDirectory] URLByAppendingPathComponent:name];
+    const std::string fn = baseURL.path.UTF8String;
+    BOOL inconclusive = NO;
+    const std::string written = [self core3d_writeCheckedDocumentAt:fn inconclusive:&inconclusive];
+    NSData *data = nil;
+    if (!written.empty()) {
+        data = [NSData dataWithContentsOfFile:[NSString stringForStdString:written]
+                                      options:kNilOptions error:nil];
+    }
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    [fileManager removeItemAtURL:baseURL error:nil];
+    [fileManager removeItemAtPath:[baseURL.path stringByAppendingString:@".cbf"] error:nil];
+    [fileManager removeItemAtPath:[baseURL.path stringByAppendingString:@".xbf"] error:nil];
+    if (!written.empty()) {
+        [fileManager removeItemAtPath:[NSString stringForStdString:written] error:nil];
+    }
+    return HasCbfMagic(data) ? data : nil;
 }
 
 + (void)debugSetForcedSaveProbeFailures:(NSInteger)count

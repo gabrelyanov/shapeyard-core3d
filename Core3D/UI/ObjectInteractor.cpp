@@ -4487,44 +4487,66 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 }
 
     bool ObjectInteractor::captureOrdinaryVisibilityAuthority(OrdinaryVisibilityLedger& ledger) const noexcept {
+#ifdef DEBUG
+        // Fix list A9 ("Group unavailable" at host-admit): which check refused. Debug builds only.
+        _debugLastVisibilityAuthorityRefusal = "";
+        _debugLastVisibilityAuthorityRecord = -1;
+        const auto why = [&](const char* reason, int record) {
+            _debugLastVisibilityAuthorityRefusal = reason; _debugLastVisibilityAuthorityRecord = record;
+        };
+#else
+        const auto why = [](const char*, int) {};
+#endif
         try {
-            if (ledger.records.empty() || ledger.records.size() > 1024
-                || !captureOrdinaryNameAuthority(ledger.authority)) { return false; }
+            if (ledger.records.empty() || ledger.records.size() > 1024) { why("records-count", -1); return false; }
+            if (!captureOrdinaryNameAuthority(ledger.authority)) { why("name-authority", -1); return false; }
             ledger.selectedObjects.clear();
+            int selectedIndex = 0;
             for (const auto& selected : ledger.authority.selectedPresentations) {
                 OcctObjectNameState state;
-                if (!myDoc->CaptureObjectNameStateForLabel(myDoc->ShapeLabel(selected.presentation), state)
-                    || !myDoc->IsPresentationEditable(selected.presentation)
-                    || !selected.shape.IsEqual(state.object.shape)) { return false; }
-                for (int row = 1; row <= 3; ++row) {
-                    for (int column = 1; column <= 4; ++column) {
-                        if (selected.transform.Value(row, column) != state.object.transform.Value(row, column)) { return false; }
-                    }
+                if (!myDoc->CaptureObjectNameStateForLabel(myDoc->ShapeLabel(selected.presentation), state)) {
+                    why("selected-name-capture", selectedIndex); return false;
+                }
+                if (!myDoc->IsPresentationEditable(selected.presentation)) { why("selected-not-editable", selectedIndex); return false; }
+                if (!selected.shape.IsEqual(state.object.shape)) { why("selected-shape-differs", selectedIndex); return false; }
+                // Fix list A9: same tolerance as the member check below. After In a circle (rotated copies), Undo and
+                // Redo, a selected copy's drawn placement and its saved placement differ by rounding only, and the
+                // exact comparison refused Hide group with "Group unavailable".
+                if (TransformDiffers(selected.transform, state.object.transform)) {
+                    why("selected-transform-differs", selectedIndex); return false;
                 }
                 ledger.selectedObjects.push_back(state);
+                ++selectedIndex;
             }
             AIS_ListOfInteractive displayed;
             myContext->DisplayedObjects(AIS_KOI_Shape, -1, displayed);
-            if (displayed.Extent() > 50000) { return false; }
+            if (displayed.Extent() > 50000) { why("too-many-displayed", -1); return false; }
             ledger.targetPresentations.clear();
+            int recordIndex = 0;
             for (const auto& record : ledger.records) {
                 Handle(AIS_Shape) found;
                 for (AIS_ListIteratorOfListOfInteractive it(displayed); it.More(); it.Next()) {
                     const auto presentation = Handle(AIS_Shape)::DownCast(it.Value());
                     if (presentation.IsNull()
                         || !myDoc->ShapeLabel(presentation).IsEqual(record.previous.object.object.label)) { continue; }
-                    if (!found.IsNull() || !myDoc->IsPresentationEditable(presentation)
-                        || !presentation->Shape().IsEqual(record.previous.object.object.shape)
-                        || TransformDiffers(presentation->LocalTransformation(), record.previous.object.object.transform)) {
-                        return false;
+                    if (!found.IsNull()) { why("target-drawn-twice", recordIndex); return false; }
+                    if (!myDoc->IsPresentationEditable(presentation)) { why("target-not-editable", recordIndex); return false; }
+                    if (!presentation->Shape().IsEqual(record.previous.object.object.shape)) {
+                        why("target-shape-differs", recordIndex); return false;
+                    }
+                    if (TransformDiffers(presentation->LocalTransformation(), record.previous.object.object.transform)) {
+                        why("target-transform-differs", recordIndex); return false;
                     }
                     found = presentation;
                 }
-                if (record.previous.IsEffectivelyVisible() != !found.IsNull()) { return false; }
+                if (record.previous.IsEffectivelyVisible() != !found.IsNull()) {
+                    why(found.IsNull() ? "target-visible-not-drawn" : "target-hidden-but-drawn", recordIndex); return false;
+                }
                 ledger.targetPresentations.push_back(found);
+                ++recordIndex;
             }
             return true;
-        } catch (...) { return false; }
+        } catch (...) { why("exception", -1); return false; }
     }
 
     bool ObjectInteractor::repairOrdinaryVisibilityPresentation(
@@ -8131,6 +8153,8 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 			}
 #endif
 			_pendingMirrorResults.reserve(_trialMirrorObjects.size());
+			// Round 12 row 5: names already given to copies in this Mirror.
+			std::vector<TCollection_ExtendedString> aReservedCopyNames;
 			for (std::size_t anIndex = 0;
 				 anIndex < _trialMirrorObjects.size(); ++anIndex) {
 				const Handle(AIS_Shape)& aShape =
@@ -8275,7 +8299,14 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                     throw Standard_Failure("Injected invalid mirror enclosure unexpectedly read back");
                 }
 #endif
-                if (aSource.profileOwner.namePresent) TDataStd_Name::Set(aLabel, aSource.profileOwner.name);
+                // Round 12 row 5: a mirrored copy of a named part takes the next free
+                // number, as Duplicate and the arrays do (F11): "Box 1" -> "Box 2".
+                TCollection_ExtendedString aCopyName;
+                if (aSource.profileOwner.namePresent) {
+                    aCopyName = myDoc->NextFreeCopyName(aSource.profileOwner.name, aReservedCopyNames);
+                    aReservedCopyNames.push_back(aCopyName);
+                    TDataStd_Name::Set(aLabel, aCopyName);
+                }
                 else aLabel.ForgetAttribute(TDataStd_Name::GetID());
                 if (!pattern_recipe_clone::Stage(aDocument, aSource.sweepLoft,
                         aLabel, aSource.entityIdentifier,
@@ -8288,7 +8319,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                     || !aPending.expectedProfileOwner.object.enclosure.IsEqual(candidateEnclosure)
                     || aPending.expectedProfileOwner.namePresent != aSource.profileOwner.namePresent
                     || (aSource.profileOwner.namePresent
-                        && !aPending.expectedProfileOwner.name.IsEqual(aSource.profileOwner.name))) return retainRetryableOrUnknown();
+                        && !aPending.expectedProfileOwner.name.IsEqual(aCopyName))) return retainRetryableOrUnknown();
                 aPending.expectedProfileCurrent = candidateProfile.IsCurrent(aDocument, aLabel);
                 if (aPending.expectedProfileCurrent != aSource.profileCurrent) return retainRetryableOrUnknown();
                 aPending.expectedEnclosureCurrent = candidateEnclosure.IsCurrent(aDocument, aLabel);

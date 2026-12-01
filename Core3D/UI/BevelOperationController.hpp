@@ -48,6 +48,11 @@ enum class BevelFailureKind : std::uint8_t {
     //! R9-C3 (CTO 22 Nov 18:47): a picked edge where two faces already meet
     //! smoothly (the side of a round): no Bevel can be made there.
     SmoothEdge,
+    //! Boolean's request of 28 Nov (CTO 28 Nov 10:07, "a refusal must say the
+    //! truth"): the amount reaches the far border of a face beside the edges
+    //! and the same edges are refused even at the smallest size the HintLine
+    //! names (0.1 mm), so no smaller value helps.
+    NoSizeFits,
 };
 
 struct BevelFailureObservation {
@@ -150,7 +155,7 @@ public:
     //! variable SHAPEYARD_BEVEL_MAX_EDGES (1...1024) to measure what a larger
     //! limit costs (CTO 22 Nov 18:47). A user's build always takes kMaxSelectedEdges.
     static Standard_Size MaxSelectedEdges() noexcept;
-    static constexpr Standard_Size kMaxSourceTopologyNodes = 1'024;
+    static constexpr Standard_Size kMaxSourceTopologyNodes = 2'048;
     static constexpr Standard_Size kMaxCaptureTopologyNodes = 8'192;
     static constexpr Standard_Size kMaxStyledSubshapeLabels = 1'024;
     static constexpr Standard_Size kMaxResultTopologyNodes = 32'768;
@@ -247,6 +252,12 @@ private:
         Standard_Boolean bakesSavedCut = Standard_False;
         // R9-C3 Ramp (A): the part carries an editable Ramp; Apply bakes it.
         Standard_Boolean bakesRamp = Standard_False;
+        // Spin Bevel (CTO 1 Dec 07:00): a part made with Spin, bevelled as its
+        // solid; its Spin record stays, not current after the Apply.
+        Standard_Boolean bevelsSpunSolid = Standard_False;
+        // Its Spin record was current at begin (CTO 1 Dec 10:50: a second Bevel or a
+        // stretch begins with a record that is already not current).
+        Standard_Boolean spinWasCurrent = Standard_False;
         //! True when any face of the part carries its own look (a painted
         //! face, or a Join of parts that look different). A flat Bevel then
         //! never merges flat seams: the merge would give a two-look side one

@@ -7,6 +7,7 @@
 #include "CheckedBitsGuard.hxx"
 #include "../OCCTKit/FilletFailureClassifier.hxx"
 #include "../OCCTKit/FilletReachGuard.hxx"
+#include "../OCCTKit/ProfilePersistence.hxx"
 #include "PlaneFrameSettle.hpp"
 
 #include <AIS_ColoredShape.hxx>
@@ -59,6 +60,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <condition_variable>
 #include <iomanip>
@@ -1274,6 +1276,24 @@ BevelFailureKind ClassifyFailedPlainBevel(
     }
 }
 
+//! Boolean 28 Nov (CTO 10:07): the size a "no size fits" check tries after
+//! the reach guard refused theDistance: the smallest size the HintLine names
+//! (theNamedSizeStep, 0.1 mm in stored units), or half of theDistance when the
+//! person typed that step or less. 0 (no check) when the step is unknown.
+Standard_Real SmallestNamedBevelProbe(
+    const Standard_Real theDistance,
+    const Standard_Real theNamedSizeStep) noexcept
+{
+    if (!std::isfinite(theDistance) || !std::isfinite(theNamedSizeStep)
+        || !(theNamedSizeStep > Precision::Confusion())
+        || !(theDistance > Precision::Confusion())) {
+        return 0.0;
+    }
+    const Standard_Real aProbe = theNamedSizeStep < theDistance
+        ? theNamedSizeStep : 0.5 * theDistance;
+    return aProbe > Precision::Confusion() ? aProbe : 0.0;
+}
+
 BevelFailureKind ClassifyFailedPlainChamfer(
     const BevelPreviewWorkerSource& theSource,
     const Standard_Real theDistance,
@@ -1672,6 +1692,9 @@ private:
             return aResult;
         }
 
+#if DEBUG
+        const auto aRequestStart = std::chrono::steady_clock::now();
+#endif
         try {
             OCC_CATCH_SIGNALS
             Handle(BevelCancellationIndicator) aProgress =
@@ -1724,6 +1747,93 @@ private:
                 // guard (PlainBevelBuildsAt).
                 if (fillet_reach::ReachesFarBorder(
                         aSource.shape, aSource.edges, aDistance, isChamfer)) {
+                    // Boolean 28 Nov (CTO 10:07): say when NO size fits. The
+                    // same edges are tried once at the smallest size the
+                    // HintLine names (0.1 mm, or half the amount when that is
+                    // smaller); refused there too (by this guard, or by the
+                    // builder on a plain part) = no size fits, so the screen
+                    // never says "Try a smaller value" for it. A typed 100 mm
+                    // on a box, where 3 mm works, stays "too large".
+                    const Standard_Real aSmallest =
+                        SmallestNamedBevelProbe(aDistance,
+                            theRequest.namedSizeStep);
+                    if (aSmallest > 0.0) {
+                        const Standard_Boolean aSmallestReaches =
+                            fillet_reach::ReachesFarBorder(aSource.shape,
+                                aSource.edges, aSmallest, isChamfer);
+                        Standard_Boolean aSmallestRefused = aSmallestReaches
+                            || (!aSource.retainedInput
+                                && !PlainBevelBuildsAt(aSource, aSmallest,
+                                    isChamfer, theRequest.cancellation,
+                                    aNodesBefore, aSolidsBefore,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids));
+                        // Fix list A1, lid 4a (CTO 30 Nov 22:08): a size on
+                        // the HintLine's tenth grid can land exactly where an
+                        // earlier round of a tenth size meets a face, or on a
+                        // seam, and the kernel cannot start a round there (the
+                        // 50 mm lid rounded 0.8 with a 0.6 mm inset: 0.05 and
+                        // 0.1 fail, 0.19 builds). So when the KERNEL (not this
+                        // guard) refused the smallest size, the same edges are
+                        // tried once more just off that grid, at 1.9 steps
+                        // (0.19 mm), when that is still below the typed amount
+                        // and inside the guard. It builds = a smaller value
+                        // does fit: "too large", never "no size fits". One
+                        // more kernel build, only on this refusal.
+#if DEBUG
+                        const auto anOffGridStart =
+                            std::chrono::steady_clock::now();
+                        int anOffGridTried = 0;
+#endif
+                        if (aSmallestRefused && !aSmallestReaches
+                            && !aSource.retainedInput && !wasCancelled()) {
+                            const Standard_Real anOffGrid =
+                                1.9 * theRequest.namedSizeStep;
+                            if (std::isfinite(anOffGrid)
+                                && anOffGrid > aSmallest
+                                && anOffGrid < aDistance
+                                    - Precision::Confusion()
+                                && !fillet_reach::ReachesFarBorder(
+                                    aSource.shape, aSource.edges, anOffGrid,
+                                    isChamfer)
+#if DEBUG
+                                && (++anOffGridTried > 0)
+#endif
+                                && PlainBevelBuildsAt(aSource, anOffGrid,
+                                    isChamfer, theRequest.cancellation,
+                                    aNodesBefore, aSolidsBefore,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids)) {
+                                aSmallestRefused = Standard_False;
+                            }
+                        }
+#if DEBUG
+                        std::fprintf(stderr,
+                            "A1LID06 smallest=%g reach=%d offgrid=%d "
+                            "refused=%d offgrid_ms=%lld request_ms=%lld\n",
+                            aSmallest, aSmallestReaches ? 1 : 0,
+                            anOffGridTried, aSmallestRefused ? 1 : 0,
+                            static_cast<long long>(std::chrono::duration_cast<
+                                std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now()
+                                    - anOffGridStart).count()),
+                            static_cast<long long>(std::chrono::duration_cast<
+                                std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now()
+                                    - aRequestStart).count()));
+#endif
+                        if (wasCancelled()) {
+                            aResult.outcome =
+                                BevelPreviewWorkerOutcome::Cancelled;
+                            aResult.failureKind = BevelFailureKind::None;
+                            aResult.results.clear();
+                            return aResult;
+                        }
+                        if (aSmallestRefused) {
+                            aResult.failureKind = BevelFailureKind::NoSizeFits;
+                            return aResult;
+                        }
+                    }
                     if (!aSource.retainedInput && !isChamfer
                         && theRequest.sources.size() == 1) {
                         ClassifyFailedPlainBevel(
@@ -1761,7 +1871,21 @@ private:
                     for (const TopoDS_Edge& anEdge : aChamferInput.edges) {
                         aBuilder.Add(aDistance, anEdge);
                     }
+#if DEBUG
+                    // Fix list A1 (29 Nov): how long the flat build and the
+                    // size search after a refusal take, for the joint check.
+                    const auto aBuildStart = std::chrono::steady_clock::now();
+#endif
                     aBuilder.Build(aProgress->Start());
+#if DEBUG
+                    std::fprintf(stderr,
+                        "BEVELTIME flat build distance=%g edges=%zu done=%d ms=%lld\n",
+                        aDistance, aChamferInput.edges.size(),
+                        aBuilder.IsDone() ? 1 : 0,
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                     if (!aBuilder.IsDone()) {
                         // P1 (Fable engine review 6): no value works when the
                         // seam could not be merged on a painted part; say so.
@@ -1788,6 +1912,12 @@ private:
                             aCandidate, aChamferInput.seamsToRestore,
                             theRequest.cancellation);
                     }
+#if DEBUG
+                    std::fprintf(stderr, "BEVELTIME %s ms=%lld\n", "flat seams restored",
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                     // A slanted face's plane frame can flip between two
                     // last-digit versions on every save, so the part never
                     // reads back as written. Settle it here (a last-bit nudge
@@ -1796,6 +1926,12 @@ private:
                     if (!aCandidate.IsNull()) {
                         (void)plane_frames::SettlePlaneFramesForFile(aCandidate);
                     }
+#if DEBUG
+                    std::fprintf(stderr, "BEVELTIME %s ms=%lld\n", "plane frames settled",
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - aBuildStart).count()));
+#endif
                 } else {
                     BRepFilletAPI_MakeFillet aBuilder(aSource.shape);
                     for (const TopoDS_Edge& anEdge : aSource.edges) {
@@ -1840,20 +1976,65 @@ private:
                     aResult.results.clear();
                     return aResult;
                 }
-                if (aCandidate.IsNull()
-                    || aCandidate.IsSame(aSource.shape)
-                    || !IsValidSolidResult(
+#if DEBUG
+                const auto aCheckStart = std::chrono::steady_clock::now();
+                const auto aCheckMs = [&]() {
+                    return static_cast<long long>(std::chrono::duration_cast<
+                        std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - aCheckStart).count());
+                };
+#endif
+                const bool aValidResult = !aCandidate.IsNull()
+                    && !aCandidate.IsSame(aSource.shape)
+                    && IsValidSolidResult(
                         aCandidate,
                         theRequest.maximumResultTopologyNodes,
                         theRequest.maximumResultSolids,
                         anAggregateResultTopologyNodes,
-                        anAggregateResultSolids)) {
+                        anAggregateResultSolids);
+#if DEBUG
+                std::fprintf(stderr, "BEVELTIME validity valid=%d ms=%lld\n",
+                    aValidResult ? 1 : 0, aCheckMs());
+#endif
+                if (!aValidResult) {
                     // A plain chamfer may "build" a broken solid when the
                     // distance runs past a neighbouring edge (phone stand:
                     // Bevel 2 on a 2 mm Push-pull step).
                     if (!aSource.retainedInput
                         && !aCandidate.IsNull()
                         && !aCandidate.IsSame(aSource.shape)) {
+                        // Fix list A1 (29 Nov): a broken result at or below
+                        // the smallest size the HintLine names (0.1 mm) is
+                        // tried once at half the amount; broken there too =
+                        // no size fits, without the size search (on boolean's
+                        // joint that search outlived 40 s and held up every
+                        // Bevel after it).
+                        const Standard_Real aStep = theRequest.namedSizeStep;
+                        if (std::isfinite(aStep)
+                            && aStep > Precision::Confusion()
+                            && aDistance <= aStep + Precision::Confusion()) {
+                            const Standard_Real aHalf =
+                                SmallestNamedBevelProbe(aDistance, aStep);
+                            const Standard_Boolean aHalfRefused =
+                                !(aHalf > 0.0)
+                                || !PlainBevelBuildsAt(aSource, aHalf,
+                                    isChamfer, theRequest.cancellation,
+                                    aNodesBefore, aSolidsBefore,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids);
+                            if (wasCancelled()) {
+                                aResult.outcome =
+                                    BevelPreviewWorkerOutcome::Cancelled;
+                                aResult.failureKind = BevelFailureKind::None;
+                                aResult.results.clear();
+                                return aResult;
+                            }
+                            if (aHalfRefused) {
+                                aResult.failureKind =
+                                    BevelFailureKind::NoSizeFits;
+                                return aResult;
+                            }
+                        }
                         aResult.failureKind = ClassifyFailedPlainBevel(
                             aSource, aDistance, isChamfer,
                             theRequest.cancellation,
@@ -1864,6 +2045,11 @@ private:
                                 ? &aResult.largestFittingValue
                                 : nullptr,
                             theRequest.namedSizeStep);
+#if DEBUG
+                        std::fprintf(stderr,
+                            "BEVELTIME size search kind=%d ms=%lld\n",
+                            static_cast<int>(aResult.failureKind), aCheckMs());
+#endif
                     }
                     return aResult;
                 }
@@ -2200,16 +2386,29 @@ Standard_Boolean BevelOperationController::tryPrepareSources(
                 && !bakesBooleanResult
                 && coverage == OcctRetainedRecipeCoverage::PresentOutsideP4Coverage
                 && myDoc->CanBakeRecordForFaceEdit(aSelection.documentLabel);
+            // Spin Bevel (CTO 1 Dec 07:00): a part made with Spin is bevelled as the
+            // solid it is; the Apply replaces its shape and its Spin record stays,
+            // not current (Edit spin says it was changed after it was spun).
+            // Also when that record is already not current (CTO 1 Dec 10:50).
+            Standard_Boolean spinWasCurrent = Standard_False;
+            const Standard_Boolean bevelsSpunSolid = !hasRetainedCapture
+                && !bakesBooleanResult && !bakesSavedCut
+                && (coverage == OcctRetainedRecipeCoverage::CurrentProfile
+                    || coverage == OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)
+                && myDoc->IsSpunProfileForPlainBevel(aSelection.documentLabel, spinWasCurrent);
             if ((hasRetainedCapture
                     && (!RetainedBevelCoverageMatches(
                             coverage, aSelection.retainedCapture)
                         || theSelection.size() != 1
                         || !myRetainedAdapter))
                 || (!hasRetainedCapture && !bakesBooleanResult && !bakesSavedCut
+                    && !bevelsSpunSolid
                     && coverage != OcctRetainedRecipeCoverage::Absent)) {
                 return Standard_False;
             }
             aSource.bakedBooleanRecord = aBakedBooleanRecord;
+            aSource.bevelsSpunSolid = bevelsSpunSolid;
+            aSource.spinWasCurrent = bevelsSpunSolid && spinWasCurrent;
             aSource.retainedCapture=aSelection.retainedCapture;
             aSource.bakesSavedCut=bakesSavedCut;
             aSource.bakesRamp=myDoc->HasVariableRadiusFilletOwner(
@@ -2960,7 +3159,8 @@ BevelOperationController::failureObservation() const noexcept
         || myFailureObservation.kind == BevelFailureKind::RadiusRefused
         || myFailureObservation.kind
             == BevelFailureKind::FlatSeamOnPaintedPart
-        || myFailureObservation.kind == BevelFailureKind::SmoothEdge) {
+        || myFailureObservation.kind == BevelFailureKind::SmoothEdge
+        || myFailureObservation.kind == BevelFailureKind::NoSizeFits) {
         return myFailureObservation;
     }
     return BevelFailureObservation{myGeneration, BevelFailureKind::None};
@@ -3073,6 +3273,18 @@ BevelApplyResult BevelOperationController::apply() noexcept
 				continue;
 			}
 			if (aCoverage == OcctRetainedRecipeCoverage::Absent) {
+				continue;
+			}
+			// A Spin part admitted at begin, its record still in the state it began
+			// in (current or not): bevelled as its solid; its Spin record stays, not
+			// current, in the same command.
+			Standard_Boolean aSpinCurrent = Standard_False;
+			if (source.bevelsSpunSolid
+				&& myDoc->IsSpunProfileForPlainBevel(source.label, aSpinCurrent)
+				&& aSpinCurrent == source.spinWasCurrent
+				&& aCoverage == (aSpinCurrent
+					? OcctRetainedRecipeCoverage::CurrentProfile
+					: OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)) {
 				continue;
 			}
 			// A fresh Join/Cut result admitted at begin: its record is baked in the command.
@@ -3320,10 +3532,32 @@ BevelApplyResult BevelOperationController::apply() noexcept
                         ||myDoc->PrepareBooleanResultForFaceEdit(source.label))
                     &&(!source.bakesRamp
                         ||myDoc->ForgetVariableRadiusFilletOwner(source.label))
-                    &&myDoc->CaptureFaceColours(source.label,1.0,faceLabels,colouredFaces)
+                    &&myDoc->CaptureFaceColours(source.label,1.0,faceLabels,colouredFaces);
+                // Spin Bevel: the Spin record sits on a child label that holds the shape it
+                // was built from, so the face-colour list takes it for an old face and
+                // would wipe it. It is no face: it stays, and after the new shape it must
+                // read back the same record, not current (Edit spin: changed after it was spun).
+                core3d::profile::Record spinBefore;
+                if(staged&&source.bevelsSpunSolid){
+                    staged=core3d::profile::Read(myDoc->Document(),source.label,spinBefore)
+                        &&!spinBefore.label.IsNull()&&spinBefore.parameters.definition.revolve;
+                    if(staged)faceLabels.erase(std::remove_if(faceLabels.begin(),faceLabels.end(),
+                        [&](const TDF_Label& l){return l.IsEqual(spinBefore.label);}),faceLabels.end());
+                }
+                staged=staged
                     &&myDoc->ReplaceShape(source.label,myPreviewResults[anIndex])
                     &&myDoc->CarryFaceColours(source.label,myPreviewResults[anIndex]->Shape(),
                         faceLabels,colouredFaces);
+                if(staged&&source.bevelsSpunSolid){
+                    core3d::profile::Record spinAfter;
+                    staged=core3d::profile::Read(myDoc->Document(),source.label,spinAfter)
+                        &&!spinAfter.label.IsNull()&&spinAfter.label.IsEqual(spinBefore.label)
+                        &&spinAfter.identifier==spinBefore.identifier
+                        &&spinAfter.values==spinBefore.values
+                        &&!spinAfter.boundShape.IsNull()
+                        &&spinAfter.boundShape.IsEqual(spinBefore.boundShape)
+                        &&!spinAfter.IsCurrent(myDoc->Document(),source.label);
+                }
                 if(staged&&!colouredFaces.empty()) carriedFaceLooks=true;
             }
             if (!staged) {

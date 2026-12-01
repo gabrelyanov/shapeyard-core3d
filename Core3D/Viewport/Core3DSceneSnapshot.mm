@@ -123,6 +123,7 @@ static_assert(sizeof(std::uint32_t) == 4,
 @end
 
 @interface Core3DSceneMaterialSnapshot ()
+@property (nonatomic, copy, readwrite, nullable) NSString *presetName;
 - (instancetype)initWithIdentifier:(NSString *)identifier
                 linearBaseColorRGBA:(simd_float4)linearBaseColorRGBA
                   linearEmissionRGB:(simd_float3)linearEmissionRGB
@@ -2789,6 +2790,7 @@ bool IsValidSceneSnapshotImpl(const SceneSnapshot& snapshot) {
     materialIdentifiers.reserve(snapshot.materials.size());
     for (const MaterialSnapshot& material : snapshot.materials) {
         if (!IsValid(material) || !accountString(material.identifier)
+            || !accountString(material.presetName)
             || !materialIdentifiers.insert(material.identifier).second) {
             return false;
         }
@@ -4340,7 +4342,7 @@ Core3DSceneCameraSnapshot *CameraFromScene(const CameraSnapshot& value) {
 }
 
 Core3DSceneMaterialSnapshot *MaterialFromScene(const MaterialSnapshot& value) {
-    return [[Core3DSceneMaterialSnapshot alloc]
+    Core3DSceneMaterialSnapshot *material = [[Core3DSceneMaterialSnapshot alloc]
         initWithIdentifier:StringFromUTF8(value.identifier)
         linearBaseColorRGBA:Float4FromScene(value.baseColor)
           linearEmissionRGB:Float3FromScene(value.emission)
@@ -4355,6 +4357,10 @@ Core3DSceneMaterialSnapshot *MaterialFromScene(const MaterialSnapshot& value) {
 metallicRoughnessTextureIndex:value.metallicRoughnessTextureIndex
       occlusionTextureIndex:value.occlusionTextureIndex
          normalTextureIndex:value.normalTextureIndex];
+    if (!value.presetName.empty()) {
+        material.presetName = StringFromUTF8(value.presetName);
+    }
+    return material;
 }
 
 Core3DSceneTextureSnapshot *TextureFromScene(

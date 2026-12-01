@@ -173,6 +173,16 @@ Core3DModelCapability DocumentExportCapabilities(
     addIfSupported(
         OcctGeometryExportFormat::Step,
         Core3DModelCapabilityExportSTEP);
+    // Fix list A8: STEP holds solid parts only. When the parts the user has
+    // not hidden are all mesh parts there is nothing for STEP to hold.
+    if ((capabilities & Core3DModelCapabilityExportSTEP) != 0) {
+        const Standard_Integer shown = document->ShownRootGeometryKinds();
+        if ((shown & OcctRootHoldsMesh) != 0
+            && (shown & OcctRootHoldsSolid) == 0) {
+            capabilities = static_cast<Core3DModelCapability>(
+                capabilities & ~Core3DModelCapabilityExportSTEP);
+        }
+    }
     return static_cast<Core3DModelCapability>(
         capabilities & kAllExportCapabilities);
 }
@@ -651,6 +661,28 @@ Core3DModelCapability DocumentExportCapabilities(
         return (capabilities & required) == required;
     } catch (...) {
         return NO;
+    }
+}
+
+- (NSInteger)stepLeftOutMeshPartCount {
+    if (![NSThread isMainThread] || GLController == nil) {
+        return 0;
+    }
+    try {
+        const std::shared_ptr<core3d::Core3DViewer> viewer =
+            GLController.viewer;
+        if (viewer == nullptr || viewer->hasUnresolvedEdit()) {
+            return 0;
+        }
+        const Handle(OcctDocument) document = viewer->getDocument();
+        if (document.IsNull()) {
+            return 0;
+        }
+        Standard_Integer meshOnly = 0;
+        document->ShownRootGeometryKinds(&meshOnly);
+        return static_cast<NSInteger>(meshOnly);
+    } catch (...) {
+        return 0;
     }
 }
 

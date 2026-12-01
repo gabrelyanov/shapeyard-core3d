@@ -516,6 +516,9 @@ __attribute__((objc_subclassing_restricted))
 - (BOOL)isBooleanResultEntity:(NSString *)entity NS_SWIFT_NAME(isBooleanResult(entity:));
 //! True when the part is stored as a triangle mesh, not as a solid (read only).
 - (BOOL)isTriangleMeshPartEntity:(NSString *)entity NS_SWIFT_NAME(isTriangleMeshPart(entity:));
+//! Fix list A4: true while the part keeps the Hole tool's saved hole (one Hole size can resize and a Ramp
+//! on the part makes a fixed size). No selection needed.
+- (BOOL)hasResizableSavedHoleOnEntity:(NSString *)entity NS_SWIFT_NAME(hasResizableSavedHole(entity:));
 //! A world point and direction in the part's own coordinates (document units,
 //! before its placement): [px, py, pz, dx, dy, dz].
 - (nullable NSArray<NSNumber *> *)partLocalAnchorForEntity:(NSString *)entity

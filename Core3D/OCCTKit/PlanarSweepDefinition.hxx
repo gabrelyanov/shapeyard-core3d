@@ -148,11 +148,27 @@ inline Admission Inspect(const Definition& input, Inspection& output) noexcept {
             edges.push_back(edge);
         }
         const double radiusMM=std::max(input.radius,input.EndRadius())*mm,required=2*radiusMM+clearance;
+        // The junction neighbourhood exempt from clearance, measured along the path.
+        const double near=3*radiusMM+clearance;
         for (std::size_t i=0;i<edges.size();++i) for (std::size_t j=i+1;j<edges.size();++j) {
             if (j!=i+1) {
-                // Conservative first-slice limit: no merging/resegmentation to
-                // rescue valid but tightly subdivided nonadjacent segments.
-                if (!detail::distant(edges[i],edges[j],required)) return Admission::NonlocalContact;
+                // Fix list M8-1 (CTO 30 Nov 08:13): a straight path typed as Lines 0>100>106>112 mm at radius 6
+                // was refused because Lines 1 and 3, only 6 mm apart along the path, are closer than the tube's
+                // width. The same junction neighbourhood as for adjacent segments is exempt, measured along the
+                // path through the segments between: only the parts of i and j more than `near` apart along the
+                // path must keep clearance. Bend-radius and G1 admission bound that neighbourhood, as below.
+                double between=0;
+                for (std::size_t k=i+1;k<j;++k) between+=detail::edgeLength(edges[k]);
+                if (!std::isfinite(between) || between>=near) {
+                    if (!detail::distant(edges[i],edges[j],required)) return Admission::NonlocalContact;
+                    continue;
+                }
+                const double reach=near-between;
+                const double left=detail::edgeLength(edges[i]),right=detail::edgeLength(edges[j]);
+                if (left>reach && !detail::distant(detail::trimmed(edges[i],0,1-reach/left),edges[j],required))
+                    return Admission::NonlocalContact;
+                if (right>reach && !detail::distant(edges[i],detail::trimmed(edges[j],reach/right,1),required))
+                    return Admission::NonlocalContact;
                 continue;
             }
             const auto contacts=a::intersections(edges[i],edges[j]);
@@ -164,7 +180,6 @@ inline Admission Inspect(const Definition& input, Inspection& output) noexcept {
             // detached solid must still pass the independent OCCT interference check.
             // Compare both distant tails against the entire opposite edge, so
             // adjacent long arcs cannot hide a second contact away from the join.
-            const double near=3*radiusMM+clearance;
             const double left=detail::edgeLength(edges[i]),right=detail::edgeLength(edges[j]);
             if (left>near && !detail::distant(detail::trimmed(edges[i],0,1-near/left),edges[j],required))
                 return Admission::NonlocalContact;

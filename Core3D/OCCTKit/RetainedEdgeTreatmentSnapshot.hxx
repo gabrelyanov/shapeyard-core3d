@@ -35,6 +35,7 @@ class Snapshot final {friend class ::OcctDocument;friend class core3d::Core3DVie
 // work; Result binds that capture to the actual built base/result and the one
 // operation's existing replay debt. Neither type has a public constructor.
 class CompleteProfileRebuildCapture;
+class EnclosureRebindCapture;
 // Owner-issued authority for reusing one successful, already charged capture
 // of the exact old-source roles. Only the immutable shared instance crosses
 // the detached lane; value-only roles are not themselves commit authority.
@@ -42,6 +43,8 @@ class SourceRebindProof final {
     friend class ::OcctDocument;
     friend class core3d::Core3DViewer;
     std::weak_ptr<const CompleteProfileRebuildCapture> operation_;
+    // A Case (enclosure) edit's own operation; exactly one of the two is set.
+    std::weak_ptr<const EnclosureRebindCapture> enclosureOperation_;
     std::shared_ptr<const Snapshot> snapshot_;
     std::shared_ptr<const SourceRebindRoles> roles_;
     TDF_Label ownerLabel_, sourceLabel_;
@@ -62,6 +65,18 @@ class CompleteProfileRebuildCapture final {
     ReplayBudget chargedBudget_;
     std::shared_ptr<const SourceRebindProof> sourceRebindProof_;
     CompleteProfileRebuildCapture() = default;
+};
+// The live operation of one Case (enclosure) source edit with a kept edge
+// treatment: held by its ordinary edit record, so the rebind proof it issued
+// is commit authority only while that very edit is in flight.
+class EnclosureRebindCapture final {
+    friend class ::OcctDocument;
+    friend class core3d::Core3DViewer;
+    friend class core3d::OrdinaryEditController;
+    std::shared_ptr<const Snapshot> snapshot_;
+    std::uint64_t nonce_ = 0;
+    std::shared_ptr<const SourceRebindProof> sourceRebindProof_;
+    EnclosureRebindCapture() = default;
 };
 class CompleteProfileRebuildResult final {
     friend class core3d::Core3DViewer;

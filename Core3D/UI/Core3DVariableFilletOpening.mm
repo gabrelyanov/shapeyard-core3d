@@ -669,6 +669,7 @@ Core3DVariableFilletOwnerValuesForDocument(
 @property(nonatomic, assign, readwrite) NSInteger historyDepth;
 @property(nonatomic, assign, readwrite) NSInteger dependentReplayCount;
 @property(nonatomic, assign, readwrite) NSInteger measuredHistoryDelta;
+@property(nonatomic, copy, readwrite, nullable) NSString *lastApplyRefusalStep;
 @end
 
 @implementation Core3DVariableFilletOpening {
@@ -762,7 +763,13 @@ Core3DVariableFilletOwnerValuesForDocument(
             return nil;
         }
         IssuedAnchor issued;
-        if (retained.present) {
+        // Round 17 model 11, M11-2: a part keeps one Ramp. The picked edge
+        // opens that Ramp only when it is the Ramp's own edge; another edge
+        // of the same part opens a new Ramp on the part as it is now (the
+        // first Ramp stays in its shape), as the app's Ramp strip asks.
+        const bool editsRetained = retained.present
+            && retained.topologyIndex == element.topologyIndex;
+        if (editsRetained) {
             if (!RestoreRetainedAnchor(retained, entity, issued)) {
                 if (error) *error = VRError(Core3DVariableFilletErrorUnavailable,
                                             @"retained owner law is invalid");
@@ -782,7 +789,7 @@ Core3DVariableFilletOwnerValuesForDocument(
             }
             return nil;
         }
-        if (!retained.present)
+        if (!editsRetained)
             issued.anchor.selectorProof = SelectorProof(document->DocumentIdentifier(), entity,
                                                         element.topologyIndex, issued.anchor);
         Core3DVariableFilletIssuedEdge *edge = [[Core3DVariableFilletIssuedEdge alloc] initPrivate];
@@ -1442,6 +1449,10 @@ Core3DVariableFilletOwnerValuesForDocument(
         return Core3DVariableFilletApplyResultUnavailable;
     const vro::Result result = vro::Apply(*_document, *_prepared, *_cancelled);
     self.measuredHistoryDelta = result.measuredHistoryDelta;
+    self.lastApplyRefusalStep = result.refusedAt.empty()
+        ? @""
+        : [NSString stringWithFormat:@"%s (replay refusal %d)", result.refusedAt.c_str(),
+              static_cast<int>(result.replayRefusal)];
     if (result.settledByRedraw) [self refreshControllerAfterDocumentRedraw];
     switch (result.outcome) {
         case vro::Outcome::Refused: return Core3DVariableFilletApplyResultRefused;

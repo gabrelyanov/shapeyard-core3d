@@ -225,6 +225,13 @@ __attribute__((objc_subclassing_restricted))
 
 @property (nonatomic, assign, readonly) BOOL isEmptyOfDisplayedObjects;
 @property (nonatomic, assign, readonly) NSInteger numberOfDisplayedShapes;
+/// Clean view (CTO 29 Nov 16:20): YES hides the grid, the axis lines and the edge lines of unselected
+/// parts on one plain mid-grey background. A view state only: never saved, exported or undone.
+@property (nonatomic, assign) BOOL cleanViewLook;
+#ifdef DEBUG
+/// cleanon, grid, triad, outlines of the OpenGL view (empty when it is not set up).
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState;
+#endif
 @property (nonatomic, assign, readonly) NSUInteger viewportRenderedFrameCount;
 @property (nonatomic, assign, readonly) CGSize viewportDrawableSize;
 @property (nonatomic, assign, readonly, getter=isViewportRenderLoopRunning) BOOL viewportRenderLoopRunning;
@@ -248,6 +255,10 @@ __attribute__((objc_subclassing_restricted))
 /// written to a temporary file and read back through the checks opening a project runs,
 /// exactly as assetData does (one shared helper). Nothing in the document changes.
 - (NSInteger)documentWouldSaveProbe NS_SWIFT_NAME(documentWouldSaveProbe());
+/// The committed document as file bytes, now, on the main thread (M16-2: what is applied before a
+/// tool's preview opens). nil while loading, while a tool or a preview holds the document, or when
+/// the document would not save.
+- (NSData *_Nullable)committedDocumentDataNow NS_SWIFT_NAME(committedDocumentDataNow());
 /// Check seam (Debug builds; no effect otherwise): the next `count` probes of a document that
 /// does save answer 0, so a check can walk the route a refused save takes. Home's save itself
 /// is not affected.
@@ -2166,6 +2177,11 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 //! Read-only detached observer/whole-result native probes.
 //! Last cut create/edit refusal gate; empty after a successful operation.
 - (NSString *)debugLastCylindricalCutRefusalReason NS_SWIFT_NAME(debugLastCylindricalCutRefusalReason());
+//! Fix list A9: the check the last Groups edit (create, rename, ungroup, hide, show, origin) refused on; empty after a commit.
+- (NSString *)debugLastSavedGroupRefusalReason NS_SWIFT_NAME(debugLastSavedGroupRefusalReason());
+//! Fix list C2 (Astra C6-4): the check the last frameModel refused on, with the scene instances it saw
+//! and framed ("busy-open-command n=1 used=0"); empty after a framing.
+- (NSString *)debugLastFrameRefusalReason NS_SWIFT_NAME(debugLastFrameRefusalReason());
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe NS_SWIFT_NAME(debugLoftCutProofProbe());
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity
     NS_SWIFT_NAME(debugSavedBooleanWedgeGeometry(_:));
@@ -2523,6 +2539,8 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity
     allowUnboundMaterial:(BOOL)allowUnboundMaterial
     NS_SWIFT_NAME(debugScalarPBREvidence(_:allowUnboundMaterial:));
+/// DEBUG: the engine's last colour refusal line (empty when none), without reading any part.
+- (NSString *_Nullable)debugColourFailureText NS_SWIFT_NAME(debugColourFailureText());
 - (BOOL)debugSeedScalarPBRCommonMismatch;
 //! Lower the selected-object admission cap for aggregate texture-authoring
 //! budget tests. Values above the production cap reset to that cap.

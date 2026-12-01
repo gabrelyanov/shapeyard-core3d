@@ -33,6 +33,8 @@
 #endif
 #include <BRepTools.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <chrono>
 #include <TDF_ChildIterator.hxx>
 #include <TDataStd_Real.hxx>
 #include <TNaming_NamedShape.hxx>
@@ -255,6 +257,40 @@ private:
     const std::atomic_bool* myCancelled;
 };
 
+//! Cone part 1 (CTO 30 Nov 22:08, production pass 1 Dec 01:00): the mesher run
+//! of a Fine retry that goes under the 0.01 mm floor breaks at the user's
+//! Cancel or when its time is up. BRepMesh asks between faces, so one face
+//! already being meshed finishes first.
+class NativeExportDeadlineProgress final : public Message_ProgressIndicator {
+    DEFINE_STANDARD_RTTI_INLINE(
+        NativeExportDeadlineProgress,
+        Message_ProgressIndicator)
+
+public:
+    NativeExportDeadlineProgress(const std::atomic_bool* cancelled,
+                                 std::chrono::steady_clock::time_point deadline)
+    : myCancelled(cancelled), myDeadline(deadline) {
+    }
+
+    bool TimeIsUp() const { return std::chrono::steady_clock::now() >= myDeadline; }
+
+protected:
+    Standard_Boolean UserBreak() override {
+        const bool cancelled = myCancelled != nullptr
+            && myCancelled->load(std::memory_order_acquire);
+        return cancelled || TimeIsUp() ? Standard_True : Standard_False;
+    }
+
+    void Show(
+        const Message_ProgressScope&,
+        const Standard_Boolean) override {
+    }
+
+private:
+    const std::atomic_bool* myCancelled;
+    std::chrono::steady_clock::time_point myDeadline;
+};
+
 //! OCCT 7.8 RWMesh_FaceIterator keys a sub-shape colour as
 //! subshape.Located(node location). That drops any location a face carries
 //! inside its solid, so after Push-pull (whose result faces carry nested
@@ -320,11 +356,14 @@ public:
         output << std::setprecision(std::numeric_limits<double>::max_digits10);
         std::string line;
         std::size_t lineCount = 0, positionCount = 0;
+        const auto renames = MaterialRenames();
         while (std::getline(input, line)) {
             if ((lineCount++ % 256) == 0) {
                 CheckPositionCancellation();
             }
-            if (line.rfind("v ", 0) == 0) {
+            if (line.rfind("usemtl ", 0) == 0 && renames.count(line.substr(7)) != 0) {
+                output << "usemtl " << renames.at(line.substr(7)) << '\n';
+            } else if (line.rfind("v ", 0) == 0) {
                 std::array<double, 3> point;
                 if (!positions.read(reinterpret_cast<char*>(point.data()), sizeof(double) * point.size())) {
                     throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
@@ -399,6 +438,38 @@ public:
         return myMaterialScalars;
     }
 
+    //! CTO 30 Nov 22:08: one material naming rule in all four formats. The
+    //! names OCCT chose ("mat_1", "Shapeyard PBR", "Shapeyard PBR_1") become
+    //! the FBX names (ModelEditorFBXExporter colourName): "Colour_<sRGB hex>",
+    //! "_2", "_3" for a second set of values under the same name. Preset
+    //! names BridgeMetalPresetMaterials gave ("Chrome") are kept and reserved
+    //! first; its recoloured "Colour_<hex>" names are numbered with the plain
+    //! ones in first-seen order, as FBX numbers them. Every name is letters, digits and "_", so no importer
+    //! splits a usemtl at a space. Old name -> new name, only for renamed ones.
+    std::unordered_map<std::string, std::string> MaterialRenames() const {
+        std::set<std::string> used;
+        for (const auto& name : myMaterialOrder) {
+            if (myMaterialBases.at(name).empty()) {
+                used.insert(name);
+            }
+        }
+        std::unordered_map<std::string, std::string> renames;
+        for (const auto& name : myMaterialOrder) {
+            const std::string& base = myMaterialBases.at(name);
+            if (base.empty()) {
+                continue;
+            }
+            std::string candidate = base;
+            for (int suffix = 2; !used.insert(candidate).second; ++suffix) {
+                candidate = base + "_" + std::to_string(suffix);
+            }
+            if (candidate != name) {
+                renames.emplace(name, candidate);
+            }
+        }
+        return renames;
+    }
+
 protected:
     //! Same steps as RWObj_CafWriter::writeShape (OCCT 7.8), but each face's
     //! style is found by IsSame against the shape as stored, the way
@@ -431,6 +502,13 @@ protected:
             name = TCollection_AsciiString(fallback);
         } else {
             name = sourceName;
+        }
+        // One "o <part name>" record per part, before its g line(s), on both
+        // routes below: Blender 5.3 splits an OBJ by object, so without it
+        // every part arrived as one mesh named after the file (19 Nov
+        // 139841a6, held until after 5.35 in b9796edb).
+        if (!writer.WriteObject(name)) {
+            return false;
         }
         TopoDS_Shape shape;
         XCAFPrs_IndexedDataMapOfShapeStyle styles;
@@ -521,6 +599,46 @@ protected:
         const auto& material = face.FaceStyle().Material();
         const bool hasPBR = !material.IsNull() && material->HasPbrMaterial();
         if (!writer.ActiveMaterial().IsEmpty()
+            && myMaterialBases.count(writer.ActiveMaterial().ToCString()) == 0) {
+            // The FBX name of this material: kept (empty) for a preset the
+            // export bridged, else "Colour_" + the sRGB hex of the face's linear
+            // colour, rounded as ModelEditorFBXExporter.colourName rounds it.
+            const bool bridged = hasPBR && std::any_of(
+                myPresetMaterials.begin(), myPresetMaterials.end(),
+                [&material](const TDF_Label& label) { return material->Label().IsEqual(label); });
+            std::string base;
+            if (bridged) {
+                // A recoloured preset ("Colour_FF6A6A", or "_2" the bridge
+                // added) is numbered in the same first-seen pass as plain
+                // colours, as FBX numbers it (CTO read 1 Dec 04:21 item 3);
+                // only a true preset name ("Chrome") stays reserved.
+                const std::string bridgedName = writer.ActiveMaterial().ToCString();
+                if (bridgedName.rfind("Colour_", 0) == 0 && bridgedName.size() >= 13) {
+                    base = bridgedName.substr(0, 13);
+                }
+            } else {
+                const Quantity_Color seen = face.HasFaceColor() ? face.FaceColor().GetRGB()
+                    : (!material.IsNull() ? material->BaseColor().GetRGB()
+                                         : XCAFDoc_VisMaterialCommon().DiffuseColor);
+                const auto srgb = [](double value) {
+                    const double linear = std::min(std::max(static_cast<double>(static_cast<float>(value)), 0.0), 1.0);
+                    const double encoded = linear <= 0.0031308
+                        ? 12.92 * linear : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+                    return static_cast<int>(std::round(encoded * 255.0));
+                };
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "%02X%02X%02X",
+                    srgb(seen.Red()), srgb(seen.Green()), srgb(seen.Blue()));
+                base = std::string("Colour_") + hex;
+            }
+            if (myMaterialOrder.size() >= 100'000) {
+                throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
+                    "The OBJ material count exceeds the export budget.");
+            }
+            myMaterialOrder.emplace_back(writer.ActiveMaterial().ToCString());
+            myMaterialBases.emplace(writer.ActiveMaterial().ToCString(), base);
+        }
+        if (!writer.ActiveMaterial().IsEmpty()
             && (hasPBR || myConvention != Core3DOBJColorConventionCurrent)) {
             // Match the writer's effective face color, including occurrence and
             // face overrides, rather than deriving material names from labels.
@@ -585,6 +703,43 @@ protected:
         return RWObj_CafWriter::writePositions(writer, progress, face);
     }
 
+    // CTO 29 Nov 21:20 (fix list A7): a face with a picture gets its texture coordinates fitted to 0..1
+    // over that face, as the editor shows it (one picture per face), instead of the surface's millimetres
+    // (the picture repeated about 16 x 10 times in Godot). Faces without a picture are written as before.
+    bool writeTextCoords(RWObj_ObjWriterContext& writer,
+                         Message_LazyProgressScope& progress,
+                         const RWMesh_FaceIterator& face) override {
+        // An imported triangle mesh (a face with no surface) keeps the coordinates its file brought.
+        TopLoc_Location surfaceLocation;
+        if (face.FaceStyle().BaseColorTexture().IsNull()
+            || BRep_Tool::Surface(face.Face(), surfaceLocation).IsNull()) {
+            return RWObj_CafWriter::writeTextCoords(writer, progress, face);
+        }
+        double u0 = std::numeric_limits<double>::infinity(), v0 = u0, u1 = -u0, v1 = -u0;
+        for (Standard_Integer node = face.NodeLower(); node <= face.NodeUpper(); ++node) {
+            const gp_Pnt2d uv = face.NodeTexCoord(node);
+            if (!std::isfinite(uv.X()) || !std::isfinite(uv.Y())) continue;
+            u0 = std::min(u0, uv.X()); u1 = std::max(u1, uv.X());
+            v0 = std::min(v0, uv.Y()); v1 = std::max(v1, uv.Y());
+        }
+        // CTO 30 Nov 08:13 (4): only a face whose coordinates lie outside 0..1 (0.001 of slack) is fitted; one
+        // already inside is written as it is. Known gap: a pictured face smaller than 1 mm stays unfitted.
+        const bool inside = u0 >= -0.001 && v0 >= -0.001 && u1 <= 1.001 && v1 <= 1.001;
+        const double du = u1 - u0, dv = v1 - v0;
+        const bool fitsU = !inside && std::isfinite(du) && du > 0.0;
+        const bool fitsV = !inside && std::isfinite(dv) && dv > 0.0;
+        for (Standard_Integer node = face.NodeLower(); node <= face.NodeUpper() && progress.More();
+             ++node, progress.Next()) {
+            const gp_Pnt2d uv = face.NodeTexCoord(node);
+            const double u = fitsU ? (uv.X() - u0) / du : uv.X();
+            const double v = fitsV ? (uv.Y() - v0) / dv : uv.Y();
+            if (!writer.WriteTexCoord(Graphic3d_Vec2(static_cast<float>(u), static_cast<float>(v)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
 protected:
     void addFaceInfo(
         const RWMesh_FaceIterator& face,
@@ -624,6 +779,8 @@ private:
     std::ofstream myPositions;
     std::size_t myPositionCount = 0;
     std::unordered_map<std::string, PBRScalars> myMaterialScalars;
+    std::vector<std::string> myMaterialOrder;
+    std::unordered_map<std::string, std::string> myMaterialBases;
     NCollection_Map<Handle(Image_Texture)> myTextures;
     Standard_Boolean myCreatesMaterialFile = Standard_False;
     bool myNestedStylesNeedMaterials = false;
@@ -738,6 +895,55 @@ void PreserveOBJMaterialScalars(
     }
     // Both files belong to this private operation. Publish the complete MTL
     // before package validation; any error discards the whole private export.
+    std::filesystem::rename(temporary, path);
+}
+
+//! The newmtl half of ValidatedOBJWriter::MaterialRenames (the usemtl half
+//! is in PreservePositions): run last, after the PBR rows were keyed by the
+//! writer's own names. The MTL is small and private to this operation.
+void RenameOBJMaterialSections(
+    const std::shared_ptr<NativeExportState>& state,
+    const ValidatedOBJWriter& writer) {
+    const auto renames = writer.MaterialRenames();
+    if (renames.empty()) {
+        return;
+    }
+    auto path = std::filesystem::path(state->primaryPath);
+    path.replace_extension(".mtl");
+    const auto temporary = path.string() + ".names.tmp";
+    std::ifstream input(path, std::ios::binary);
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    if (!input.is_open() || !output.is_open()) {
+        throw NativeExportFailure(Core3DNativeExportErrorWriterFailed,
+            "The OBJ material names could not be written.");
+    }
+    std::string line;
+    std::size_t renamed = 0;
+    while (std::getline(input, line)) {
+        const auto found = line.rfind("newmtl ", 0) == 0
+            ? renames.find(line.substr(7)) : renames.end();
+        if (found != renames.end()) {
+            output << "newmtl " << found->second << '\n';
+            ++renamed;
+        } else {
+            output << line << '\n';
+        }
+    }
+    output.flush();
+    if (!input.eof() || !output.good() || renamed != renames.size()) {
+        throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
+            "The OBJ material library could not take every material name.");
+    }
+    input.close();
+    output.close();
+    if (!output.good()) {
+        throw NativeExportFailure(Core3DNativeExportErrorWriterFailed,
+            "The OBJ material names could not be written.");
+    }
+    if (state->cancelled.load(std::memory_order_acquire)) {
+        throw NativeExportFailure(Core3DNativeExportErrorCancelled,
+            "OBJ export was cancelled while naming its materials.");
+    }
     std::filesystem::rename(temporary, path);
 }
 
@@ -2121,8 +2327,22 @@ std::vector<TDF_Label> BridgeMetalPresetMaterials(
     // One material per preset and picked colour: the colour a user picks over
     // a preset is the part's colour on screen (ApplyPreset, then the colour),
     // and a VisMaterial hides the surface colour from the writer.
+    // Names follow the FBX rule (CTO 30 Nov 22:08, ModelEditorFBXExporter
+    // colourName): the preset's name only while the picked colour is the
+    // preset's own (OcctSceneSnapshotBuilder clears presetName otherwise),
+    // "Colour_<sRGB hex>" for a recoloured preset, "_2", "_3" for a second set
+    // of values under the same name, only letters, digits and "_". Recoloured
+    // parts with equal values share one material, as FBX shares one record.
     std::map<std::pair<int, int>, TDF_Label> presetMaterials;
-    std::map<int, int> presetUses;
+    std::map<std::array<double, 6>, TDF_Label> colourMaterials;
+    std::set<std::string> usedNames;
+    const auto uniqueName = [&usedNames](const std::string& base) {
+        std::string candidate = base;
+        for (int suffix = 2; !usedNames.insert(candidate).second; ++suffix) {
+            candidate = base + "_" + std::to_string(suffix);
+        }
+        return candidate;
+    };
     for (Standard_Integer index = 1;
          index <= rootLabels.Length();
          ++index) {
@@ -2137,32 +2357,60 @@ std::vector<TDF_Label> BridgeMetalPresetMaterials(
         }
         const Graphic3d_MaterialAspect aspect(preset);
         const Graphic3d_PBRMaterial& pbr = aspect.PBRMaterial();
-        if (!aspect.MaterialType(Graphic3d_MATERIAL_PHYSIC)
-            || !(pbr.Metallic() > 0.5f)) {
+        // Every preset the scene draws as a metal (ApplyPreset reads the
+        // preset's PBR whatever OCCT's material type), so Metalized, an
+        // ASPECT preset drawn with metal 1.0, is "Metalized" with Pm and Pr
+        // as in FBX, not a plain grey "mat_1" (CTO 30 Nov 16:08).
+        if (!(pbr.Metallic() > 0.5f)) {
             continue;
         }
         Quantity_NameOfColor picked = Quantity_NOC_GRAY80;
         const bool hasPicked = document->TryColorNameForLabel(label, picked)
             && picked >= Quantity_NOC_BLACK && picked <= Quantity_NOC_WHITE;
-        TDF_Label& materialLabel = presetMaterials[{
-            static_cast<int>(preset), hasPicked ? static_cast<int>(picked) : -1}];
+        XCAFDoc_VisMaterialPBR metal;
+        metal.IsDefined = Standard_True;
+        metal.BaseColor = hasPicked
+            ? Quantity_ColorRGBA(Quantity_Color(picked), pbr.Color().Alpha())
+            : pbr.Color();
+        metal.Metallic = pbr.Metallic();
+        metal.Roughness = pbr.NormalizedRoughness();
+        metal.RefractionIndex = pbr.IOR();
+        const bool recoloured = hasPicked
+            && picked != aspect.Color().Name();
+        const Quantity_Color& rgb = metal.BaseColor.GetRGB();
+        TDF_Label& materialLabel = recoloured
+            ? colourMaterials[{rgb.Red(), rgb.Green(), rgb.Blue(), metal.BaseColor.Alpha(),
+                               metal.Metallic, metal.Roughness}]
+            : presetMaterials[{
+                static_cast<int>(preset), hasPicked ? static_cast<int>(picked) : -1}];
         if (materialLabel.IsNull()) {
-            XCAFDoc_VisMaterialPBR metal;
-            metal.IsDefined = Standard_True;
-            metal.BaseColor = hasPicked
-                ? Quantity_ColorRGBA(Quantity_Color(picked), pbr.Color().Alpha())
-                : pbr.Color();
-            metal.Metallic = pbr.Metallic();
-            metal.Roughness = pbr.NormalizedRoughness();
-            metal.RefractionIndex = pbr.IOR();
             Handle(XCAFDoc_VisMaterial) material = new XCAFDoc_VisMaterial();
             material->SetPbrMaterial(metal);
-            // "Chrome", then "Chrome 2" ... for the same preset in another colour.
-            TCollection_AsciiString name(aspect.MaterialName());
-            const int sameName = presetUses[static_cast<int>(preset)]++;
-            if (sameName > 0) {
-                name += TCollection_AsciiString(" ") + TCollection_AsciiString(sameName + 1);
+            std::string base;
+            if (!recoloured) {
+                // The preset's name as FBX writes it: letters, digits, "_".
+                for (const char c : std::string(aspect.MaterialName())) {
+                    base += (static_cast<unsigned char>(c) < 0x80 && std::isalnum(static_cast<unsigned char>(c)))
+                        || c == '_' ? c : '_';
+                }
+                const auto first = base.find_first_not_of('_');
+                base = first == std::string::npos
+                    ? std::string() : base.substr(first, base.find_last_not_of('_') - first + 1).substr(0, 72);
             }
+            if (base.empty() || std::isdigit(static_cast<unsigned char>(base.front()))) {
+                // "Colour_" + the sRGB hex of the linear colour, rounded as FBX rounds it.
+                const auto srgb = [](double value) {
+                    const double linear = std::min(std::max(static_cast<double>(static_cast<float>(value)), 0.0), 1.0);
+                    const double encoded = linear <= 0.0031308
+                        ? 12.92 * linear : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+                    return static_cast<int>(std::round(encoded * 255.0));
+                };
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "%02X%02X%02X",
+                    srgb(rgb.Red()), srgb(rgb.Green()), srgb(rgb.Blue()));
+                base = std::string("Colour_") + hex;
+            }
+            const TCollection_AsciiString name(uniqueName(base).c_str());
             materialLabel = materialTool->AddMaterial(material, name);
             if (materialLabel.IsNull()) {
                 continue;
@@ -2553,6 +2801,56 @@ Standard_Integer RemoveCollapsedExportTriangles(
 // scope stays one piece as before.
 constexpr double kOwnSizeFloorMeters = 1.0e-5;
 
+// Cone part 1's limit: the triangles `part` gets at Standard, which meshes the
+// whole `scope` as one piece with Standard's chord coefficient and turn angle
+// (Core3DExportStandardDeviationCoefficient and ...AngleDegrees, the one place
+// Core3DViewController+ExportManager.mm also takes them from, CTO read 1 Dec
+// 04:21 change D) and, when a face misses, retries at 0.25, 0.125 and 0.0625
+// of it with interior control (refinementFactors below). Meshed on a copy with
+// the same ladder, so the part's own mesh is untouched; 0 when the copy has no
+// mesh.
+const double kStandardDeviationCoefficient = Core3DExportStandardDeviationCoefficient;
+const double kStandardDeviationAngleDegrees = Core3DExportStandardDeviationAngleDegrees;
+std::int64_t StandardExportTriangles(
+    const TopoDS_Shape& scope, const TopoDS_Shape& part,
+    const std::shared_ptr<NativeExportState>& state) {
+    Handle(Prs3d_Drawer) drawer = new Prs3d_Drawer();
+    drawer->SetTypeOfDeflection(Aspect_TOD_RELATIVE);
+    drawer->SetDeviationCoefficient(kStandardDeviationCoefficient);
+    drawer->SetMaximalChordialDeviation(state->maximalChordialDeviation);
+    const Standard_Real deflection = StdPrs_ToolTriangulatedShape::GetDeflection(scope, drawer);
+    if (!std::isfinite(deflection) || deflection <= 0.0) { return 0; }
+    BRepBuilderAPI_Copy copier(part, Standard_True, Standard_False);
+    if (!copier.IsDone()) { return 0; }
+    const TopoDS_Shape copied = copier.Shape();
+    const Standard_Real angle = kStandardDeviationAngleDegrees * M_PI / 180.0;
+    constexpr double standardFactors[] = {1.0, 0.25, 0.125, 0.0625};
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        ThrowIfCancelled(state);
+        if (attempt > 0) { BRepTools::Clean(copied); }
+        const Standard_Real target = std::max(Precision::Confusion(), deflection * standardFactors[attempt]);
+        BRepMesh_IncrementalMesh mesher;
+        mesher.ChangeParameters().Deflection = target;
+        mesher.ChangeParameters().Angle = angle;
+        mesher.ChangeParameters().InParallel = Standard_True;
+        if (attempt > 0) {
+            mesher.ChangeParameters().DeflectionInterior = target;
+            mesher.ChangeParameters().AngleInterior = angle;
+            mesher.ChangeParameters().EnableControlSurfaceDeflectionAllSurfaces = Standard_True;
+        }
+        mesher.SetShape(copied);
+        mesher.Perform();
+        if (mesher.IsDone() && BRepTools::Triangulation(copied, deflection)) { break; }
+    }
+    std::int64_t triangles = 0;
+    for (TopExp_Explorer faces(copied, TopAbs_FACE); faces.More(); faces.Next()) {
+        TopLoc_Location location;
+        const auto mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+        if (!mesh.IsNull()) { triangles += mesh->NbTriangles(); }
+    }
+    return triangles;
+}
+
 void MeshPrivateExportSurfaces(
     const TopoDS_Shape& compound,
     const std::shared_ptr<NativeExportState>& state,
@@ -2596,11 +2894,13 @@ void MeshPrivateExportSurfaces(
     struct MeshPiece {
         TopoDS_Shape shape;
         Standard_Real deflection;
+        Standard_Real angle;
     };
     std::vector<MeshPiece> pieces;
-    const auto addPiece = [&](const TopoDS_Shape& source, const Standard_Real pieceDeflection) {
+    const auto addPiece = [&](const TopoDS_Shape& source, const Standard_Real pieceDeflection,
+                              const Standard_Real pieceAngle) {
         if (!qualityPreset) {
-            pieces.push_back({source, pieceDeflection});
+            pieces.push_back({source, pieceDeflection, pieceAngle});
             return;
         }
         TopoDS_Compound geometricFaces;
@@ -2613,7 +2913,7 @@ void MeshPrivateExportSurfaces(
                 hasGeometricFaces = true;
             }
         }
-        if (hasGeometricFaces) { pieces.push_back({geometricFaces, pieceDeflection}); }
+        if (hasGeometricFaces) { pieces.push_back({geometricFaces, pieceDeflection, pieceAngle}); }
     };
     const bool perPartFine = std::isfinite(ownSizeFloor) && ownSizeFloor > 0.0
         && state->deflectionType == Aspect_TOD_RELATIVE
@@ -2627,18 +2927,54 @@ void MeshPrivateExportSurfaces(
             if (!seenParts.Add(part)) { continue; }
             const Standard_Real own = StdPrs_ToolTriangulatedShape::GetDeflection(part, drawer);
             addPiece(part, std::max<Standard_Real>(
-                std::isfinite(own) && own > 0.0 ? own : wholeDeflection, ownSizeFloor));
+                std::isfinite(own) && own > 0.0 ? own : wholeDeflection, ownSizeFloor),
+                state->deviationAngle);
+        }
+    } else if (state->meshQuality == Core3DExportMeshQualityLight
+               && state->deflectionType == Aspect_TOD_RELATIVE) {
+        // Light (game export step 2, CTO 30 Nov 04:07): ONE chord for the whole
+        // model, Coarse's, and per part a turn angle by its size. A part's size
+        // against the model's is its own relative deflection against the whole
+        // one (both are 4 x coefficient x largest box side). Pieces per full turn
+        // N = clamp(round(24 x part/model), 6, 24): a part half the model's size
+        // keeps Coarse's 12, the biggest get up to 24, rivets and knurls 6.
+        // Measured 30 Nov (real chest v3 / lamp v2 / crate, OBJ): x24 gives
+        // 9,292 / 7,440 / 18,372 (Coarse 13,670 / 10,116 / 22,204); x36 put
+        // the crate over the 20,000 game budget (21,722).
+        // Groups (compounds) are opened so each part is sized on its own.
+        constexpr double kLightSizeToPieces = 24.0, kLightMostPiecesPerTurn = 24.0, kLightFewestPiecesPerTurn = 6.0;
+        TopTools_MapOfShape seenParts;
+        std::vector<TopoDS_Shape> open{compound.Located(TopLoc_Location())};
+        while (!open.empty()) {
+            ThrowIfCancelled(state);
+            const TopoDS_Shape shape = open.back();
+            open.pop_back();
+            if (shape.ShapeType() == TopAbs_COMPOUND) {
+                for (TopoDS_Iterator children(shape); children.More(); children.Next())
+                    open.push_back(children.Value().Located(TopLoc_Location()));
+                continue;
+            }
+            if (!seenParts.Add(shape)) { continue; }
+            const Standard_Real own = StdPrs_ToolTriangulatedShape::GetDeflection(shape, drawer);
+            const double ratio = std::isfinite(own) && own > 0.0 ? std::min(1.0, own / wholeDeflection) : 1.0;
+            const double piecesPerTurn = std::clamp(std::round(kLightSizeToPieces * ratio),
+                kLightFewestPiecesPerTurn, kLightMostPiecesPerTurn);
+            addPiece(shape, wholeDeflection, 2.0 * M_PI / piecesPerTurn);
         }
     } else {
-        addPiece(compound, wholeDeflection);
+        addPiece(compound, wholeDeflection, state->deviationAngle);
     }
 
     Message_ProgressScope piecesScope(whole.Next(4), "Refine export mesh",
         std::max<Standard_Integer>(1, static_cast<Standard_Integer>(pieces.size())));
     std::int64_t meshedNodes = 0, meshedTriangles = 0;
+    // Cone part 1: ONE 2 s budget for every under-floor try of this export,
+    // started at the first such try (CTO read 1 Dec 04:21 change B).
+    std::optional<std::chrono::steady_clock::time_point> underFloorDeadline;
     for (const MeshPiece& piece : pieces) {
         const TopoDS_Shape& meshingShape = piece.shape;
         const Standard_Real deflection = piece.deflection;
+        const Standard_Real pieceAngle = piece.angle;
         Message_ProgressRange pieceRange = piecesScope.Next();
         if (!qualityPreset && BRepTools::Triangulation(meshingShape, deflection)) { continue; }
         // Four existing attempts stay byte-for-byte in order. STL, OBJ and glTF may
@@ -2654,23 +2990,79 @@ void MeshPrivateExportSurfaces(
         const int maximumAttempts = qualityPreset ? (parametricRetry ? 5 : 4) : 2;
         Message_ProgressScope meshScope(pieceRange, "Refine export mesh", maximumAttempts);
         bool validMesh = false;
+        // Cone part 1 (CTO 30 Nov 22:08; limit from the production pass 1 Dec
+        // 01:00): at Fine per part the 0.5x and 0.25x retries may go under the
+        // 0.01 mm floor for a face that missed (a small cone's side face is
+        // meshed at about twice the asked fineness). Such a retry re-meshes the
+        // whole part finer, so it stops, with the meshing sentence naming
+        // Standard, when the part would pass 3 x its Standard triangles or
+        // the export has spent 2 s under the floor. Only a try that would
+        // repeat a floor-held target already tried goes under the floor; the
+        // fifth (parametric) try keeps the old ladder's floor and, where its
+        // test holds, runs instead of any under-floor try.
+        constexpr double kUnderFloorMostStandardTimes = 3.0;
+        constexpr auto kUnderFloorMostTime = std::chrono::seconds(2);
+        std::int64_t standardTriangles = -1;
+        // Change A: the floor-held targets this part already tried (plain
+        // mesher, attempts 0 to 3). A try goes under the floor only when its
+        // floor-held target is among them, so every target of the old tries 1
+        // to 4 is still tried, in the same order, before any under-floor try.
+        // The old fifth (parametric) try comes first too: when its own test
+        // holds before the first under-floor try, that try is skipped and the
+        // fifth try runs as before (re-read 1 Dec 10:50).
+        std::vector<double> triedTargets;
+        const auto refuseUnderFloor = [] {
+            throw NativeExportFailure(Core3DNativeExportErrorMeshingFailed,
+                "The committed geometry could not be meshed within the requested quality. "
+                "Choose Standard and export again.");
+        };
+        // The fifth try's own test: a face of the mesh this part has now
+        // misses the requested deflection and lies on a bilinear (twisted
+        // flat) surface.
+        const auto parametricTryApplies = [&]() {
+            for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
+                ThrowIfCancelled(state);
+                const auto face = TopoDS::Face(faces.Current());
+                const auto spline = Handle(Geom_BSplineSurface)::DownCast(BRep_Tool::Surface(face));
+                if (!BRepTools::Triangulation(face, deflection) && ExportBilinearSurface(spline)) { return true; }
+            }
+            return false;
+        };
+        bool fifthTryChecked = false;
         for (int attempt = 0; attempt < maximumAttempts; ++attempt) {
             ThrowIfCancelled(state);
             // Keep the original first refinement and final fallback. Before
             // the final fourfold refinement step, try a half-sized step: a
             // transformed curved face may only narrowly miss the same proof.
             // Every accepted mesh still satisfies the requested deflection.
-            if (attempt == 4) {
-                bool hasEligibleFailure = false;
-                for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
-                    ThrowIfCancelled(state);
-                    const auto face = TopoDS::Face(faces.Current());
-                    const auto spline = Handle(Geom_BSplineSurface)::DownCast(BRep_Tool::Surface(face));
-                    if (!BRepTools::Triangulation(face, deflection) && ExportBilinearSurface(spline)) {
-                        hasEligibleFailure = true; break;
-                    }
-                }
-                if (!hasEligibleFailure) break;
+            if (attempt == 4 && !parametricTryApplies()) { break; }
+            constexpr double refinementFactors[] = {1.0, 0.25, 0.125, 0.0625, 0.0625};
+            // R9-S17 follow-up (a) (CTO 23 Nov 18:54), Fine per part only: the
+            // first retry asks for the requested fineness again with interior
+            // control before any refinement, the deepest refinement is 4x, not
+            // 16x, and no retry goes below the 0.01 mm floor. Viewport,
+            // Standard, Coarse and saved texture layouts keep the row above.
+            constexpr double perPartFactors[] = {1.0, 1.0, 0.5, 0.25, 0.25};
+            const double factor = perPartFine ? perPartFactors[attempt] : refinementFactors[attempt];
+            double target = attempt == 0 || !qualityPreset ? deflection
+                : std::max(Precision::Confusion(), deflection * factor);
+            bool underFloor = false;
+            if (perPartFine) {
+                const double floored = std::max(target, std::min(deflection, ownSizeFloor));
+                underFloor = attempt >= 2 && attempt < 4 && floored > target
+                    && std::find(triedTargets.begin(), triedTargets.end(), floored) != triedTargets.end();
+                if (!underFloor) { target = floored; }
+                if (attempt < 4) { triedTargets.push_back(target); }
+            }
+            // Cone part 1, re-read 1 Dec 10:50 (change A, the fifth try):
+            // before this part's first under-floor try, the old ladder's
+            // fifth-try test is applied to the mesh the last floor-held try
+            // left. If it holds, the under-floor tries are skipped and the
+            // fifth try runs as it did before, so a part that exports today
+            // gets today's mesh.
+            if (underFloor && !fifthTryChecked) {
+                fifthTryChecked = true;
+                if (parametricRetry && parametricTryApplies()) { attempt = 3; continue; }
             }
             if (attempt > 0 && !qualityPreset) {
                 bool cleared = false;
@@ -2684,20 +3076,22 @@ void MeshPrivateExportSurfaces(
                 }
                 if (!cleared) break;
             } else if (attempt > 0) { BRepTools::Clean(meshingShape); }
-            constexpr double refinementFactors[] = {1.0, 0.25, 0.125, 0.0625, 0.0625};
-            // R9-S17 follow-up (a) (CTO 23 Nov 18:54), Fine per part only: the
-            // first retry asks for the requested fineness again with interior
-            // control before any refinement, the deepest refinement is 4x, not
-            // 16x, and no retry goes below the 0.01 mm floor. Viewport,
-            // Standard, Coarse and saved texture layouts keep the row above.
-            constexpr double perPartFactors[] = {1.0, 1.0, 0.5, 0.25, 0.25};
-            const double factor = perPartFine ? perPartFactors[attempt] : refinementFactors[attempt];
-            double target = attempt == 0 || !qualityPreset ? deflection
-                : std::max(Precision::Confusion(), deflection * factor);
-            if (perPartFine) { target = std::max(target, std::min(deflection, ownSizeFloor)); }
+            if (underFloor) {
+                if (!underFloorDeadline) {
+                    underFloorDeadline = std::chrono::steady_clock::now() + kUnderFloorMostTime;
+                }
+                if (std::chrono::steady_clock::now() >= *underFloorDeadline) { refuseUnderFloor(); }
+                if (standardTriangles < 0) {
+                    standardTriangles = StandardExportTriangles(compound, meshingShape, state);
+                }
+            }
+            // Cone part 2 (CTO 30 Nov 22:08): Viewport's one retry asks for half
+            // the deflection, not the same again (a small cone's side face is
+            // meshed at about twice the asked deflection and missed both times).
+            if (!qualityPreset && attempt > 0) { target = deflection * 0.5; }
             BRepMesh_IncrementalMesh mesher;
             mesher.ChangeParameters().Deflection = target;
-            mesher.ChangeParameters().Angle = state->deviationAngle;
+            mesher.ChangeParameters().Angle = pieceAngle;
             mesher.ChangeParameters().InParallel = Standard_True;
             bool controlInterior = attempt > 0;
 #ifdef DEBUG
@@ -2705,18 +3099,49 @@ void MeshPrivateExportSurfaces(
 #endif
             if (controlInterior) {
                 mesher.ChangeParameters().DeflectionInterior = target;
-                mesher.ChangeParameters().AngleInterior = state->deviationAngle;
+                mesher.ChangeParameters().AngleInterior = pieceAngle;
                 mesher.ChangeParameters().EnableControlSurfaceDeflectionAllSurfaces = Standard_True;
             }
             mesher.SetShape(meshingShape);
+            Handle(NativeExportDeadlineProgress) deadlineProgress = underFloor
+                ? new NativeExportDeadlineProgress(&state->cancelled, *underFloorDeadline) : nullptr;
+            Message_ProgressScope deadlineScope(
+                deadlineProgress.IsNull() ? Message_ProgressRange() : deadlineProgress->Start(),
+                "Refine export mesh under the floor", 1);
+            const Message_ProgressRange attemptRange = underFloor ? deadlineScope.Next(1) : meshScope.Next(1);
             if (attempt == 4) {
                 Handle(IMeshTools_Context) context = new BRepMesh_Context();
                 context->SetFaceDiscret(new BRepMesh_FaceDiscret(new ExportParametricFactory(deflection)));
-                mesher.Perform(context, meshScope.Next(1));
+                mesher.Perform(context, attemptRange);
             } else {
-                mesher.Perform(meshScope.Next(1));
+                mesher.Perform(attemptRange);
             }
             ThrowIfCancelled(state);
+            if (underFloor) {
+                if (deadlineProgress->TimeIsUp()) {
+#if DEBUG
+                    NSLog(@"[NativeExportMeshDiagnostic] underFloor attempt=%d time is up", attempt);
+#endif
+                    refuseUnderFloor();
+                }
+                std::int64_t pieceTriangles = 0;
+                for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
+                    TopLoc_Location location;
+                    const auto mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                    if (!mesh.IsNull()) { pieceTriangles += mesh->NbTriangles(); }
+                }
+#if DEBUG
+                NSLog(@"[NativeExportMeshDiagnostic] underFloor attempt=%d target=%.17g standardTriangles=%lld "
+                      "pieceTriangles=%lld done=%d valid=%d secondsLeft=%.3f",
+                    attempt, target, static_cast<long long>(standardTriangles),
+                    static_cast<long long>(pieceTriangles), mesher.IsDone(),
+                    BRepTools::Triangulation(meshingShape, deflection),
+                    std::chrono::duration<double>(*underFloorDeadline - std::chrono::steady_clock::now()).count());
+#endif
+                if (pieceTriangles > kUnderFloorMostStandardTimes * static_cast<double>(standardTriangles)) {
+                    refuseUnderFloor();
+                }
+            }
             if (qualityPreset) {
                 std::int64_t nodes = meshedNodes, triangles = meshedTriangles;
                 for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
@@ -2861,6 +3286,10 @@ NativeExportResult RunNativeExport(
                     "The committed appearance export derivative is invalid.");
             }
             core3d::scene::PrivateExportDerivativeFailure derivativeFailure;
+            // Cone part 3: the derivative builder returns null on any exception;
+            // keep the meshing step's own sentence so USDZ, FBX and GLB say what
+            // STL says instead of the final-UV sentence.
+            std::optional<NativeExportFailure> meshingFailure;
             if (state->meshQuality == Core3DExportMeshQualityViewport) {
                 result.scene = state->sourceScene;
 #ifdef DEBUG
@@ -2892,9 +3321,14 @@ NativeExportResult RunNativeExport(
                         document, *state->sourceScene,
                         state->selectedObjectsOnly,
                         [&](const TopoDS_Shape& shape) {
-                            MeshPrivateExportSurfaces(
-                                shape, state, whole.Next(4),
-                                kOwnSizeFloorMeters / state->sourceScene->metersPerUnit);
+                            try {
+                                MeshPrivateExportSurfaces(
+                                    shape, state, whole.Next(4),
+                                    kOwnSizeFloorMeters / state->sourceScene->metersPerUnit);
+                            } catch (const NativeExportFailure& failure) {
+                                meshingFailure.emplace(failure);
+                                throw;
+                            }
                         }, [&] {
                             return state->cancelled.load(
                                 std::memory_order_acquire);
@@ -2952,6 +3386,7 @@ NativeExportResult RunNativeExport(
                         "Reduce the saved atlas resolution or export fewer "
                         "painted objects.");
                 }
+                if (meshingFailure) { throw *meshingFailure; }
                 throw NativeExportFailure(Core3DNativeExportErrorMeshingFailed,
                     "The private final-UV GLB appearance could not be prepared safely.");
             }
@@ -3070,6 +3505,71 @@ NativeExportResult RunNativeExport(
         }
 
         if (state->exportType == ExportTypeStep) {
+            // Fix list A8 (CTO 30 Nov 10:07): STEP holds solid parts only. A
+            // mesh part is left out of the file instead of refusing STEP for
+            // the whole model; a group keeps its solid parts. Only this
+            // private snapshot's open export transaction is touched.
+            TDF_LabelSequence solidRoots;
+            std::function<void(const TDF_Label&, int)> dropMeshComponents =
+                [&](const TDF_Label& assembly, const int depth) {
+                if (depth > 64) {
+                    throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                        "A group of this model is nested too deeply for STEP.");
+                }
+                TDF_LabelSequence components;
+                XCAFDoc_ShapeTool::GetComponents(assembly, components, Standard_False);
+                for (TDF_LabelSequence::Iterator component(components);
+                     component.More(); component.Next()) {
+                    const Standard_Integer kinds =
+                        document->GeometryKindsForRoot(component.Value());
+                    if (kinds == 0) {
+                        throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                            "A part of this model could not be read for STEP.");
+                    }
+                    if ((kinds & OcctRootHoldsSolid) == 0) {
+                        shapeTool->RemoveComponent(component.Value());
+                        continue;
+                    }
+                    if ((kinds & OcctRootHoldsMesh) != 0) {
+                        TDF_Label referred;
+                        if (!XCAFDoc_ShapeTool::GetReferredShape(component.Value(), referred)
+                            || !XCAFDoc_ShapeTool::IsAssembly(referred)) {
+                            throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                                "A part of this model could not be read for STEP.");
+                        }
+                        dropMeshComponents(referred, depth + 1);
+                    }
+                }
+            };
+            bool droppedInsideGroup = false;
+            for (TDF_LabelSequence::Iterator root(rootLabels); root.More(); root.Next()) {
+                const Standard_Integer kinds = document->GeometryKindsForRoot(root.Value());
+                if (kinds == 0) {
+                    throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                        "A part of this model could not be read for STEP.");
+                }
+                if ((kinds & OcctRootHoldsSolid) == 0) {
+                    continue;
+                }
+                if ((kinds & OcctRootHoldsMesh) != 0) {
+                    if (!XCAFDoc_ShapeTool::IsAssembly(root.Value())) {
+                        throw NativeExportFailure(Core3DNativeExportErrorInvalidState,
+                            "A part of this model could not be read for STEP.");
+                    }
+                    dropMeshComponents(root.Value(), 0);
+                    droppedInsideGroup = true;
+                }
+                solidRoots.Append(root.Value());
+            }
+            if (droppedInsideGroup) {
+                shapeTool->UpdateAssemblies();
+            }
+            if (solidRoots.IsEmpty()) {
+                throw NativeExportFailure(
+                    Core3DNativeExportErrorNoGeometry,
+                    "STEP holds solid parts only, and this model has only mesh parts to export.");
+            }
+            rootLabels = solidRoots;
             // A root part with no name of its own (a Case) gets the name
             // Objects shows for it ("Case 1"), so the STEP PRODUCT carries
             // it. Only this private snapshot's open export transaction is
@@ -3251,6 +3751,7 @@ NativeExportResult RunNativeExport(
                 }
 #endif
                 PreserveOBJMaterialScalars(state, writer);
+                RenameOBJMaterialSections(state, writer);
                 if (!ValidateOBJArtifact(
                         state,
                         writer.ExpectedTextureCount())) {
@@ -3827,7 +4328,7 @@ bool DebugMeshSavedGroupPrivateSurfaces(const TopoDS_Shape& shape) noexcept {
         || objColorConvention > Core3DOBJColorConventionEncoded
         || (exportType != ExportTypeObj && objColorConvention != Core3DOBJColorConventionCurrent)
         || meshQuality < Core3DExportMeshQualityViewport
-        || meshQuality > Core3DExportMeshQualityFine
+        || meshQuality > Core3DExportMeshQualityLight
         || (meshQuality != Core3DExportMeshQualityViewport
             && exportType == ExportTypeStep)
         || (deflectionType != Aspect_TOD_ABSOLUTE

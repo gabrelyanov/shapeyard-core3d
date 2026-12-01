@@ -14,6 +14,8 @@
 #ifndef _RWObj_ObjWriterContext_HeaderFiler
 #define _RWObj_ObjWriterContext_HeaderFiler
 
+#include <cstdio>
+
 #include <Graphic3d_Vec.hxx>
 #include <TCollection_AsciiString.hxx>
 #include <TColStd_IndexedDataMapOfStringString.hxx>
@@ -73,6 +75,13 @@ public:
 
   //! Writing a vector
   Standard_EXPORT bool WriteTexCoord (const Graphic3d_Vec2& theValue);
+
+  //! Shapeyard: writing an object name ("o <name>"), one per part, so an
+  //! importer that splits by object (Blender 5.3 does by default) keeps parts
+  //! apart and named instead of one mesh named after the file.
+  bool WriteObject (const TCollection_AsciiString& theValue) {
+    return myFile != NULL && std::fprintf(myFile, "o %s\n", theValue.ToCString()) >= 0;
+  }
 
   //! Writing a group name
   Standard_EXPORT bool WriteGroup (const TCollection_AsciiString& theValue);

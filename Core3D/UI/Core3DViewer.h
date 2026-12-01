@@ -590,6 +590,8 @@ namespace core3d {
     bool isBooleanResult(const std::string& entity) noexcept;
     //! True when the part is stored as a triangle mesh, not as a solid (read only).
     bool isTriangleMeshPart(const std::string& entity) noexcept;
+    //! Fix list A4: the part keeps the saved hole Hole size resizes, of the kind a Ramp makes fixed.
+    bool hasResizableSavedHole(const std::string& entity) noexcept;
     //! The same point and direction in the part's own coordinates (document
     //! units, before its placement), for the saved-hole command.
     bool partLocalAnchor(const std::string& entity, const gp_Pnt& worldPoint,
@@ -731,6 +733,8 @@ namespace core3d {
         static bool attachModelingCreationPermit(const std::shared_ptr<NativeSolidWork>& work,
             std::shared_ptr<NativeModelingCommitPermit> permit) noexcept;
         OrdinaryEditResult commitNativeSolid(const std::shared_ptr<NativeSolidWork>& work) noexcept;
+        // True for a Case (enclosure) source edit that replays a kept edge treatment.
+        static bool isCaseEditWithKeptEdgeTreatment(const std::shared_ptr<NativeSolidWork>& work) noexcept;
         
         void showGrid(bool show);
         
@@ -833,6 +837,15 @@ namespace core3d {
         void debugSetOrdinaryVisibilityAfterRepairFailures(int count) noexcept {
             _debugOrdinaryVisibilityAfterRepairFailures = count > 0 ? count : 0;
         }
+        //! Fix list A9: the check editSavedGroup last refused on ("" after a commit); static strings only.
+        const char* debugLastSavedGroupRefusal() const noexcept { return _debugLastSavedGroupRefusal; }
+        //! The member (0-based, the group's order) the refusal names, or -1.
+        int debugLastSavedGroupRefusalRecord() const noexcept { return _debugLastSavedGroupRefusalRecord; }
+        //! Fix list C2 (Astra C6-4): the check frameModel last refused on ("" after a framing); static strings only.
+        const char* debugLastFrameRefusal() const noexcept { return _debugLastFrameRefusal; }
+        //! The scene instances the last frameModel saw, and how many it framed.
+        int debugLastFrameInstances() const noexcept { return _debugLastFrameInstances; }
+        int debugLastFrameUsed() const noexcept { return _debugLastFrameUsed; }
 #endif
         //! Operations: 0 create, 1 rename, 2 ungroup, 3 hide, 4 show, 5 reset authored origin.
         OrdinaryEditResult editSavedGroup(int operation, const std::string& groupIdentifier,
@@ -1353,6 +1366,13 @@ namespace core3d {
         int _debugOrdinaryRepairFailures = 0;
         int _debugOrdinaryCreationAfterRepairFailures = 0;
         int _debugOrdinaryVisibilityAfterRepairFailures = 0;
+        const char* _debugLastSavedGroupRefusal = "";
+        int _debugLastSavedGroupRefusalRecord = -1;
+        const char* _debugLastVisibilityAdmitRefusal = "";
+        int _debugLastVisibilityAdmitRecord = -1;
+        const char* _debugLastFrameRefusal = "";
+        int _debugLastFrameInstances = -1;
+        int _debugLastFrameUsed = -1;
         int _debugOrdinaryRedrawFailures = 0;
         int _debugOrdinaryOwnerResolutionFailures = 0;
         int _debugOrdinaryRedrawAttempts = 0;

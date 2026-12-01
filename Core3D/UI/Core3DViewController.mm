@@ -5708,6 +5708,45 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     completion(inserted, inserted > 0 ? gaps : 0, inserted > 0 ? tooLarge : 0);
 }
 
+// The redraw after a face material replaces every part's drawing and drops the picked faces;
+// pick the same faces again, found by the part's label and the face's place in its face list.
+static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& context, const Handle(OcctDocument)& doc,
+    const std::vector<std::pair<TDF_Label, Standard_Integer>>& repicks) {
+    if (!repicks.empty()) {
+        try {
+            OCC_CATCH_SIGNALS
+            AIS_ListOfInteractive shown;
+            context->DisplayedObjects(AIS_KOI_Shape, -1, shown);
+            for (AIS_ListIteratorOfListOfInteractive it(shown); it.More(); it.Next()) {
+                const auto drawn = Handle(AIS_Shape)::DownCast(it.Value());
+                if (drawn.IsNull() || drawn->Shape().IsNull()) continue;
+                const auto label = doc->ShapeLabel(drawn);
+                if (label.IsNull()) continue;
+                TopTools_IndexedMapOfShape faces;
+                bool mapped = false;
+                for (const auto& pick : repicks) {
+                    if (!pick.first.IsEqual(label)) continue;
+                    if (!mapped) { TopExp::MapShapes(drawn->Shape(), TopAbs_FACE, faces); mapped = true; }
+                    if (pick.second > faces.Extent()) continue;
+                    const TopoDS_Shape& face = faces.FindKey(pick.second);
+                    const Handle(SelectMgr_Selection)& selection =
+                        drawn->Selection(AIS_Shape::SelectionMode(TopAbs_FACE));
+                    if (selection.IsNull()) continue;
+                    for (const auto& sensitive : selection->Entities()) {
+                        if (sensitive.IsNull() || sensitive->BaseSensitive().IsNull()) continue;
+                        const auto owner = Handle(StdSelect_BRepOwner)::DownCast(
+                            sensitive->BaseSensitive()->OwnerId());
+                        if (owner.IsNull() || !owner->HasShape() || !owner->Shape().IsSame(face)) continue;
+                        if (!context->IsSelected(owner)) context->AddOrRemoveSelected(owner, Standard_False);
+                        break;
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+}
+
 -(void)core3d_updateSelectedFacesWithPBR:(Core3DPBRMaterial*)pbr
                                 preset:(Core3DMaterial*)preset
                                  color:(Core3DColor*)color {
@@ -5822,39 +5861,7 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         if (index > 0) repicks.emplace_back(style.root, index);
     }
     (void)viewer->redrawDocument();
-    if (!repicks.empty()) {
-        try {
-            OCC_CATCH_SIGNALS
-            AIS_ListOfInteractive shown;
-            context->DisplayedObjects(AIS_KOI_Shape, -1, shown);
-            for (AIS_ListIteratorOfListOfInteractive it(shown); it.More(); it.Next()) {
-                const auto drawn = Handle(AIS_Shape)::DownCast(it.Value());
-                if (drawn.IsNull() || drawn->Shape().IsNull()) continue;
-                const auto label = doc->ShapeLabel(drawn);
-                if (label.IsNull()) continue;
-                TopTools_IndexedMapOfShape faces;
-                bool mapped = false;
-                for (const auto& pick : repicks) {
-                    if (!pick.first.IsEqual(label)) continue;
-                    if (!mapped) { TopExp::MapShapes(drawn->Shape(), TopAbs_FACE, faces); mapped = true; }
-                    if (pick.second > faces.Extent()) continue;
-                    const TopoDS_Shape& face = faces.FindKey(pick.second);
-                    const Handle(SelectMgr_Selection)& selection =
-                        drawn->Selection(AIS_Shape::SelectionMode(TopAbs_FACE));
-                    if (selection.IsNull()) continue;
-                    for (const auto& sensitive : selection->Entities()) {
-                        if (sensitive.IsNull() || sensitive->BaseSensitive().IsNull()) continue;
-                        const auto owner = Handle(StdSelect_BRepOwner)::DownCast(
-                            sensitive->BaseSensitive()->OwnerId());
-                        if (owner.IsNull() || !owner->HasShape() || !owner->Shape().IsSame(face)) continue;
-                        if (!context->IsSelected(owner)) context->AddOrRemoveSelected(owner, Standard_False);
-                        break;
-                    }
-                }
-            }
-        } catch (...) {
-        }
-    }
+    Core3DRepickFacesAfterRedraw(context, doc, repicks);
     [self.materialController didChangeSelectionWithMaterials:@[] colors:@[]];
     [self.materialController didChangeSelectionWithPBRMaterials:values];
     context->UpdateCurrentViewer();
@@ -6376,6 +6383,13 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
             @"valid":@(BRepCheck_Analyzer(source.original.shape,Standard_True).IsValid()?YES:NO)};
     }catch(...){return nil;}
 }
+#ifdef DEBUG
+- (NSString *)debugColourFailureText {
+    if(![NSThread isMainThread]||!GLController||!GLController.viewer)return nil;
+    try{auto owner=GLController.viewer->getDocument();if(owner.IsNull())return nil;
+        return [NSString stringWithUTF8String:owner->DebugColourFailure().c_str()];}catch(...){return nil;}
+}
+#endif
 - (NSDictionary<NSString *,id> *)debugScalarPBREvidence:(NSString *)entity {
     return [self debugScalarPBREvidence:entity allowUnboundMaterial:NO];
 }
@@ -6794,6 +6808,154 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
                            | UIStateChangingHistory];
 }
 
+// Fix list A7 (CTO 29 Nov 16:20): with faces picked, a picture goes onto those faces only. It is the
+// picked face's own material (the face sub-shape label a face colour also uses), copied from the face's
+// current look with the picture added; the part's own material and its other faces are untouched.
+// One command, one Undo step; the faces stay picked after the redraw.
+-(BOOL)core3d_updateSelectedFacesWithBaseColorTexture:(const Handle(Image_Texture)&)authoredTexture
+                                                error:(NSError* _Nullable * _Nullable)error {
+    const auto viewer = GLController.viewer;
+    const auto context = viewer->AisContext();
+    const auto doc = viewer->getDocument();
+    const auto transaction = doc->ChangeDocument();
+    if (transaction.IsNull() || transaction->HasOpenCommand()) {
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnavailable,
+            @"Finish the current modeling operation before editing a texture.");
+    }
+    const auto shapes = XCAFDoc_DocumentTool::ShapeTool(transaction->Main());
+    if (shapes.IsNull()) {
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnavailable,
+            @"The material editor is not ready.");
+    }
+    struct FacePicture {
+        Handle(AIS_Shape) presentation;
+        TDF_Label root;
+        TopoDS_Shape face;
+        XCAFDoc_VisMaterialPBR material;
+        Handle(Image_Texture) emissive;
+    };
+    std::vector<FacePicture> pending;
+    Core3DTextureAuthoringBudget budget;
+#ifdef DEBUG
+    budget.maximumObjects = static_cast<Standard_Size>(_debugMaximumTextureAuthoringObjects);
+#endif
+    try {
+        for (context->InitSelected(); context->MoreSelected(); context->NextSelected()) {
+            const auto presentation = Handle(AIS_Shape)::DownCast(context->SelectedInteractive());
+            const auto owner = Handle(StdSelect_BRepOwner)::DownCast(context->SelectedOwner());
+            const auto root = presentation.IsNull() ? TDF_Label() : doc->ShapeLabel(presentation);
+            if (presentation.IsNull() || owner.IsNull() || !owner->HasShape()
+                || owner->Shape().ShapeType() != TopAbs_FACE || root.IsNull()
+                || !doc->IsPresentationEditable(presentation)
+                || !doc->IsEditableFreeSimpleDefinitionLabel(root)
+                || !doc->IsFaceOfCurrentShape(root, owner->Shape())) {
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+                    @"Pick faces of one editable part before choosing a picture.");
+            }
+            const auto face = owner->Shape();
+            if (std::any_of(pending.begin(), pending.end(), [&](const auto& old) {
+                    return old.root.IsEqual(root) && old.face.IsSame(face); })) continue;
+            if (pending.size() >= 64) {
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+                    @"Pick fewer faces before choosing a picture.");
+            }
+            if (!Core3DHasCompleteCachedTextureCoordinates(face, budget)) {
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorMissingTextureCoordinates,
+                    @"Every selected face needs existing usable texture coordinates.");
+            }
+            TDF_Label faceLabel;
+            shapes->FindSubShape(root, face, faceLabel);
+            const auto materialLabel = faceLabel.IsNull()
+                || XCAFDoc_VisMaterialTool::GetShapeMaterial(faceLabel).IsNull() ? root : faceLabel;
+            if (!doc->SupportsBaseColorTextureEditingForLabel(materialLabel)) {
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+                    @"This material contains texture maps that cannot be edited safely.");
+            }
+            XCAFDoc_VisMaterialPBR material;
+            if (!doc->TryEffectivePBRMaterialForLabel(materialLabel, material))
+                material = Core3DLegacyPBRMaterial(doc->MaterialNameForLabel(materialLabel),
+                                                   doc->ColorNameForLabel(materialLabel));
+            Handle(Image_Texture) emissive;
+            if (!material.EmissiveTexture.IsNull()) {
+                if (!Core3DValidateAuthoredTexture(material.EmissiveTexture)) {
+                    return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+                        @"The existing emissive texture cannot be preserved safely.");
+                }
+                emissive = material.EmissiveTexture;
+            }
+            material.BaseColorTexture = authoredTexture;
+            pending.push_back({presentation, root, face, material, emissive});
+        }
+    } catch (...) {
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
+            @"Pick faces of one editable part before choosing a picture.");
+    }
+    if (pending.empty()) {
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorNoSelection,
+            @"Select at least one editable object.");
+    }
+    try {
+        transaction->NewCommand();
+        if (!transaction->HasOpenCommand()) {
+            return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                @"The texture edit could not be started.");
+        }
+        std::vector<OcctPBRMaterialUpdate> updates;
+        for (const auto& picture : pending) {
+            // Children 1...12 of a part hold its numbers and feature records; reserve them before the
+            // first AddSubShape, as the face colour route does.
+            Standard_Integer highWater = 12;
+            for (TDF_ChildIterator child(picture.root, Standard_False); child.More(); child.Next())
+                highWater = std::max(highWater, child.Value().Tag());
+            const Handle(TDF_TagSource) tags = TDF_TagSource::Set(picture.root);
+            if (tags.IsNull()) {
+                Core3DAbortCommandNoThrow(transaction);
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                    @"The texture edit could not be saved.");
+            }
+            tags->Set(std::max(highWater, tags->Get()));
+            const auto label = shapes->AddSubShape(picture.root, picture.face);
+            if (label.IsNull()) {
+                Core3DAbortCommandNoThrow(transaction);
+                return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                    @"The texture edit could not be saved.");
+            }
+            updates.push_back({label, picture.material, authoredTexture, picture.emissive});
+        }
+        if (!doc->SaveObjectPBRMaterials(updates) || !transaction->CommitCommand()) {
+            Core3DAbortCommandNoThrow(transaction);
+            return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+                @"The texture edit could not be saved.");
+        }
+    } catch (...) {
+        Core3DAbortCommandNoThrow(transaction);
+        return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
+            @"The texture edit could not be committed.");
+    }
+    doc->NotifyChanges();
+    NSMutableArray<Core3DPBRMaterial*>* values = [NSMutableArray array];
+    std::vector<std::pair<TDF_Label, Standard_Integer>> repicks;
+    for (const auto& picture : pending) {
+        doc->LoadObjectMeterial(picture.root, picture.presentation);
+        context->Redisplay(picture.presentation, Standard_False);
+        auto value = Core3DMakePBRMaterial(picture.material, YES, YES, NO, NO, NO, NO);
+        if (value) [values addObject:value];
+        TopTools_IndexedMapOfShape oldFaces;
+        if (!picture.presentation->Shape().IsNull())
+            TopExp::MapShapes(picture.presentation->Shape(), TopAbs_FACE, oldFaces);
+        const Standard_Integer index = oldFaces.FindIndex(picture.face);
+        if (index > 0) repicks.emplace_back(picture.root, index);
+    }
+    (void)viewer->redrawDocument();
+    Core3DRepickFacesAfterRedraw(context, doc, repicks);
+    [self.materialController didChangeSelectionWithMaterials:@[] colors:@[]];
+    [self.materialController didChangeSelectionWithPBRMaterials:values];
+    context->UpdateCurrentViewer();
+    [self viewDidChangeViewportPresentationState];
+    [self sendNotifyUIState:UIStateChangingApplyMaterial | UIStateChangingHistory];
+    return YES;
+}
+
 -(BOOL)updateSelectionWithBaseColorTextureData:(NSData*)textureData
                                      mediaType:(NSString*)mediaType
                                          error:(NSError* _Nullable * _Nullable)error {
@@ -6842,6 +7004,9 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         return Core3DTextureAuthoringFailure(
             error, Core3DTextureAuthoringErrorUnavailable,
             @"Finish the current modeling operation before editing a texture.");
+    }
+    if (self.currentSelectionType == PrimitiveSelectionTypeFace) {
+        return [self core3d_updateSelectedFacesWithBaseColorTexture:authoredTexture error:error];
     }
 
     struct PendingTextureStyle {
@@ -8365,6 +8530,8 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
                     change.shape = before.resolvedRepresentation == OcctGeometryRepresentation::TriangleMesh
                         ? BRepBuilderAPI_Copy(before.shape, Standard_True, Standard_True).Shape()
                         : BRepBuilderAPI_Transform(before.shape, scale, Standard_True).Shape();
+                    // As the Scale handle and typed sizes send it (M14-1 1A): painted faces follow the rebuild.
+                    change.faceColourMap = gp_GTrsf(scale);
                 } else {
                     change.transform.SetScaleFactor(2.0);
                     if (mode == 4) {
@@ -10020,6 +10187,23 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     if(!reason)return @"";
     const int detail=_debugLastCutRefusal->detail.load();
     return detail<0?[NSString stringWithUTF8String:reason]:[NSString stringWithFormat:@"%s status=%d",reason,detail];
+}
+
+- (NSString *)debugLastSavedGroupRefusalReason {
+    if(!NSThread.isMainThread||!_isSetuped||GLController==nil||GLController.viewer==nullptr)return @"";
+    const char* reason=GLController.viewer->debugLastSavedGroupRefusal();
+    NSString *words=reason?([NSString stringWithUTF8String:reason]?:@""):@"";
+    const int record=GLController.viewer->debugLastSavedGroupRefusalRecord();
+    return (record<0||words.length==0)?words:[NSString stringWithFormat:@"%@#%d",words,record];
+}
+
+- (NSString *)debugLastFrameRefusalReason {
+    if(!NSThread.isMainThread||!_isSetuped||GLController==nil||GLController.viewer==nullptr)return @"";
+    const char* reason=GLController.viewer->debugLastFrameRefusal();
+    NSString *words=reason?([NSString stringWithUTF8String:reason]?:@""):@"";
+    if(words.length==0)return words;
+    return [NSString stringWithFormat:@"%@ n=%d used=%d",words,
+        GLController.viewer->debugLastFrameInstances(),GLController.viewer->debugLastFrameUsed()];
 }
 
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
@@ -22043,6 +22227,7 @@ static bool Core3DPublishCommittedSpatialSweep(
 #if DEBUG
                 const auto timingCommitStart = std::chrono::steady_clock::now();
 #endif
+                const bool caseEditWithKeptTreatment = core3d::Core3DViewer::isCaseEditWithKeptEdgeTreatment(pendingWork);
                 const auto native = currentViewer->commitNativeSolid(pendingWork);
 #if DEBUG
                 const auto timingCommitEnd = std::chrono::steady_clock::now();
@@ -22062,9 +22247,15 @@ static bool Core3DPublishCommittedSpatialSweep(
                     case core3d::OrdinaryEditResult::Invalid: result = Core3DProfileConstructionResultRejected; break;
                     case core3d::OrdinaryEditResult::OutcomeUnknown: result = Core3DProfileConstructionResultRecoveryRequired; break;
                     case core3d::OrdinaryEditResult::RetryableFailure: result = Core3DProfileConstructionResultFailed; break;
-                    case core3d::OrdinaryEditResult::BudgetRefused: result = Core3DProfileConstructionResultRejected; break;
+                    case core3d::OrdinaryEditResult::BudgetRefused:
+                        result = caseEditWithKeptTreatment ? Core3DProfileConstructionResultTooManyBevelledEdges
+                            : Core3DProfileConstructionResultRejected;
+                        break;
                 }
                 if(result!=Core3DProfileConstructionResultCommitted)CORE3D_CUT_NOTE("commit.ordinary-result");
+#if DEBUG
+                if(result!=Core3DProfileConstructionResultCommitted)std::fprintf(stderr,"M111_COMMIT ordinary=%d result=%d\n",int(native),int(result));
+#endif
 #if DEBUG
                 if(deadlineTicket)deadlineTicket->_phase.store(Core3DDebugNativeSolidDeadlinePhase::CommitReturned);
 #endif
@@ -22580,6 +22771,42 @@ static bool Core3DPublishCommittedSpatialSweep(
     return released ? values : nil;
 }
 
+#if DEBUG
+// R16F-1 (round 16, fix release): after a stored Ramp the app reads it back
+// through the two calls below (owner values, then the edge re-pick). Each of
+// their silent refusals names its guard on standard error, tag first like the
+// R179 traces, with the edit-readiness predicates this file can read, so the
+// native check's capture says which one refused. Debug only; no check, order
+// or result changes, and Release has none of it.
+static void Core3DR16F1PickRefused(const char *call, const char *guard,
+                                   const std::shared_ptr<core3d::Core3DViewer> &viewer) noexcept {
+    int canBegin = -1, unresolved = -1, rawR2 = -1, openCommand = -1, booleanBlocks = -1;
+    try {
+        if (viewer) {
+            canBegin = viewer->canBeginCommittedEdit() ? 1 : 0;
+            unresolved = viewer->hasUnresolvedOrdinaryEdit() ? 1 : 0;
+            rawR2 = viewer->hasActiveRawR2BevelPreview() ? 1 : 0;
+            const Handle(OcctDocument) document = viewer->getDocument();
+            if (!document.IsNull()) {
+                booleanBlocks = document->NativeBooleanOwnerBlocksOtherWork() ? 1 : 0;
+                if (!document->Document().IsNull())
+                    openCommand = document->Document()->HasOpenCommand() ? 1 : 0;
+            }
+        }
+    } catch (...) {
+    }
+    std::fprintf(stderr,
+        "R16F1_PICK refused call=%s guard=%s canBegin=%d unresolved=%d rawR2=%d"
+        " openCommand=%d booleanBlocks=%d\n",
+        call, guard, canBegin, unresolved, rawR2, openCommand, booleanBlocks);
+}
+#define CORE3D_R16F1_PICK(call, guard) \
+    Core3DR16F1PickRefused(call, guard, GLController == nil \
+        ? std::shared_ptr<core3d::Core3DViewer>() : GLController.viewer)
+#else
+#define CORE3D_R16F1_PICK(call, guard) ((void)0)
+#endif
+
 - (NSArray<Core3DVariableFilletOwnerValues *> *)
     variableFilletOwnerValuesForEntityIdentifier:(NSString *)entityIdentifier {
     if (![NSThread isMainThread] || !_isSetuped || _isLoading.load()
@@ -22587,14 +22814,23 @@ static bool Core3DPublishCommittedSpatialSweep(
         || entityIdentifier.length == 0 || entityIdentifier.length > 128
         || !entityIdentifier.UTF8String || GLController == nil
         || GLController.viewer == nullptr
-        || !GLController.viewer->canBeginCommittedEdit()) return @[];
+        || !GLController.viewer->canBeginCommittedEdit()) {
+        CORE3D_R16F1_PICK("owners", "entry");
+        return @[];
+    }
     try {
         const Handle(OcctDocument) document = GLController.viewer->getDocument();
         if (document.IsNull() || document->Document().IsNull()
-            || document->Document()->HasOpenCommand()) return @[];
+            || document->Document()->HasOpenCommand()) {
+            CORE3D_R16F1_PICK("owners", "document");
+            return @[];
+        }
         const auto shapes =
             XCAFDoc_DocumentTool::ShapeTool(document->Document()->Main());
-        if (shapes.IsNull()) return @[];
+        if (shapes.IsNull()) {
+            CORE3D_R16F1_PICK("owners", "shape-tool");
+            return @[];
+        }
         TDF_LabelSequence roots;
         shapes->GetFreeShapes(roots);
         TDF_Label carrier;
@@ -22602,17 +22838,24 @@ static bool Core3DPublishCommittedSpatialSweep(
             [entityIdentifier lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
         for (Standard_Integer index = 1; index <= roots.Length(); ++index) {
             if (document->EntityIdentifierForLabel(roots.Value(index)) == entity) {
-                if (!carrier.IsNull()) return @[];
+                if (!carrier.IsNull()) {
+                    CORE3D_R16F1_PICK("owners", "carrier-twice");
+                    return @[];
+                }
                 carrier = roots.Value(index);
             }
         }
         double metersPerUnit = 0;   // millimetres in a project made by 5.34 (DocumentLengthUnit.hxx)
         if (carrier.IsNull()
             || !core3d::document_length_unit::Read(
-                document->Document(), metersPerUnit)) return @[];
+                document->Document(), metersPerUnit)) {
+            CORE3D_R16F1_PICK("owners", carrier.IsNull() ? "carrier-missing" : "length-unit");
+            return @[];
+        }
         return Core3DVariableFilletOwnerValuesForDocument(
             document, carrier, entityIdentifier, metersPerUnit);
     } catch (...) {
+        CORE3D_R16F1_PICK("owners", "exception");
         return @[];
     }
 }
@@ -27962,17 +28205,26 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
         || ![featureIdentifier isKindOfClass:NSData.class]
         || featureIdentifier.length != 16 || GLController == nil
         || GLController.viewer == nullptr
-        || !GLController.viewer->canBeginCommittedEdit()) return NO;
+        || !GLController.viewer->canBeginCommittedEdit()) {
+        CORE3D_R16F1_PICK("select-issued-edge", "entry");
+        return NO;
+    }
     try {
         const auto viewer = GLController.viewer;
         const Handle(OcctDocument) document = viewer->getDocument();
         const Handle(TDocStd_Document) native =
             document.IsNull() ? Handle(TDocStd_Document)() : document->Document();
         if (document.IsNull() || native.IsNull() || native->HasOpenCommand()
-            || viewer->AisContext().IsNull()) return NO;
+            || viewer->AisContext().IsNull()) {
+            CORE3D_R16F1_PICK("select-issued-edge", "document");
+            return NO;
+        }
 
         const auto shapes = XCAFDoc_DocumentTool::ShapeTool(native->Main());
-        if (shapes.IsNull()) return NO;
+        if (shapes.IsNull()) {
+            CORE3D_R16F1_PICK("select-issued-edge", "shape-tool");
+            return NO;
+        }
         TDF_LabelSequence roots;
         shapes->GetFreeShapes(roots);
         TDF_Label carrier;
@@ -27980,25 +28232,37 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
             [entityIdentifier lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
         for (Standard_Integer index = 1; index <= roots.Length(); ++index) {
             if (document->EntityIdentifierForLabel(roots.Value(index)) == entity) {
-                if (!carrier.IsNull()) return NO;
+                if (!carrier.IsNull()) {
+                    CORE3D_R16F1_PICK("select-issued-edge", "carrier-twice");
+                    return NO;
+                }
                 carrier = roots.Value(index);
             }
         }
         double metersPerUnit = 0;   // millimetres in a project made by 5.34 (DocumentLengthUnit.hxx)
         if (carrier.IsNull()
-            || !core3d::document_length_unit::Read(native, metersPerUnit))
+            || !core3d::document_length_unit::Read(native, metersPerUnit)) {
+            CORE3D_R16F1_PICK("select-issued-edge",
+                carrier.IsNull() ? "carrier-missing" : "length-unit");
             return NO;
+        }
         NSArray<Core3DVariableFilletOwnerValues *> *values =
             Core3DVariableFilletOwnerValuesForDocument(
                 document, carrier, entityIdentifier, metersPerUnit);
         Core3DVariableFilletOwnerValues *matched = nil;
         for (Core3DVariableFilletOwnerValues *value in values) {
             if ([value.featureIdentifier isEqualToData:featureIdentifier]) {
-                if (matched) return NO;
+                if (matched) {
+                    CORE3D_R16F1_PICK("select-issued-edge", "feature-twice");
+                    return NO;
+                }
                 matched = value;
             }
         }
-        if (!matched) return NO;
+        if (!matched) {
+            CORE3D_R16F1_PICK("select-issued-edge", "feature-missing");
+            return NO;
+        }
 
         Handle(AIS_Shape) presentation;
         AIS_ListOfInteractive displayed;
@@ -28016,37 +28280,69 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
                 || !document->IsPresentationEditable(candidate)
                 || (representation != OcctGeometryRepresentation::BRep
                     && representation
-                        != OcctGeometryRepresentation::LegacyUnknown)) return NO;
+                        != OcctGeometryRepresentation::LegacyUnknown)) {
+                CORE3D_R16F1_PICK("select-issued-edge", !presentation.IsNull()
+                    ? "presentation-twice" : candidate.IsNull() || candidate->Shape().IsNull()
+                    ? "presentation-shape" : !document->IsPresentationEditable(candidate)
+                    ? "presentation-not-editable" : "presentation-representation");
+                return NO;
+            }
             presentation = candidate;
         }
-        if (presentation.IsNull()) return NO;
+        if (presentation.IsNull()) {
+            CORE3D_R16F1_PICK("select-issued-edge", "presentation-missing");
+            return NO;
+        }
 
         TopTools_IndexedMapOfShape edges;
         TopExp::MapShapes(presentation->Shape(), TopAbs_EDGE, edges);
         const uint32_t topologyIndex = matched.issuedEdgeTopologyIndex;
-        if (topologyIndex >= static_cast<uint32_t>(edges.Extent())) return NO;
+        if (topologyIndex >= static_cast<uint32_t>(edges.Extent())) {
+            CORE3D_R16F1_PICK("select-issued-edge", "topology-index");
+            return NO;
+        }
         const TopoDS_Edge canonicalEdge =
             TopoDS::Edge(edges.FindKey(Standard_Integer(topologyIndex) + 1));
         if (canonicalEdge.IsNull() || canonicalEdge.Closed()
-            || BRep_Tool::Degenerated(canonicalEdge)) return NO;
+            || BRep_Tool::Degenerated(canonicalEdge)) {
+            CORE3D_R16F1_PICK("select-issued-edge", "edge-closed");
+            return NO;
+        }
+        // R16F-1 (round 16): the part is already rounded, so the edge at the
+        // owner's issued index is an edge of the ROUNDED shape. After a Ramp
+        // with Start = End that edge is often a circular arc of the rounding,
+        // whose carrier curve is periodic though the edge itself is open; the
+        // old IsPeriodic() refusal ended every such read-back (and the Objects
+        // edit route) as "could not confirm". The capture that follows reads
+        // the retained owner's own anchor, not this edge's geometry, so only
+        // a closed, degenerate or empty edge is refused here.
         BRepAdaptor_Curve curve(canonicalEdge);
-        if (curve.IsClosed() || curve.IsPeriodic()
+        if (curve.IsClosed()
             || !std::isfinite(curve.FirstParameter())
             || !std::isfinite(curve.LastParameter())
             || curve.LastParameter() - curve.FirstParameter()
-                <= Precision::PConfusion()) return NO;
+                <= Precision::PConfusion()) {
+            CORE3D_R16F1_PICK("select-issued-edge", "edge-curve");
+            return NO;
+        }
 
         const Handle(AIS_InteractiveContext) selection = viewer->AisContext();
         std::vector<Handle(SelectMgr_EntityOwner)> previousOwners;
         for (selection->InitSelected(); selection->MoreSelected();
              selection->NextSelected()) {
             const Handle(SelectMgr_EntityOwner) owner = selection->SelectedOwner();
-            if (owner.IsNull()) return NO;
+            if (owner.IsNull()) {
+                CORE3D_R16F1_PICK("select-issued-edge", "previous-owner");
+                return NO;
+            }
             previousOwners.push_back(owner);
         }
         const PrimitiveSelectionType previousMode = _currentSelectionType;
         if ([self trySetSelectionType:PrimitiveSelectionTypeEdge]
-                != Core3DSelectionTypeChangeResultSucceeded) return NO;
+                != Core3DSelectionTypeChangeResultSucceeded) {
+            CORE3D_R16F1_PICK("select-issued-edge", "edge-mode");
+            return NO;
+        }
 
         const auto restorePreviousSelection = [&]() noexcept {
             try {
@@ -28067,6 +28363,7 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
         if (!interactor
             || interactor->getSelectionMode() != core3d::ShapeSelectionMode::Edge
             || !interactor->selectionModeAuthorityIsExact()) {
+            CORE3D_R16F1_PICK("select-issued-edge", "edge-mode-authority");
             restorePreviousSelection();
             return NO;
         }
@@ -28078,6 +28375,7 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
                 canonicalEdge, presentation, 0, Standard_True);
         selection->AddOrRemoveSelected(owner, Standard_False);
         if (!owner->IsSelected()) {
+            CORE3D_R16F1_PICK("select-issued-edge", "edge-not-selected");
             restorePreviousSelection();
             return NO;
         }
@@ -28087,11 +28385,13 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
             ++selectedCount;
             if (selection->SelectedOwner() != owner
                 || selection->SelectedInteractive() != presentation) {
+                CORE3D_R16F1_PICK("select-issued-edge", "selection-other");
                 restorePreviousSelection();
                 return NO;
             }
         }
         if (selectedCount != 1) {
+            CORE3D_R16F1_PICK("select-issued-edge", "selection-count");
             restorePreviousSelection();
             return NO;
         }
@@ -28099,6 +28399,7 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
         [GLController requestRender];
         return YES;
     } catch (...) {
+        CORE3D_R16F1_PICK("select-issued-edge", "exception");
         return NO;
     }
 }
@@ -29606,6 +29907,11 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
     return [GLController core3d_documentWouldSave];
 }
 
+- (NSData *)committedDocumentDataNow {
+    if (![NSThread isMainThread] || _isLoading || !_isSetuped || GLController == nil) return nil;
+    return [GLController core3d_committedDocumentDataNow];
+}
+
 - (NSData *)thumbData {
     return [GLController thumbData];
 }
@@ -29832,5 +30138,19 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
 - (NSInteger)numberOfDisplayedShapes {
     return [GLController numberOfDisplayedShapes];
 }
+
+- (void)setCleanViewLook:(BOOL)cleanViewLook {
+    [GLController setCleanViewLook:cleanViewLook];
+}
+
+- (BOOL)cleanViewLook {
+    return GLController != nil && [GLController isCleanViewLook];
+}
+
+#ifdef DEBUG
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState {
+    return GLController != nil ? [GLController debugCleanViewState] : @{};
+}
+#endif
 
 @end

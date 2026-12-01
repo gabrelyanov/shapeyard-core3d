@@ -38,6 +38,13 @@ enum class FaultPoint : std::uint8_t {
 
 enum class EditIntent : std::uint8_t { Ordinary = 0, ReverseDirection };
 
+//! Fix list A4 (29 Nov): the check inside OcctDocument's staging of a Ramp
+//! that last said no, in plain words ("" when it staged). Main thread only.
+inline std::string& LastStageRefusal() noexcept {
+    static std::string step;
+    return step;
+}
+
 struct Capture final {
     OcctExactLabelReceipt exact;
     bool present = false;
@@ -271,6 +278,11 @@ struct Result final {
     // R13P-4: the whole document was drawn again to settle the fence; the
     // caller refreshes its selection and render state.
     bool settledByRedraw = false;
+    // Fix list A4 (29 Nov): the step of Apply that refused, in plain words
+    // ("" when it did not refuse), so a check can name it. An owned copy:
+    // LastStageRefusal() is reassigned by later staging checks (CTO review
+    // 29 Nov 16:50, item 1).
+    std::string refusedAt;
 };
 
 inline bool SameCapture(const Capture& first, const Capture& second) noexcept {
@@ -312,19 +324,36 @@ inline bool Prepare(OcctDocument& document, const TDF_Label& label,
             || !document.CaptureVariableRadiusFilletOwner(label, prepared.before)
             || !prepared.before.valid()
             || !ReadShape(candidateShapeBytes, prepared.candidate)
-            || fault == FaultPoint::Prepare
-            || !NormalizeIdentity(prepared.before, requestedLaw, prepared.lawBytes, intent))
+            || fault == FaultPoint::Prepare) {
             return false;
+        }
+        // Round 17 model 11, M11-2: a Ramp on another edge of a part that
+        // already holds one is a new Ramp on the part as it is now. Its owner
+        // replaces the old one inside the same step (the first Ramp stays in
+        // the shape, as a fixed round), so one Undo gives the old owner back.
+        const bool anotherEdge = prepared.before.present
+            && topologyIndex != prepared.before.topologyIndex
+            && intent == EditIntent::Ordinary;
+        if (anotherEdge) {
+            prepared.lawBytes = requestedLaw;
+            if (!CanonicalLaw(prepared.lawBytes)) {
+                return false;
+            }
+        } else if (!NormalizeIdentity(prepared.before, requestedLaw, prepared.lawBytes, intent)) {
+            return false;
+        }
         UUID feature = prepared.before.feature;
         std::vector<std::uint8_t> base = prepared.before.baseBytes;
-        if (!prepared.before.present) {
+        if (!prepared.before.present || anotherEdge) {
             if (!MintFeature(feature)) return false;
             base = prepared.before.currentBytes;
         } else {
             topologyIndex = prepared.before.topologyIndex;
         }
         if (!EncodeOwner(feature, topologyIndex, prepared.lawBytes,
-                         base, prepared.ownerBytes)) return false;
+                         base, prepared.ownerBytes)) {
+            return false;
+        }
 
         dependent_replay::Candidate replayCandidate;
         replayCandidate.targetEntityIdentifier =
@@ -387,7 +416,10 @@ public:
     explicit SourceStage(Prepared& prepared) noexcept : prepared_(prepared) {}
     bool stage(OcctDocument& owner,
                native_opening::CommandLease& lease) noexcept override {
-        if (prepared_.fault == FaultPoint::Stage) return false;
+        if (prepared_.fault == FaultPoint::Stage) {
+            LastStageRefusal() = "source stage: fault point";
+            return false;
+        }
         return owner.StageVariableRadiusFilletOwner(lease, prepared_.before,
             prepared_.candidate, prepared_.ownerBytes, prepared_.expected);
     }
@@ -401,6 +433,7 @@ inline Result Apply(OcctDocument& document, Prepared& prepared,
     try {
         if (!prepared.context || !prepared.replay || cancelled.load()) {
             result.outcome = cancelled.load() ? Outcome::Cancelled : Outcome::Refused;
+            result.refusedAt = "not prepared";
             return result;
         }
         const Handle(TDocStd_Document) native = document.Document();
@@ -408,19 +441,32 @@ inline Result Apply(OcctDocument& document, Prepared& prepared,
         auto lease = prepared.context->beginCommandLease(
             prepared.context->openingFence(), prepared.viewportWidth,
             prepared.viewportHeight);
-        if (!lease || !lease->ownsOpenCommand()) return result;
+        if (!lease || !lease->ownsOpenCommand()) {
+            result.refusedAt = "command lease";
+            return result;
+        }
         SourceStage source(prepared);
+        LastStageRefusal().clear();
         result.replayRefusal = document.StageDependentReplayPlan(
             *lease, *prepared.replay, source);
         Capture inside;
-        const bool staged = result.replayRefusal == dependent_replay::Refusal::None
-            && prepared.expected.valid()
-            && prepared.fault != FaultPoint::Readback
-            && document.ReadVariableRadiusFilletOwner(prepared.expected, inside)
-            && document.ReadDependentReplayPlan(*prepared.replay)
-                == dependent_replay::Refusal::None;
+        std::string stagedRefusal;
+        if (result.replayRefusal != dependent_replay::Refusal::None)
+            stagedRefusal = LastStageRefusal().empty()
+                ? std::string("stage") : LastStageRefusal();
+        else if (!prepared.expected.valid())
+            stagedRefusal = "expected owner";
+        else if (prepared.fault == FaultPoint::Readback)
+            stagedRefusal = "read-back fault";
+        else if (!document.ReadVariableRadiusFilletOwner(prepared.expected, inside))
+            stagedRefusal = "owner read-back";
+        else if (document.ReadDependentReplayPlan(*prepared.replay)
+                 != dependent_replay::Refusal::None)
+            stagedRefusal = "plan read-back";
+        const bool staged = stagedRefusal.empty();
         if (!staged || cancelled.load()) {
             const bool stopped = cancelled.load();
+            result.refusedAt = stopped ? std::string("cancelled") : stagedRefusal;
             const bool aborted = lease->abort();
             Capture prior;
             const bool proved = aborted

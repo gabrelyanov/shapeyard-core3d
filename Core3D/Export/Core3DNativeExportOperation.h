@@ -14,7 +14,19 @@ typedef NS_ENUM(NSInteger, Core3DExportMeshQuality) {
     Core3DExportMeshQualityCoarse,
     Core3DExportMeshQualityStandard,
     Core3DExportMeshQualityFine,
+    //! Game export step 2 (CTO 30 Nov 04:07): Coarse's chord for the whole
+    //! model, each part meshed with a turn angle by its size (more pieces per
+    //! turn on big parts, fewer on small ones). Appended so saved raw values
+    //! keep their meaning.
+    Core3DExportMeshQualityLight,
 };
+
+//! Standard's chord coefficient and turn angle in degrees: the one place the
+//! export settings (Core3DViewController+ExportManager.mm) and Fine's
+//! under-floor triangle budget (Core3DNativeExportOperation.mm) take them
+//! from, so the budget cannot drift from what Standard writes.
+static const double Core3DExportStandardDeviationCoefficient = 0.001;
+static const double Core3DExportStandardDeviationAngleDegrees = 20.0;
 
 //! OBJ material coefficient convention. Current preserves the existing mixed
 //! legacy output (linear authored PBR diffuse, OCCT sRGB common coefficients).

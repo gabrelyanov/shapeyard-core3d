@@ -1,6 +1,7 @@
 extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov)
 #include <GeomAPI_ProjectPointOnSurf.hxx>
 #include <BRepClass_FaceClassifier.hxx>
+#include <BRepTools.hxx>
 #include <Bnd_Box.hxx>
 #include <gp_Pnt2d.hxx>
 #include "../OCCTKit/NativeMeshVertexMove.hxx"
@@ -2705,8 +2706,19 @@ bool Core3DViewer::holeAnchor(const std::string& entity, std::uint32_t faceIndex
         BRepAdaptor_Surface surface(face,Standard_True);
         const Handle(Geom_Surface) geometry=BRep_Tool::Surface(face);
         GeomAPI_ProjectPointOnSurf projection(area.CentreOfMass(),geometry);
-        if(!projection.IsDone()||projection.NbPoints()==0)return false;
-        double u=0,v=0;projection.LowerDistanceParameters(u,v);
+        double u=0,v=0;
+        if(projection.IsDone()&&projection.NbPoints()>0)projection.LowerDistanceParameters(u,v);
+        else{
+            // Round 17 model 9 (M9-2): the round side of a cylinder has its centre of mass on the
+            // axis, where every point of the side is equally near, so the projection finds no
+            // point and the Hole said "Try a solid part". The middle of the face's own parameters
+            // (halfway round, halfway up) is the centre then; a tap on the face still wins below.
+            Standard_Real u0=0,u1=0,v0=0,v1=0;BRepTools::UVBounds(face,u0,u1,v0,v1);
+            if(!std::isfinite(u0)||!std::isfinite(u1)||!std::isfinite(v0)||!std::isfinite(v1))return false;
+            u=(u0+u1)/2;v=(v0+v1)/2;
+            BRepClass_FaceClassifier middle(face,gp_Pnt2d(u,v),Precision::Confusion());
+            if(middle.State()!=TopAbs_IN)return false;
+        }
         const gp_Trsf toWorld=presentation->LocalTransformation();
         // Where the user tapped, when the last pick landed on this face; close to
         // the face centre it snaps to the centre.
@@ -2753,6 +2765,15 @@ bool Core3DViewer::isTriangleMeshPart(const std::string& entity) noexcept {
         Handle(AIS_Shape) presentation;TDF_Label label;
         return FindEntityPresentation(myContext,myDoc,entity,presentation,label)
             &&myDoc->GeometryRepresentationForLabel(label)==OcctGeometryRepresentation::TriangleMesh;
+    }catch(...){return false;}
+}
+
+bool Core3DViewer::hasResizableSavedHole(const std::string& entity) noexcept {
+    if(![NSThread isMainThread]||myContext.IsNull()||myDoc.IsNull())return false;
+    try{
+        Handle(AIS_Shape) presentation;TDF_Label label;
+        return FindEntityPresentation(myContext,myDoc,entity,presentation,label)
+            &&core3d::retained_solid::HasRecord(label)&&myDoc->CanBakeSavedCutForFaceEdit(label);
     }catch(...){return false;}
 }
 
@@ -8332,6 +8353,7 @@ struct EnclosureSolidGeometry {
     retained_edge_treatment::ReplayBudget treatmentBudget;
     // D253 source-edit rebind inputs: main-thread verified value data only.
     std::optional<retained_edge_treatment::SourceRebindRoles> treatmentRebind;
+    std::shared_ptr<const retained_edge_treatment::SourceRebindProof> treatmentRebindProof;
     std::optional<retained_edge_treatment::BaseRecipe> treatmentRebuildSource;
 };
 struct CutSolidGeometry {
@@ -8539,29 +8561,35 @@ bool CaptureColourFaces(const Handle(OcctDocument)& doc,const OrdinaryNameLedger
 std::shared_ptr<NativePBRColourWork> Core3DViewer::preparePBRColour(
     const std::array<double,3>& sRGB,const ObjectFrameIdentity& identity,std::uint64_t presentation,
     std::uint32_t width,std::uint32_t height) noexcept {
-    if(![NSThread isMainThread]||!canBeginCommittedEdit()||myDoc.IsNull()||myContext.IsNull()||!width||!height)return {};
+    const auto refused=[&](int line)->std::shared_ptr<NativePBRColourWork>{
+#ifdef DEBUG
+        if(!myDoc.IsNull())myDoc->DebugRecordColourFailure("colour.prepare-work:"+std::to_string(line));
+#endif
+        (void)line;return {};
+    };
+    if(![NSThread isMainThread]||!canBeginCommittedEdit()||myDoc.IsNull()||myContext.IsNull()||!width||!height)return refused(__LINE__);
     try{
         const auto stamp=myDoc->CaptureNativePlanningStamp(canBeginCommittedEdit());
         const auto snapshot=captureSceneSnapshot(width,height);
         if(!stamp||!snapshot||(snapshot->selectionMode!=scene::ElementKind::Object&&snapshot->selectionMode!=scene::ElementKind::Face)||snapshot->publicationSourceIdentifier!=identity.publicationSourceIdentifier
             ||snapshot->revisions.documentGeneration!=identity.documentGeneration||snapshot->revisions.model!=identity.modelRevision
-            ||snapshot->revisions.presentation!=presentation)return {};
+            ||snapshot->revisions.presentation!=presentation)return refused(__LINE__);
         auto work=std::make_shared<NativePBRColourWork>();work->owner=myDoc;work->document=myDoc->Document();
         if(work->document.IsNull()||!admitNames(work->authority)||work->authority.selectedPresentations.empty()
-            ||work->authority.selectedPresentations.size()>64)return {};
+            ||work->authority.selectedPresentations.size()>64)return refused(__LINE__);
         std::vector<TDF_Label> targets;
         for(const auto& selected:work->authority.selectedPresentations){
             const auto label=myDoc->ShapeLabel(selected.presentation);
-            if(label.IsNull())return {};
+            if(label.IsNull())return refused(__LINE__);
             targets.push_back(label);
         }
         work->identity=identity;work->stamp=*stamp;work->presentationRevision=presentation;
         work->width=width;work->height=height;work->documentTime=work->document->GetData()->Time();
         std::vector<OcctPBRColourFaceTarget> faces;
-        if(snapshot->selectionMode==scene::ElementKind::Face&&!CaptureColourFaces(myDoc,work->authority,faces))return {};
+        if(snapshot->selectionMode==scene::ElementKind::Face&&!CaptureColourFaces(myDoc,work->authority,faces))return refused(__LINE__);
         work->prepared=myDoc->PreparePBRColourPatch(targets,sRGB,work->changed,faces);
         const auto after=myDoc->CaptureNativePlanningStamp(canBeginCommittedEdit());
-        if(!work->prepared||!after||!(*after==work->stamp)||!myDoc->PBRScalarStateMatches(myDoc->PBRColourOriginal(work->prepared)))return {};
+        if(!work->prepared||!after||!(*after==work->stamp)||!myDoc->PBRScalarStateMatches(myDoc->PBRColourOriginal(work->prepared)))return refused(__LINE__);
         return work;
     }catch(...){return {};}
 }
@@ -8735,6 +8763,19 @@ bool Core3DViewer::colourSessionMatches(const std::shared_ptr<NativeColourSessio
             &&_shapeInteractor->getSelectionMode()==work->authority.selectionMode
             &&_objectInteractor->verifyOrdinaryNameAuthority(work->authority)
             &&myDoc->PBRScalarStateMatches(work->source);
+#ifdef DEBUG
+        if(!matches&&!myDoc.IsNull()){
+            const int part=!stamp?1:!(*stamp==work->stamp)?2:!snapshot?3:work->document->GetData()->Time()!=work->documentTime?4
+                :snapshot->publicationSourceIdentifier!=work->identity.publicationSourceIdentifier?5
+                :snapshot->revisions.documentGeneration!=work->identity.documentGeneration?6
+                :snapshot->revisions.model!=work->identity.modelRevision?7
+                :snapshot->revisions.presentation!=work->presentationRevision?8
+                :!_shapeInteractor->selectionModeAuthorityIsExact()?9
+                :_shapeInteractor->getSelectionMode()!=work->authority.selectionMode?10
+                :!_objectInteractor->verifyOrdinaryNameAuthority(work->authority)?11:12;
+            myDoc->DebugRecordColourFailure("colour.session-matches:"+std::to_string(part));
+        }
+#endif
         if(matches&&verified)*verified=snapshot;
         return matches;
     }catch(...){return false;}
@@ -8814,27 +8855,33 @@ void Core3DViewer::cancelColourSession(const std::shared_ptr<NativeColourSession
 }
 bool Core3DViewer::previewColourSession(const std::shared_ptr<NativeColourSessionWork>& work,
     const std::array<double,3>& sRGB) noexcept {
-    if(!colourSessionMatches(work)){cancelColourSession(work);return false;}
-    OcctPBRScalarPatch patch;patch.baseColorSRGB=sRGB;if(!patch.IsValid())return false;
+    const auto refused=[&](int line){
+#ifdef DEBUG
+        if(!myDoc.IsNull())myDoc->DebugRecordColourFailure("colour.preview:"+std::to_string(line));
+#endif
+        (void)line;return false;
+    };
+    if(!colourSessionMatches(work)){cancelColourSession(work);return refused(__LINE__);}
+    OcctPBRScalarPatch patch;patch.baseColorSRGB=sRGB;if(!patch.IsValid())return refused(__LINE__);
     try {
-        if(work->previewRevision==std::numeric_limits<std::uint64_t>::max())return false;
+        if(work->previewRevision==std::numeric_limits<std::uint64_t>::max())return refused(__LINE__);
         auto candidate=preparePBRColour(sRGB,work->identity,work->presentationRevision,work->width,work->height);
         const auto snapshot=captureSceneSnapshot(work->width,work->height);
-        if(!candidate||!snapshot)return false;
+        if(!candidate||!snapshot)return refused(__LINE__);
         auto preview=ColourPresentation(myDoc,*snapshot,work->targets,sRGB,
             work->previewIdentifier,work->previewRevision+1,work->faces);
-        if(!preview||!colourSessionMatches(work))return false;
+        if(!preview||!colourSessionMatches(work))return refused(__LINE__);
         work->presented=true;
         if(!myDoc->PresentPBRColourPatch(candidate->prepared,work->presentations)){
-            cancelColourSession(work);return false;
+            cancelColourSession(work);return refused(__LINE__);
         }
         for(const auto& shape:work->presentations)myContext->RecomputePrsOnly(shape,Standard_False);
         myContext->UpdateCurrentViewer();
-        if(!colourSessionMatches(work)){cancelColourSession(work);return false;}
+        if(!colourSessionMatches(work)){cancelColourSession(work);return refused(__LINE__);}
         work->candidate=std::move(candidate);work->preview=std::move(preview);
         work->previewSource=snapshot;work->previewRGB=sRGB;++work->previewRevision;
         return true;
-    }catch(...){cancelColourSession(work);return false;}
+    }catch(...){cancelColourSession(work);return refused(__LINE__);}
 }
 #if DEBUG
 std::shared_ptr<OcctColourWriteProbe> Core3DViewer::debugArmColourWriteFault(
@@ -10163,12 +10210,29 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareStoredEnclosureRebuild(
             // A source edit moves native edges; the stored selector witnesses
             // must be verified against the old source and rebound against the
             // actually rebuilt stage, never replayed with stale midpoints.
-            et::SourceRebindRoles roles;et::ReplayBudget rebindBudget=original.edgeTreatment->chargedBudget_;et::Refusal rebindRefusal=et::Refusal::ReplayMismatch;
+            auto roles=std::shared_ptr<et::SourceRebindRoles>(new et::SourceRebindRoles);et::ReplayBudget rebindBudget=original.edgeTreatment->chargedBudget_;et::Refusal rebindRefusal=et::Refusal::ReplayMismatch;
             if(!et::CaptureSourceRebindRoles(original.edgeTreatment->base_,*original.edgeTreatment->definition_,
-                original.edgeTreatment->definitionBytes_,rebindBudget,rebindRefusal,roles))return {};
+                original.edgeTreatment->definitionBytes_,rebindBudget,rebindRefusal,*roles)){
+#if DEBUG
+                std::fprintf(stderr,"M111_ENCLOSURE_PREPARE capture refused refusal=%d steps=%zu\n",int(rebindRefusal),original.edgeTreatment->definition_->steps.size());
+#endif
+                return {};}
+            // As for a Profile edit: the roles captured and charged here are
+            // issued once as a proof bound to this edit's live operation, so
+            // the commit verifies that very capture instead of capturing the
+            // old source a second time on the same operation's allowance.
+            auto capture=std::shared_ptr<et::EnclosureRebindCapture>(new et::EnclosureRebindCapture);
+            capture->snapshot_=original.edgeTreatment;capture->nonce_=original.edgeTreatment->nonce_;
+            auto proof=std::shared_ptr<et::SourceRebindProof>(new et::SourceRebindProof);
+            proof->enclosureOperation_=capture;proof->snapshot_=original.edgeTreatment;proof->roles_=roles;
+            proof->ownerLabel_=original.edgeTreatment->ownerLabel_;proof->sourceLabel_=original.edgeTreatment->sourceLabel_;
+            proof->fence_=original.edgeTreatment->owner_.fence;proof->nonce_=original.edgeTreatment->nonce_;
+            proof->sourceBytes_=original.edgeTreatment->sourceBytes_;proof->treatmentBytes_=original.edgeTreatment->definitionBytes_;
+            proof->admittedBudget_=rebindBudget;capture->sourceRebindProof_=proof;
             auto enclosureGeometry=std::get<std::shared_ptr<EnclosureSolidGeometry>>(work->geometry);
-            enclosureGeometry->treatmentRebind=std::move(roles);enclosureGeometry->treatmentRebuildSource=parameters;enclosureGeometry->treatmentBudget=rebindBudget;
+            enclosureGeometry->treatmentRebind=*roles;enclosureGeometry->treatmentRebindProof=std::move(proof);enclosureGeometry->treatmentRebuildSource=parameters;enclosureGeometry->treatmentBudget=rebindBudget;
             work->edgeTreatmentSnapshot=original.edgeTreatment;work->edgeTreatmentEdit=retained_edge_treatment::RebuildSource{parameters};
+            record.requested.enclosureRebindCapture=std::move(capture);
         }
         record.requested.label = label; record.requested.presentation = selected;
         record.requested.shape = record.previous.shape; record.requested.transform = record.previous.transform;
@@ -10846,7 +10910,15 @@ bool Core3DViewer::buildNativeSolidGeometry(const NativeSolidGeometryPayload& pa
                     &&canonicalDigest==reopenedDigest)(*p)->result.solid=canonical;
             }
         }
-        if((*p)->built&&(*p)->treatmentRebind&&(*p)->treatmentRebuildSource){(*p)->treatmentBase=(*p)->result.solid;retained_edge_treatment::SourceRebindResult rebound;retained_edge_treatment::Refusal refusal=retained_edge_treatment::Refusal::BuildFailed;if(!retained_edge_treatment::ApplySourceRebind(*(*p)->treatmentRebind,*(*p)->treatmentRebuildSource,(*p)->treatmentBase,(*p)->treatmentBudget,refusal,rebound))return (*p)->built=false;(*p)->treatmentDefinition=rebound.definition;(*p)->treatmentProofs=rebound.proofs;(*p)->result.solid=rebound.treated;}
+        if((*p)->built&&(*p)->treatmentRebind&&(*p)->treatmentRebuildSource){(*p)->treatmentBase=(*p)->result.solid;retained_edge_treatment::SourceRebindResult rebound;retained_edge_treatment::Refusal refusal=retained_edge_treatment::Refusal::BuildFailed;if(!retained_edge_treatment::ApplySourceRebind(*(*p)->treatmentRebind,*(*p)->treatmentRebuildSource,(*p)->treatmentBase,(*p)->treatmentBudget,refusal,rebound)){
+#if DEBUG
+            std::size_t selectorSteps=0,rawSteps=0;for(const auto& step:(*p)->treatmentRebind->original.steps)(step.selector?selectorSteps:rawSteps)++;
+            std::fprintf(stderr,"M111_ENCLOSURE_REBIND refused refusal=%d selectorSteps=%zu rawSteps=%zu rawRoles=%zu\n",int(refusal),selectorSteps,rawSteps,(*p)->treatmentRebind->rawSteps.size());
+#endif
+            return (*p)->built=false;}(*p)->treatmentDefinition=rebound.definition;(*p)->treatmentProofs=rebound.proofs;(*p)->result.solid=rebound.treated;}
+#if DEBUG
+        if(!(*p)->built)std::fprintf(stderr,"M111_ENCLOSURE_REBIND enclosure build failed\n");
+#endif
         return (*p)->built;
     }
     return false;
@@ -10973,6 +11045,13 @@ bool Core3DViewer::attachModelingRebuildPermit(const std::shared_ptr<NativeSolid
             ||!receipt::CaptureEffect(work->owner,record.previous.label,source)||!(source==*permit->expectedSource_))return false;
         permit->attached_=true;work->modelingPermit=std::move(permit);return true;
     }catch(...){return false;}
+}
+
+bool Core3DViewer::isCaseEditWithKeptEdgeTreatment(const std::shared_ptr<NativeSolidWork>& work) noexcept {
+    if(!work||!work->edgeTreatmentSnapshot||!work->edgeTreatmentEdit)return false;
+    const auto* rebuild=std::get_if<retained_edge_treatment::RebuildSource>(&*work->edgeTreatmentEdit);
+    return rebuild&&std::holds_alternative<enclosure::Parameters>(rebuild->requested)
+        &&std::holds_alternative<std::shared_ptr<EnclosureSolidGeometry>>(work->geometry);
 }
 
 OrdinaryEditResult Core3DViewer::commitNativeSolid(const std::shared_ptr<NativeSolidWork>& work) noexcept {
@@ -11135,7 +11214,7 @@ OrdinaryEditResult Core3DViewer::commitNativeSolid(const std::shared_ptr<NativeS
                 if(const auto profileGeometry=std::get_if<std::shared_ptr<ProfileSolidGeometry>>(&work->geometry)){
                     if(!*profileGeometry||!(*profileGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*profileGeometry)->treatmentDefinition;treatment->base_=(*profileGeometry)->treatmentBase;treatment->proofs_=(*profileGeometry)->treatmentProofs;treatment->budget_=(*profileGeometry)->treatmentBudget;treatment->sourceRebindProof_=(*profileGeometry)->treatmentRebindProof;
                 }else if(const auto enclosureGeometry=std::get_if<std::shared_ptr<EnclosureSolidGeometry>>(&work->geometry)){
-                    if(!*enclosureGeometry||!(*enclosureGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*enclosureGeometry)->treatmentDefinition;treatment->base_=(*enclosureGeometry)->treatmentBase;treatment->proofs_=(*enclosureGeometry)->treatmentProofs;treatment->budget_=(*enclosureGeometry)->treatmentBudget;
+                    if(!*enclosureGeometry||!(*enclosureGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*enclosureGeometry)->treatmentDefinition;treatment->base_=(*enclosureGeometry)->treatmentBase;treatment->proofs_=(*enclosureGeometry)->treatmentProofs;treatment->budget_=(*enclosureGeometry)->treatmentBudget;treatment->sourceRebindProof_=(*enclosureGeometry)->treatmentRebindProof;
                 }else if(const auto loftGeometry=std::get_if<std::shared_ptr<LoftSolidGeometry>>(&work->geometry)){
                     if(!*loftGeometry||!(*loftGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*loftGeometry)->treatmentDefinition;treatment->base_=(*loftGeometry)->treatmentBase;treatment->proofs_=(*loftGeometry)->treatmentProofs;treatment->budget_=(*loftGeometry)->treatmentBudget;
                 }else return OrdinaryEditResult::Invalid;
@@ -11604,14 +11683,30 @@ OrdinaryEditResult Core3DViewer::reconcileOrdinaryEdit() noexcept {
     return _ordinaryEditController ? _ordinaryEditController->reconcile() : OrdinaryEditResult::NoChange;
 }
 bool Core3DViewer::admitVisibility(OrdinaryVisibilityLedger& ledger) noexcept {
+#ifdef DEBUG
+    // Fix list A9: which admit check refused (read by editSavedGroup's reason); "" when admitted.
+    _debugLastVisibilityAdmitRefusal = "";
+    _debugLastVisibilityAdmitRecord = -1;
+    const auto why = [&](const char* reason) { _debugLastVisibilityAdmitRefusal = reason; };
+#else
+    const auto why = [](const char*) {};
+#endif
     if (![NSThread isMainThread] || !_objectInteractor || !_shapeInteractor || myDoc.IsNull()
-        || myDoc->Document().IsNull() || HasActiveOperationLedger(_objectInteractor, _shapeInteractor)
-        || !_shapeInteractor->selectionModeAuthorityIsExact()
-        || _shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape
-        || !XCAFDoc_DocumentTool::CheckLayerTool(myDoc->Document()->Main())
-        || !XCAFDoc_DocumentTool::CheckColorTool(myDoc->Document()->Main())) { return false; }
+        || myDoc->Document().IsNull()) { why("admit-no-viewer-parts"); return false; }
+    if (HasActiveOperationLedger(_objectInteractor, _shapeInteractor)) { why("admit-active-operation"); return false; }
+    if (!_shapeInteractor->selectionModeAuthorityIsExact()) { why("admit-selection-mode-authority"); return false; }
+    if (_shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape) { why("admit-not-object-mode"); return false; }
+    if (!XCAFDoc_DocumentTool::CheckLayerTool(myDoc->Document()->Main())
+        || !XCAFDoc_DocumentTool::CheckColorTool(myDoc->Document()->Main())) { why("admit-layer-or-colour-tool"); return false; }
     ledger.selectionMode = ShapeSelectionMode::WholeShape;
-    return _objectInteractor->captureOrdinaryVisibilityAuthority(ledger);
+    const bool admitted = _objectInteractor->captureOrdinaryVisibilityAuthority(ledger);
+#ifdef DEBUG
+    if (!admitted) {
+        _debugLastVisibilityAdmitRefusal = _objectInteractor->_debugLastVisibilityAuthorityRefusal;
+        _debugLastVisibilityAdmitRecord = _objectInteractor->_debugLastVisibilityAuthorityRecord;
+    }
+#endif
+    return admitted;
 }
 
 bool Core3DViewer::repairVisibility(const OrdinaryVisibilityLedger& ledger, bool committed) noexcept {
@@ -11806,24 +11901,33 @@ OrdinaryEditResult Core3DViewer::editSavedGroup(int operation, const std::string
     const ObjectFrameIdentity& expected, std::uint64_t presentationRevision,
     std::uint32_t width, std::uint32_t height, bool* blockedByLayer) noexcept {
     if (blockedByLayer) { *blockedByLayer = false; }
-    if (![NSThread isMainThread]) { return OrdinaryEditResult::Invalid; }
-    if (!canBeginCommittedEdit() || !_ordinaryEditController) { return OrdinaryEditResult::Busy; }
+#ifdef DEBUG
+    // Fix list A9 ("Group unavailable"): which check refused; "" after a commit. Debug builds only.
+    _debugLastSavedGroupRefusal = "";
+    _debugLastSavedGroupRefusalRecord = -1;
+    const auto why = [&](const char* reason) { _debugLastSavedGroupRefusal = reason; };
+#else
+    const auto why = [](const char*) {};
+#endif
+    if (![NSThread isMainThread]) { why("not-main-thread"); return OrdinaryEditResult::Invalid; }
+    if (!canBeginCommittedEdit() || !_ordinaryEditController) { why("cannot-begin-edit"); return OrdinaryEditResult::Busy; }
     if (operation < 0 || operation > 5 || width == 0 || height == 0
         || !_shapeInteractor || _shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape
         || (operation == 0 ? (entities.size() < 2 || entities.size() > 32 || !groupIdentifier.empty())
                             : (groupIdentifier.size() != 36 || !entities.empty()))
-        || (operation < 2 && !OcctObjectNameIsValid(name))) { return OrdinaryEditResult::Invalid; }
+        || (operation < 2 && !OcctObjectNameIsValid(name))) { why("arguments-or-not-object-mode"); return OrdinaryEditResult::Invalid; }
     try {
         const auto snapshot = captureSceneSnapshot(width, height);
         if (!snapshot || expected.publicationSourceIdentifier != snapshot->publicationSourceIdentifier
             || expected.documentGeneration != snapshot->revisions.documentGeneration
             || expected.modelRevision != snapshot->revisions.model
-            || presentationRevision != snapshot->revisions.presentation) { return OrdinaryEditResult::Invalid; }
+            || presentationRevision != snapshot->revisions.presentation) { why("snapshot-stale"); return OrdinaryEditResult::Invalid; }
         OcctSavedGroupState state;
-        if (!myDoc->CaptureSavedGroups(state)) { return OrdinaryEditResult::Invalid; }
+        if (!myDoc->CaptureSavedGroups(state)) { why("saved-groups-capture"); return OrdinaryEditResult::Invalid; }
         auto requested = state.groups;
         auto target = std::find_if(requested.begin(), requested.end(), [&](const auto& g) { return g.identifier == groupIdentifier; });
-        if (operation != 0 && (target == requested.end() || target->members.empty())) { return OrdinaryEditResult::Invalid; }
+        if (operation != 0 && target == requested.end()) { why("group-not-found"); return OrdinaryEditResult::Invalid; }
+        if (operation != 0 && target->members.empty()) { why("group-has-no-members"); return OrdinaryEditResult::Invalid; }
         if (operation == 0) {
             std::unordered_set<std::string> wanted;
             for (const auto& id : entities) {
@@ -11861,21 +11965,36 @@ OrdinaryEditResult Core3DViewer::editSavedGroup(int operation, const std::string
             std::vector<OrdinaryVisibilityChange> changes;
             for (const auto& label : target->members) {
                 OcctObjectVisibilityState visibility;
-                if (!myDoc->CaptureObjectVisibilityStateForLabel(label, visibility)) { return OrdinaryEditResult::Invalid; }
+                if (!myDoc->CaptureObjectVisibilityStateForLabel(label, visibility)) { why("member-visibility-capture"); return OrdinaryEditResult::Invalid; }
                 if (operation == 4 && std::any_of(visibility.layerInvisibleAttributePresent.begin(), visibility.layerInvisibleAttributePresent.end(), [](bool hidden) { return hidden; })) {
                     if (blockedByLayer) { *blockedByLayer = true; }
-                    return OrdinaryEditResult::Invalid;
+                    why("member-layer-hidden"); return OrdinaryEditResult::Invalid;
                 }
                 changes.push_back({label, operation == 4});
             }
             OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
             auto lease = _ordinaryEditController->beginVisibility(changes, &failure);
+#ifdef DEBUG
+            if (!lease) {
+                why(_ordinaryEditController->debugLastVisibilityRefusal());
+                if (std::strcmp(_debugLastSavedGroupRefusal, "host-admit") == 0 && _debugLastVisibilityAdmitRefusal[0] != 0) {
+                    why(_debugLastVisibilityAdmitRefusal);
+                    _debugLastSavedGroupRefusalRecord = _debugLastVisibilityAdmitRecord;
+                }
+            }
+            else {
+                const auto committed = lease.stageAndCommit();
+                if (committed != OrdinaryEditResult::Committed && committed != OrdinaryEditResult::NoChange) { why("visibility-stage-and-commit"); }
+                return committed;
+            }
+#endif
             return lease ? lease.stageAndCommit() : failure;
         }
         OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
         auto lease = _ordinaryEditController->beginGrouping(requested, &failure);
+        if (!lease) { why("begin-grouping"); }
         return lease ? lease.stageAndCommit() : failure;
-    } catch (...) { return OrdinaryEditResult::Invalid; }
+    } catch (...) { why("exception"); return OrdinaryEditResult::Invalid; }
 }
 
 bool Core3DViewer::selectSavedGroup(const ObjectFrameIdentity& expected,
@@ -13278,6 +13397,18 @@ bool Core3DViewer::rebuildTransform(const OrdinaryTransformLedger& ledger, bool 
         || ledger.records.empty() || ledger.records.size() > 1024) { return false; }
     AIS_ListOfInteractive previousPresentations;
     bool touchedDisplay = false;
+    // M14-1 part 1B2. This redraw shows every part of the project again, and since part 1B it
+    // runs on a normal route (a size change that carried colours of single faces), not only
+    // after a fault. Showing a part can change the Checked mark of its shapes and the Free flag
+    // of its root, and both are written into the saved bytes. Keep them as they are on entry
+    // and put them back on every exit, as the Undo redraw (HistoryRedrawCheckedBits) and
+    // redrawDocument (root Free flags) do, so parts nobody touched save the same bytes and
+    // Undo gives the project's bytes back. Declared before the try: the restore below is covered.
+    std::optional<HistoryRedrawCheckedBits> keepCheckedBits;
+    struct RebuildRootFreeFlags final {
+        std::vector<std::pair<TopoDS_Shape, Standard_Boolean>> roots;
+        ~RebuildRootFreeFlags() { for (auto& entry : roots) entry.first.Free(entry.second); }
+    } keepRootFree;
     try {
         OCC_CATCH_SIGNALS
         const auto document = myDoc->Document();
@@ -13289,6 +13420,16 @@ bool Core3DViewer::rebuildTransform(const OrdinaryTransformLedger& ledger, bool 
             OcctObjectTransformState actual;
             if (!myDoc->CaptureObjectTransformStateForLabel(saved.label, actual)
                 || !actual.IsEqual(saved)) { return false; }
+        }
+        keepCheckedBits.emplace(document);
+        {
+            const Handle(XCAFDoc_ShapeTool) partShapes = XCAFDoc_DocumentTool::ShapeTool(document->Main());
+            TDF_LabelSequence partRoots;
+            if (!partShapes.IsNull()) partShapes->GetFreeShapes(partRoots);
+            for (Standard_Integer index = 1; index <= partRoots.Length(); ++index) {
+                const TopoDS_Shape root = XCAFDoc_ShapeTool::GetShape(partRoots.Value(index));
+                if (!root.IsNull()) keepRootFree.roots.emplace_back(root, root.Free());
+            }
         }
         myContext->DisplayedObjects(AIS_KOI_Shape, -1, previousPresentations);
         touchedDisplay = true;
@@ -15256,17 +15397,45 @@ bool Core3DViewer::frameModel(
     const double targetWidth, const double targetHeight,
     const ObjectFrameIdentity* objectIdentity, const bool fillTarget,
     const double* viewFromCenter, const double* viewUp) noexcept {
+#ifdef DEBUG
+    // Fix list C2 (Astra C6-4: Frame All refused a tapered sweep): which check refused; "" after a framing.
+    _debugLastFrameRefusal = "";
+    _debugLastFrameInstances = -1;
+    _debugLastFrameUsed = -1;
+    const auto why = [&](const char* reason) { _debugLastFrameRefusal = reason; };
+    const auto gate = [&]() -> const char* {
+        try {
+            if (_rawR2PreviewPresentation) return "busy-raw-r2-preview";
+            if (_objectInteractor == nullptr || _shapeInteractor == nullptr) return "busy-no-interactor";
+            if (hasUnresolvedOrdinaryEdit()) return "busy-unresolved-ordinary-edit";
+            if (HasActiveOperationLedger(_objectInteractor, _shapeInteractor)) return "busy-active-operation";
+            if (myDoc.IsNull()) return "busy-no-document";
+            if (myDoc->NativeBooleanOwnerBlocksOtherWork()) return "busy-boolean-owner";
+            if (!nativeOpeningReady(0)) return "busy-native-opening";
+            const Handle(TDocStd_Document) document = myDoc->Document();
+            if (document.IsNull()) return "busy-no-ocaf-document";
+            if (document->HasOpenCommand()) return "busy-open-command";
+            return "busy-other";
+        } catch (...) { return "busy-exception"; }
+    };
+#else
+    const auto why = [](const char*) {};
+    const auto gate = []() -> const char* { return ""; };
+#endif
     // Target coordinates are normalized to the full viewport, origin top-left.
     if (!std::isfinite(targetX) || !std::isfinite(targetY)
         || !std::isfinite(targetWidth) || !std::isfinite(targetHeight)
         || targetX < 0.0 || targetY < 0.0
         || targetWidth <= 0.0 || targetHeight <= 0.0
         || targetX + targetWidth > 1.0 || targetY + targetHeight > 1.0) {
+        why("target-rect");
         return false;
     }
-    if (![NSThread isMainThread] || !canBeginCommittedEdit()
-        || myView.IsNull() || myContext.IsNull()
+    if (![NSThread isMainThread]) { why("not-main-thread"); return false; }
+    if (!canBeginCommittedEdit()) { why(gate()); return false; }
+    if (myView.IsNull() || myContext.IsNull()
         || viewportWidth == 0 || viewportHeight == 0) {
+        why("no-view");
         return false;
     }
     // Set only once the camera is about to be turned; the catch below puts it
@@ -15277,9 +15446,10 @@ bool Core3DViewer::frameModel(
         // Reuse the bounded, document-authoritative extraction contract. This
         // reads existing triangulations only and excludes gizmos/preview actors.
         const auto snapshot = captureSceneSnapshot(viewportWidth, viewportHeight);
-        if (snapshot == nullptr
-            || (selectedObjectsOnly
-                && snapshot->selectionMode != scene::ElementKind::Object)) {
+        if (snapshot == nullptr) { why("no-snapshot"); return false; }
+        if (selectedObjectsOnly
+            && snapshot->selectionMode != scene::ElementKind::Object) {
+            why("selected-not-object-mode");
             return false;
         }
         if (objectIdentity != nullptr
@@ -15289,8 +15459,13 @@ bool Core3DViewer::frameModel(
                 || objectIdentity->documentGeneration
                     != snapshot->revisions.documentGeneration
                 || objectIdentity->modelRevision != snapshot->revisions.model)) {
+            why("identity-differs");
             return false;
         }
+#ifdef DEBUG
+        _debugLastFrameInstances = static_cast<int>(snapshot->instances.size());
+        _debugLastFrameUsed = 0;
+#endif
         Bnd_Box bounds;
         for (const auto& instance : snapshot->instances) {
             if (!instance.visible || instance.role != scene::RenderRole::Model
@@ -15299,9 +15474,12 @@ bool Core3DViewer::frameModel(
                     != objectIdentity->entityIdentifier)) {
                 continue;
             }
-            if (instance.meshIndex >= snapshot->meshes.size()) { return false; }
+            if (instance.meshIndex >= snapshot->meshes.size()) { why("mesh-index"); return false; }
             const auto& local = snapshot->meshes[instance.meshIndex].localBounds;
-            if (!local.valid) { return false; }
+            if (!local.valid) { why("mesh-bounds-invalid"); return false; }
+#ifdef DEBUG
+            ++_debugLastFrameUsed;
+#endif
             const auto& m = instance.worldFromObject.values;
             for (const double x : {local.minimum.x, local.maximum.x}) {
                 for (const double y : {local.minimum.y, local.maximum.y}) {
@@ -15310,17 +15488,19 @@ bool Core3DViewer::frameModel(
                         const double wy = m[1]*x + m[5]*y + m[9]*z + m[13];
                         const double wz = m[2]*x + m[6]*y + m[10]*z + m[14];
                         if (!std::isfinite(wx) || !std::isfinite(wy)
-                            || !std::isfinite(wz)) { return false; }
+                            || !std::isfinite(wz)) { why("world-bounds-not-finite"); return false; }
                         bounds.Add(gp_Pnt(wx, wy, wz));
                     }
                 }
             }
         }
-        if (bounds.IsVoid() || bounds.IsWhole() || bounds.IsOpen()) { return false; }
-        if ((viewFromCenter == nullptr) != (viewUp == nullptr)) { return false; }
+        if (bounds.IsVoid() || bounds.IsWhole() || bounds.IsOpen()) { why("bounds-void"); return false; }
+        if ((viewFromCenter == nullptr) != (viewUp == nullptr)) { why("view-direction"); return false; }
         if (viewFromCenter == nullptr) {
-            return FitCameraToBounds(myView, bounds,
+            const bool fitted = FitCameraToBounds(myView, bounds,
                 targetX, targetY, targetWidth, targetHeight, fillTarget);
+            if (!fitted) { why("fit-refused"); }
+            return fitted;
         }
         // Camera only: look at the model from the given side, then fit as
         // above. Any failure puts the exact previous camera back.
@@ -15329,18 +15509,20 @@ bool Core3DViewer::frameModel(
         if (!std::isfinite(from.X()) || !std::isfinite(from.Y()) || !std::isfinite(from.Z())
             || !std::isfinite(up.X()) || !std::isfinite(up.Y()) || !std::isfinite(up.Z())
             || from.Magnitude() < 1e-9 || up.Magnitude() < 1e-9
-            || from.IsParallel(up, 1e-3)) { return false; }
+            || from.IsParallel(up, 1e-3)) { why("view-direction-invalid"); return false; }
         previous = new Graphic3d_Camera(myView->Camera());
         myView->Camera()->SetDirection(gp_Dir(from.Reversed()));
         myView->Camera()->SetUp(gp_Dir(up));
         myView->Camera()->OrthogonalizeUp();
         if (!FitCameraToBounds(myView, bounds,
                 targetX, targetY, targetWidth, targetHeight, fillTarget)) {
+            why("fit-refused-turned");
             myView->Camera()->Copy(previous);
             return false;
         }
         return true;
     } catch (...) {
+        why("exception");
         if (!previous.IsNull() && !myView.IsNull() && !myView->Camera().IsNull()) {
             try { myView->Camera()->Copy(previous); } catch (...) {}
         }

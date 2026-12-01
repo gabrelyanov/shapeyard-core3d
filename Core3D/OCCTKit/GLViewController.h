@@ -60,6 +60,15 @@ NS_ASSUME_NONNULL_BEGIN
 -(BOOL) Draw;
 -(void) Setup;
 - (void)requestRender;
+/// Clean view (CTO 29 Nov 16:20): YES hides the grid, the axis lines and the black edge lines of
+/// unselected parts and paints one plain mid-grey background; NO brings the normal look back.
+/// A view state only: never written to the document, an export or Undo.
+- (void)setCleanViewLook:(BOOL)clean;
+- (BOOL)isCleanViewLook;
+#ifdef DEBUG
+/// cleanon, grid, triad, outlines (parts whose black edge lines are drawn now).
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState;
+#endif
 
 - (void)addTestPrimitives;
 - (void)addPrimitive:(PrimitiveType)primitiveType;
@@ -342,6 +351,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Would Home's save succeed right now? 1 yes, 0 no, -1 cannot be told now (a tool or a
 /// preview is open). Main thread, synchronous; the same check assetData: runs.
 - (NSInteger)core3d_documentWouldSave;
+/// The committed document as file bytes, now (M16-2): the same write and read-back check as
+/// assetData:, but synchronous on the main thread, so a caller can keep what is applied before a
+/// tool's preview takes the document. nil when it would not save, or while a tool or a preview
+/// already holds the document.
+- (NSData *_Nullable)core3d_committedDocumentDataNow;
 /// Check seam (Debug builds; no effect otherwise): the next `count` probes of a document that
 /// does save answer 0. assetData is not affected.
 + (void)debugSetForcedSaveProbeFailures:(NSInteger)count;
