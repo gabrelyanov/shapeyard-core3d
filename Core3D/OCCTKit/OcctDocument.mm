@@ -22917,7 +22917,8 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
             ||!XCAFDoc_DocumentTool::CheckVisMaterialTool(myOcafDoc->Main()))return refused(__LINE__);
         auto state=std::make_shared<OcctPBRScalarState>();state->data=myOcafDoc->GetData();state->target=PBRLabelKey(target);
         state->colourSubshapes=colourSubshapes;
-        if(!XCAFDoc_DocumentTool::GetLengthUnit(myOcafDoc,state->metersPerUnit)||!std::isfinite(state->metersPerUnit)||state->metersPerUnit<=0||!CaptureSavedGroups(state->groups))return refused(__LINE__);
+        if(!XCAFDoc_DocumentTool::GetLengthUnit(myOcafDoc,state->metersPerUnit)||!std::isfinite(state->metersPerUnit)||state->metersPerUnit<=0)return refused(__LINE__);
+        if(!CaptureSavedGroups(state->groups))return refused(__LINE__);
         const auto receiptStatus=core3d::receipt::Read(myOcafDoc,state->receipts);if(receiptStatus!=core3d::receipt::ReadStatus::Absent&&receiptStatus!=core3d::receipt::ReadStatus::Valid)return refused(__LINE__);
         auto tool=XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());TDF_LabelSequence materials;tool->GetMaterials(materials);
         if(materials.Length()>kMaximumVisualMaterialDefinitions)return refused(__LINE__);std::size_t textures=0,geometry=0;
