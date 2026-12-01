@@ -2728,8 +2728,11 @@ namespace core3d {
 				std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>
 					colouredFaces;
 				applyStage = 2;
+				// M15-1 (CTO 1 Dec): a bevelled Case's kept-Bevel record is dropped in
+				// this same command; it only rebuilds the shape it made.
 				const Standard_Boolean prepared =
-					myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label);
+					myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label)
+					&& myDoc->DropKeptEdgeTreatmentForFaceEdit(_extrusion.label);
 				if (prepared) applyStage = 3;
 				if (!prepared
 					|| !myDoc->CaptureFaceColours(

@@ -18233,6 +18233,46 @@ Standard_Boolean OcctDocument::PrepareBooleanResultForFaceEdit(
     }
 }
 
+Standard_Boolean OcctDocument::DropKeptEdgeTreatmentForFaceEdit(
+    const TDF_Label& label) noexcept {
+    try {
+        OCC_CATCH_SIGNALS
+        if (![NSThread isMainThread] || myOcafDoc.IsNull()
+            || !myOcafDoc->HasOpenCommand()
+            || label.IsNull() || label.Data() != myOcafDoc->GetData()
+            || !IsEditableFreeSimpleDefinitionLabel(label)) return Standard_False;
+        TDF_Label carrier;
+        Handle(core3d::retained_edge_treatment::Attribute) treatment;
+        Standard_Integer count = 0;
+        for (TDF_ChildIterator it(label); it.More(); it.Next()) {
+            Handle(TDF_Attribute) raw;
+            if (!it.Value().FindAttribute(
+                    core3d::retained_edge_treatment::AttributeID(), raw)) continue;
+            treatment = Handle(core3d::retained_edge_treatment::Attribute)::DownCast(raw);
+            carrier = it.Value();
+            ++count;
+        }
+        if (count == 0) return Standard_True;
+        if (count != 1 || treatment.IsNull()) return Standard_False;
+        // Only the B1 arm (a Case's or Profile's kept Bevel). R2 keeps its own rules.
+        if (!treatment->value() || treatment->valueR2()) return Standard_True;
+        // The record must read whole and current before this edit: never drop
+        // a malformed record silently.
+        std::optional<core3d::retained_edge_treatment::Record> record;
+        core3d::retained_edge_treatment::Refusal refusal =
+            core3d::retained_edge_treatment::Refusal::None;
+        if (!core3d::retained_edge_treatment::Read(myOcafDoc, label, record, refusal)
+            || !record || !record->label.IsEqual(carrier)) return Standard_False;
+        // Only the treatment attribute: the Case or Profile record on the same
+        // label stays (not current after the edit, as on a plain Case).
+        if (!carrier.ForgetAttribute(core3d::retained_edge_treatment::AttributeID()))
+            return Standard_False;
+        return !carrier.IsAttribute(core3d::retained_edge_treatment::AttributeID());
+    } catch (...) {
+        return Standard_False;
+    }
+}
+
 Standard_Boolean OcctDocument::CanCopySpatialSweepAsPlainSolid(
     const TDF_Label& label) const noexcept {
     try {

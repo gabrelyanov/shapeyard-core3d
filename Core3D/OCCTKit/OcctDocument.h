@@ -2665,6 +2665,16 @@ public:
     //! Other saved feature families are never removed by this operation.
     Standard_Boolean PrepareBooleanResultForFaceEdit(const TDF_Label& label) noexcept;
 
+    //! M15-1 (CTO 1 Dec 01:00, choice a): a Case or Profile part that keeps its
+    //! Bevel as a record (the B1 carrier on its Case or Profile record) loses
+    //! that record when Split or Push-pull replaces its shape, in the same Apply
+    //! command and before ReplaceShape: the record only rebuilds the shape it
+    //! made, so keeping it made the Apply refuse ("Could not apply"). The Bevel
+    //! stays in the shape; Undo restores the record with the old shape. No B1
+    //! record: nothing changes. An R2 record is left as it is. Requires the
+    //! face edit's open command.
+    Standard_Boolean DropKeptEdgeTreatmentForFaceEdit(const TDF_Label& label) noexcept;
+
     //! Shell on a Join/Cut/Overlap that keeps its parts (CanBakeBooleanResultForFaceEdit; round 11
     //! R11I-8 and control C1a, 25 Nov): the solid Shell hollows. Such a result keeps the flat sides
     //! its parts share in pieces (only the plain Join tidies them), so `tidied` is `solid` with
