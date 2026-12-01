@@ -550,7 +550,8 @@ NSArray<NSString *> *CaptureSelectedExportIdentifiers(Core3DSceneSnapshot *snaps
             // angle is chosen per part in the export operation.
             deviationCoefficient = (meshQuality == Core3DExportMeshQualityCoarse
                     || meshQuality == Core3DExportMeshQualityLight)
-                ? 0.01 : (meshQuality == Core3DExportMeshQualityFine ? 0.00025 : 0.001);
+                ? 0.01 : (meshQuality == Core3DExportMeshQualityFine ? 0.00025
+                    : Core3DExportStandardDeviationCoefficient);
             // Fine also resolves angular curvature on swept surfaces. A chord
             // coefficient alone can admit visibly coarser large-radius turns.
             // This remains a bounded preset, not a physical-error guarantee.
@@ -562,7 +563,7 @@ NSArray<NSString *> *CaptureSelectedExportIdentifiers(Core3DSceneSnapshot *snaps
             deviationAngle = ((meshQuality == Core3DExportMeshQualityCoarse
                     || meshQuality == Core3DExportMeshQualityLight)
                 ? 30.0 : (meshQuality == Core3DExportMeshQualityFine
-                    ? fineDeviationAngleDegrees : 20.0))
+                    ? fineDeviationAngleDegrees : Core3DExportStandardDeviationAngleDegrees))
                 * M_PI / 180.0;
         }
 
