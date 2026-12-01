@@ -2389,10 +2389,13 @@ Standard_Boolean BevelOperationController::tryPrepareSources(
             // Spin Bevel (CTO 1 Dec 07:00): a part made with Spin is bevelled as the
             // solid it is; the Apply replaces its shape and its Spin record stays,
             // not current (Edit spin says it was changed after it was spun).
+            // Also when that record is already not current (CTO 1 Dec 10:50).
+            Standard_Boolean spinWasCurrent = Standard_False;
             const Standard_Boolean bevelsSpunSolid = !hasRetainedCapture
                 && !bakesBooleanResult && !bakesSavedCut
-                && coverage == OcctRetainedRecipeCoverage::CurrentProfile
-                && myDoc->IsCurrentSpunProfileForPlainBevel(aSelection.documentLabel);
+                && (coverage == OcctRetainedRecipeCoverage::CurrentProfile
+                    || coverage == OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)
+                && myDoc->IsSpunProfileForPlainBevel(aSelection.documentLabel, spinWasCurrent);
             if ((hasRetainedCapture
                     && (!RetainedBevelCoverageMatches(
                             coverage, aSelection.retainedCapture)
@@ -2405,6 +2408,7 @@ Standard_Boolean BevelOperationController::tryPrepareSources(
             }
             aSource.bakedBooleanRecord = aBakedBooleanRecord;
             aSource.bevelsSpunSolid = bevelsSpunSolid;
+            aSource.spinWasCurrent = bevelsSpunSolid && spinWasCurrent;
             aSource.retainedCapture=aSelection.retainedCapture;
             aSource.bakesSavedCut=bakesSavedCut;
             aSource.bakesRamp=myDoc->HasVariableRadiusFilletOwner(
@@ -3271,11 +3275,16 @@ BevelApplyResult BevelOperationController::apply() noexcept
 			if (aCoverage == OcctRetainedRecipeCoverage::Absent) {
 				continue;
 			}
-			// A Spin part admitted at begin, still current and unchanged: bevelled as
-			// its solid; its Spin record stays, not current, in the same command.
+			// A Spin part admitted at begin, its record still in the state it began
+			// in (current or not): bevelled as its solid; its Spin record stays, not
+			// current, in the same command.
+			Standard_Boolean aSpinCurrent = Standard_False;
 			if (source.bevelsSpunSolid
-				&& aCoverage == OcctRetainedRecipeCoverage::CurrentProfile
-				&& myDoc->IsCurrentSpunProfileForPlainBevel(source.label)) {
+				&& myDoc->IsSpunProfileForPlainBevel(source.label, aSpinCurrent)
+				&& aSpinCurrent == source.spinWasCurrent
+				&& aCoverage == (aSpinCurrent
+					? OcctRetainedRecipeCoverage::CurrentProfile
+					: OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)) {
 				continue;
 			}
 			// A fresh Join/Cut result admitted at begin: its record is baked in the command.

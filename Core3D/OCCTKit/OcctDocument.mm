@@ -18273,28 +18273,44 @@ Standard_Boolean OcctDocument::DropKeptEdgeTreatmentForFaceEdit(
     }
 }
 
-Standard_Boolean OcctDocument::IsCurrentSpunProfileForPlainBevel(
-    const TDF_Label& label) const noexcept {
+Standard_Boolean OcctDocument::IsSpunProfileForPlainBevel(
+    const TDF_Label& label, Standard_Boolean& current) const noexcept {
+    current = Standard_False;
     try {
         OCC_CATCH_SIGNALS
         if (myOcafDoc.IsNull() || label.IsNull()
             || label.Data() != myOcafDoc->GetData()
-            || RetainedRecipeCoverageForLabel(label)
-                != OcctRetainedRecipeCoverage::CurrentProfile
             || !IsEditableFreeSimpleDefinitionLabel(label)) return Standard_False;
+        // The Spin record must be the part's ONLY record: none of the other five kinds
+        // (read as RetainedRecipeCoverageForLabel does; a partial record refuses).
+        core3d::composite_recipe::Record composite;
+        core3d::retained_solid::Record retained;
+        core3d::enclosure::Record enclosure;
+        core3d::sweep_persistence::Record sweep;
+        core3d::loft_persistence::Record loft;
         core3d::profile::Record record;
-        if (!core3d::profile::Read(myOcafDoc, label, record)
+        if (!core3d::composite_recipe::Read(myOcafDoc, label, composite)
+            || !core3d::retained_solid::Read(myOcafDoc, label, retained)
+            || !core3d::enclosure::Read(myOcafDoc, label, enclosure)
+            || !core3d::sweep_persistence::Read(myOcafDoc, label, sweep)
+            || !core3d::loft_persistence::Read(myOcafDoc, label, loft)
+            || !core3d::profile::Read(myOcafDoc, label, record)
+            || composite.value || retained.value || !enclosure.label.IsNull()
+            || !sweep.label.IsNull() || !loft.label.IsNull()
             || record.label.IsNull()
-            || !record.parameters.definition.revolve
-            || !record.IsCurrent(myOcafDoc, label)) return Standard_False;
+            || !record.parameters.definition.revolve) return Standard_False;
+        const Standard_Boolean isCurrent = record.IsCurrent(myOcafDoc, label);
         // No kept Bevel on it yet (that route refuses a turned outline anyway).
         for (TDF_ChildIterator it(label); it.More(); it.Next()) {
             if (it.Value().IsAttribute(
                     core3d::retained_edge_treatment::AttributeID())) return Standard_False;
         }
         const TopoDS_Shape root = XCAFDoc_ShapeTool::GetShape(label);
-        return !root.IsNull() && root.ShapeType() == TopAbs_SOLID;
+        if (root.IsNull() || root.ShapeType() != TopAbs_SOLID) return Standard_False;
+        current = isCurrent;
+        return Standard_True;
     } catch (...) {
+        current = Standard_False;
         return Standard_False;
     }
 }
