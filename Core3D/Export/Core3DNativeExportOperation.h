@@ -21,6 +21,13 @@ typedef NS_ENUM(NSInteger, Core3DExportMeshQuality) {
     Core3DExportMeshQualityLight,
 };
 
+//! Standard's chord coefficient and turn angle in degrees: the one place the
+//! export settings (Core3DViewController+ExportManager.mm) and Fine's
+//! under-floor triangle budget (Core3DNativeExportOperation.mm) take them
+//! from, so the budget cannot drift from what Standard writes.
+static const double Core3DExportStandardDeviationCoefficient = 0.001;
+static const double Core3DExportStandardDeviationAngleDegrees = 20.0;
+
 //! OBJ material coefficient convention. Current preserves the existing mixed
 //! legacy output (linear authored PBR diffuse, OCCT sRGB common coefficients).
 //! Linear and SRGB explicitly encode all diffuse/ambient/specular coefficients;
