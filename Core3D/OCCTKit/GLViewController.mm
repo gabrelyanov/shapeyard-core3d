@@ -7798,6 +7798,30 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     return written.empty() ? 0 : 1;
 }
 
+- (NSData *)core3d_committedDocumentDataNow
+{
+    if (![NSThread isMainThread] || _viewer == nullptr || _isPreviewMode
+        || _queuedAssetOwner != nil) return nil;
+    NSString *name = [NSString stringWithFormat:@"%@.now.tmp", NSUUID.UUID.UUIDString];
+    NSURL *baseURL = [[NSFileManager.defaultManager temporaryDirectory] URLByAppendingPathComponent:name];
+    const std::string fn = baseURL.path.UTF8String;
+    BOOL inconclusive = NO;
+    const std::string written = [self core3d_writeCheckedDocumentAt:fn inconclusive:&inconclusive];
+    NSData *data = nil;
+    if (!written.empty()) {
+        data = [NSData dataWithContentsOfFile:[NSString stringForStdString:written]
+                                      options:kNilOptions error:nil];
+    }
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    [fileManager removeItemAtURL:baseURL error:nil];
+    [fileManager removeItemAtPath:[baseURL.path stringByAppendingString:@".cbf"] error:nil];
+    [fileManager removeItemAtPath:[baseURL.path stringByAppendingString:@".xbf"] error:nil];
+    if (!written.empty()) {
+        [fileManager removeItemAtPath:[NSString stringForStdString:written] error:nil];
+    }
+    return HasCbfMagic(data) ? data : nil;
+}
+
 + (void)debugSetForcedSaveProbeFailures:(NSInteger)count
 {
 #ifdef DEBUG

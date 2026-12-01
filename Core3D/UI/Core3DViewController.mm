@@ -29800,6 +29800,11 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
     return [GLController core3d_documentWouldSave];
 }
 
+- (NSData *)committedDocumentDataNow {
+    if (![NSThread isMainThread] || _isLoading || !_isSetuped || GLController == nil) return nil;
+    return [GLController core3d_committedDocumentDataNow];
+}
+
 - (NSData *)thumbData {
     return [GLController thumbData];
 }
