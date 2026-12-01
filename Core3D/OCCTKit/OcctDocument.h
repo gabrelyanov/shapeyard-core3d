@@ -2675,6 +2675,14 @@ public:
     //! face edit's open command.
     Standard_Boolean DropKeptEdgeTreatmentForFaceEdit(const TDF_Label& label) noexcept;
 
+    //! Spin Bevel (CTO 1 Dec 07:00): a part made with Spin (a current Profile record
+    //! whose outline is turned about the centre line) with no kept Bevel yet. Bevel
+    //! cannot keep its edges as a record over a turned outline (that preparation
+    //! refused every edge), so such a part is bevelled as the solid it is: the Bevel
+    //! command replaces its shape and the Spin record stays, not current (Edit spin
+    //! then says the part was changed after it was spun); Undo restores both.
+    Standard_Boolean IsCurrentSpunProfileForPlainBevel(const TDF_Label& label) const noexcept;
+
     //! Shell on a Join/Cut/Overlap that keeps its parts (CanBakeBooleanResultForFaceEdit; round 11
     //! R11I-8 and control C1a, 25 Nov): the solid Shell hollows. Such a result keeps the flat sides
     //! its parts share in pieces (only the plain Join tidies them), so `tidied` is `solid` with

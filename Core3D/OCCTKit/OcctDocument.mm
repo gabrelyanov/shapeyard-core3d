@@ -18273,6 +18273,32 @@ Standard_Boolean OcctDocument::DropKeptEdgeTreatmentForFaceEdit(
     }
 }
 
+Standard_Boolean OcctDocument::IsCurrentSpunProfileForPlainBevel(
+    const TDF_Label& label) const noexcept {
+    try {
+        OCC_CATCH_SIGNALS
+        if (myOcafDoc.IsNull() || label.IsNull()
+            || label.Data() != myOcafDoc->GetData()
+            || RetainedRecipeCoverageForLabel(label)
+                != OcctRetainedRecipeCoverage::CurrentProfile
+            || !IsEditableFreeSimpleDefinitionLabel(label)) return Standard_False;
+        core3d::profile::Record record;
+        if (!core3d::profile::Read(myOcafDoc, label, record)
+            || record.label.IsNull()
+            || !record.parameters.definition.revolve
+            || !record.IsCurrent(myOcafDoc, label)) return Standard_False;
+        // No kept Bevel on it yet (that route refuses a turned outline anyway).
+        for (TDF_ChildIterator it(label); it.More(); it.Next()) {
+            if (it.Value().IsAttribute(
+                    core3d::retained_edge_treatment::AttributeID())) return Standard_False;
+        }
+        const TopoDS_Shape root = XCAFDoc_ShapeTool::GetShape(label);
+        return !root.IsNull() && root.ShapeType() == TopAbs_SOLID;
+    } catch (...) {
+        return Standard_False;
+    }
+}
+
 Standard_Boolean OcctDocument::CanCopySpatialSweepAsPlainSolid(
     const TDF_Label& label) const noexcept {
     try {

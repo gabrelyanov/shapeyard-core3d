@@ -2385,16 +2385,25 @@ Standard_Boolean BevelOperationController::tryPrepareSources(
                 && !bakesBooleanResult
                 && coverage == OcctRetainedRecipeCoverage::PresentOutsideP4Coverage
                 && myDoc->CanBakeRecordForFaceEdit(aSelection.documentLabel);
+            // Spin Bevel (CTO 1 Dec 07:00): a part made with Spin is bevelled as the
+            // solid it is; the Apply replaces its shape and its Spin record stays,
+            // not current (Edit spin says it was changed after it was spun).
+            const Standard_Boolean bevelsSpunSolid = !hasRetainedCapture
+                && !bakesBooleanResult && !bakesSavedCut
+                && coverage == OcctRetainedRecipeCoverage::CurrentProfile
+                && myDoc->IsCurrentSpunProfileForPlainBevel(aSelection.documentLabel);
             if ((hasRetainedCapture
                     && (!RetainedBevelCoverageMatches(
                             coverage, aSelection.retainedCapture)
                         || theSelection.size() != 1
                         || !myRetainedAdapter))
                 || (!hasRetainedCapture && !bakesBooleanResult && !bakesSavedCut
+                    && !bevelsSpunSolid
                     && coverage != OcctRetainedRecipeCoverage::Absent)) {
                 return Standard_False;
             }
             aSource.bakedBooleanRecord = aBakedBooleanRecord;
+            aSource.bevelsSpunSolid = bevelsSpunSolid;
             aSource.retainedCapture=aSelection.retainedCapture;
             aSource.bakesSavedCut=bakesSavedCut;
             aSource.bakesRamp=myDoc->HasVariableRadiusFilletOwner(
@@ -3259,6 +3268,13 @@ BevelApplyResult BevelOperationController::apply() noexcept
 				continue;
 			}
 			if (aCoverage == OcctRetainedRecipeCoverage::Absent) {
+				continue;
+			}
+			// A Spin part admitted at begin, still current and unchanged: bevelled as
+			// its solid; its Spin record stays, not current, in the same command.
+			if (source.bevelsSpunSolid
+				&& aCoverage == OcctRetainedRecipeCoverage::CurrentProfile
+				&& myDoc->IsCurrentSpunProfileForPlainBevel(source.label)) {
 				continue;
 			}
 			// A fresh Join/Cut result admitted at begin: its record is baked in the command.

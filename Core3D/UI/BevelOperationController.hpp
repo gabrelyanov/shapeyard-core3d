@@ -252,6 +252,9 @@ private:
         Standard_Boolean bakesSavedCut = Standard_False;
         // R9-C3 Ramp (A): the part carries an editable Ramp; Apply bakes it.
         Standard_Boolean bakesRamp = Standard_False;
+        // Spin Bevel (CTO 1 Dec 07:00): a part made with Spin, bevelled as its
+        // solid; its Spin record stays, not current after the Apply.
+        Standard_Boolean bevelsSpunSolid = Standard_False;
         //! True when any face of the part carries its own look (a painted
         //! face, or a Join of parts that look different). A flat Bevel then
         //! never merges flat seams: the merge would give a two-look side one
