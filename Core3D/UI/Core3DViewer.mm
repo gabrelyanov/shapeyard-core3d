@@ -8549,29 +8549,35 @@ bool CaptureColourFaces(const Handle(OcctDocument)& doc,const OrdinaryNameLedger
 std::shared_ptr<NativePBRColourWork> Core3DViewer::preparePBRColour(
     const std::array<double,3>& sRGB,const ObjectFrameIdentity& identity,std::uint64_t presentation,
     std::uint32_t width,std::uint32_t height) noexcept {
-    if(![NSThread isMainThread]||!canBeginCommittedEdit()||myDoc.IsNull()||myContext.IsNull()||!width||!height)return {};
+    const auto refused=[&](int line)->std::shared_ptr<NativePBRColourWork>{
+#ifdef DEBUG
+        if(!myDoc.IsNull())myDoc->DebugRecordColourFailure("colour.prepare-work:"+std::to_string(line));
+#endif
+        (void)line;return {};
+    };
+    if(![NSThread isMainThread]||!canBeginCommittedEdit()||myDoc.IsNull()||myContext.IsNull()||!width||!height)return refused(__LINE__);
     try{
         const auto stamp=myDoc->CaptureNativePlanningStamp(canBeginCommittedEdit());
         const auto snapshot=captureSceneSnapshot(width,height);
         if(!stamp||!snapshot||(snapshot->selectionMode!=scene::ElementKind::Object&&snapshot->selectionMode!=scene::ElementKind::Face)||snapshot->publicationSourceIdentifier!=identity.publicationSourceIdentifier
             ||snapshot->revisions.documentGeneration!=identity.documentGeneration||snapshot->revisions.model!=identity.modelRevision
-            ||snapshot->revisions.presentation!=presentation)return {};
+            ||snapshot->revisions.presentation!=presentation)return refused(__LINE__);
         auto work=std::make_shared<NativePBRColourWork>();work->owner=myDoc;work->document=myDoc->Document();
         if(work->document.IsNull()||!admitNames(work->authority)||work->authority.selectedPresentations.empty()
-            ||work->authority.selectedPresentations.size()>64)return {};
+            ||work->authority.selectedPresentations.size()>64)return refused(__LINE__);
         std::vector<TDF_Label> targets;
         for(const auto& selected:work->authority.selectedPresentations){
             const auto label=myDoc->ShapeLabel(selected.presentation);
-            if(label.IsNull())return {};
+            if(label.IsNull())return refused(__LINE__);
             targets.push_back(label);
         }
         work->identity=identity;work->stamp=*stamp;work->presentationRevision=presentation;
         work->width=width;work->height=height;work->documentTime=work->document->GetData()->Time();
         std::vector<OcctPBRColourFaceTarget> faces;
-        if(snapshot->selectionMode==scene::ElementKind::Face&&!CaptureColourFaces(myDoc,work->authority,faces))return {};
+        if(snapshot->selectionMode==scene::ElementKind::Face&&!CaptureColourFaces(myDoc,work->authority,faces))return refused(__LINE__);
         work->prepared=myDoc->PreparePBRColourPatch(targets,sRGB,work->changed,faces);
         const auto after=myDoc->CaptureNativePlanningStamp(canBeginCommittedEdit());
-        if(!work->prepared||!after||!(*after==work->stamp)||!myDoc->PBRScalarStateMatches(myDoc->PBRColourOriginal(work->prepared)))return {};
+        if(!work->prepared||!after||!(*after==work->stamp)||!myDoc->PBRScalarStateMatches(myDoc->PBRColourOriginal(work->prepared)))return refused(__LINE__);
         return work;
     }catch(...){return {};}
 }
@@ -8745,6 +8751,19 @@ bool Core3DViewer::colourSessionMatches(const std::shared_ptr<NativeColourSessio
             &&_shapeInteractor->getSelectionMode()==work->authority.selectionMode
             &&_objectInteractor->verifyOrdinaryNameAuthority(work->authority)
             &&myDoc->PBRScalarStateMatches(work->source);
+#ifdef DEBUG
+        if(!matches&&!myDoc.IsNull()){
+            const int part=!stamp?1:!(*stamp==work->stamp)?2:!snapshot?3:work->document->GetData()->Time()!=work->documentTime?4
+                :snapshot->publicationSourceIdentifier!=work->identity.publicationSourceIdentifier?5
+                :snapshot->revisions.documentGeneration!=work->identity.documentGeneration?6
+                :snapshot->revisions.model!=work->identity.modelRevision?7
+                :snapshot->revisions.presentation!=work->presentationRevision?8
+                :!_shapeInteractor->selectionModeAuthorityIsExact()?9
+                :_shapeInteractor->getSelectionMode()!=work->authority.selectionMode?10
+                :!_objectInteractor->verifyOrdinaryNameAuthority(work->authority)?11:12;
+            myDoc->DebugRecordColourFailure("colour.session-matches:"+std::to_string(part));
+        }
+#endif
         if(matches&&verified)*verified=snapshot;
         return matches;
     }catch(...){return false;}
@@ -8824,27 +8843,33 @@ void Core3DViewer::cancelColourSession(const std::shared_ptr<NativeColourSession
 }
 bool Core3DViewer::previewColourSession(const std::shared_ptr<NativeColourSessionWork>& work,
     const std::array<double,3>& sRGB) noexcept {
-    if(!colourSessionMatches(work)){cancelColourSession(work);return false;}
-    OcctPBRScalarPatch patch;patch.baseColorSRGB=sRGB;if(!patch.IsValid())return false;
+    const auto refused=[&](int line){
+#ifdef DEBUG
+        if(!myDoc.IsNull())myDoc->DebugRecordColourFailure("colour.preview:"+std::to_string(line));
+#endif
+        (void)line;return false;
+    };
+    if(!colourSessionMatches(work)){cancelColourSession(work);return refused(__LINE__);}
+    OcctPBRScalarPatch patch;patch.baseColorSRGB=sRGB;if(!patch.IsValid())return refused(__LINE__);
     try {
-        if(work->previewRevision==std::numeric_limits<std::uint64_t>::max())return false;
+        if(work->previewRevision==std::numeric_limits<std::uint64_t>::max())return refused(__LINE__);
         auto candidate=preparePBRColour(sRGB,work->identity,work->presentationRevision,work->width,work->height);
         const auto snapshot=captureSceneSnapshot(work->width,work->height);
-        if(!candidate||!snapshot)return false;
+        if(!candidate||!snapshot)return refused(__LINE__);
         auto preview=ColourPresentation(myDoc,*snapshot,work->targets,sRGB,
             work->previewIdentifier,work->previewRevision+1,work->faces);
-        if(!preview||!colourSessionMatches(work))return false;
+        if(!preview||!colourSessionMatches(work))return refused(__LINE__);
         work->presented=true;
         if(!myDoc->PresentPBRColourPatch(candidate->prepared,work->presentations)){
-            cancelColourSession(work);return false;
+            cancelColourSession(work);return refused(__LINE__);
         }
         for(const auto& shape:work->presentations)myContext->RecomputePrsOnly(shape,Standard_False);
         myContext->UpdateCurrentViewer();
-        if(!colourSessionMatches(work)){cancelColourSession(work);return false;}
+        if(!colourSessionMatches(work)){cancelColourSession(work);return refused(__LINE__);}
         work->candidate=std::move(candidate);work->preview=std::move(preview);
         work->previewSource=snapshot;work->previewRGB=sRGB;++work->previewRevision;
         return true;
-    }catch(...){cancelColourSession(work);return false;}
+    }catch(...){cancelColourSession(work);return refused(__LINE__);}
 }
 #if DEBUG
 std::shared_ptr<OcctColourWriteProbe> Core3DViewer::debugArmColourWriteFault(

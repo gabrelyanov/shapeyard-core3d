@@ -2543,6 +2543,8 @@ __attribute__((objc_subclassing_restricted))
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity
     allowUnboundMaterial:(BOOL)allowUnboundMaterial
     NS_SWIFT_NAME(debugScalarPBREvidence(_:allowUnboundMaterial:));
+/// DEBUG: the engine's last colour refusal line (empty when none), without reading any part.
+- (NSString *_Nullable)debugColourFailureText NS_SWIFT_NAME(debugColourFailureText());
 - (BOOL)debugSeedScalarPBRCommonMismatch;
 //! Lower the selected-object admission cap for aggregate texture-authoring
 //! budget tests. Values above the production cap reset to that cap.

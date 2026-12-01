@@ -6347,6 +6347,13 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
             @"valid":@(BRepCheck_Analyzer(source.original.shape,Standard_True).IsValid()?YES:NO)};
     }catch(...){return nil;}
 }
+#ifdef DEBUG
+- (NSString *)debugColourFailureText {
+    if(![NSThread isMainThread]||!GLController||!GLController.viewer)return nil;
+    try{auto owner=GLController.viewer->getDocument();if(owner.IsNull())return nil;
+        return [NSString stringWithUTF8String:owner->DebugColourFailure().c_str()];}catch(...){return nil;}
+}
+#endif
 - (NSDictionary<NSString *,id> *)debugScalarPBREvidence:(NSString *)entity {
     return [self debugScalarPBREvidence:entity allowUnboundMaterial:NO];
 }
