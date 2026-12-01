@@ -5750,6 +5750,24 @@ std::uint64_t PresentationOverlayPayloadFingerprint(
 
 } // namespace
 
+bool ResolvePlainFaceRoughness(const RWMesh_FaceIterator& face,
+                               const std::optional<Graphic3d_NameOfMaterial>& preset,
+                               double& roughness) noexcept
+{
+    try {
+        MaterialSnapshot material;
+        Handle(Image_Texture) base, emissive, metallicRoughness, occlusion, normal;
+        if (!ResolveMaterial(face, preset, std::nullopt, std::nullopt, true, false,
+                             material, base, emissive, metallicRoughness, occlusion, normal)) {
+            return false;
+        }
+        roughness = material.roughness;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool EdgeDrawClassesEnabled() noexcept {
     std::atomic<int>& value = EdgeDrawClassesSwitch();
     int current = value.load();
