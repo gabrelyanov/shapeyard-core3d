@@ -202,6 +202,10 @@ struct MaterialSnapshot {
     std::int32_t occlusionTextureIndex = -1;
     //! Linear RGB, +Y tangent-space normal, scale 1. Requires corner frames.
     std::int32_t normalTextureIndex = -1;
+    //! OCCT preset name ("Steel", "Chrome") when the part's look comes from a
+    //! Material preset and no authored PBR replaces it; empty otherwise. A
+    //! label for exporters only: it takes no part in values, hash or identity.
+    std::string presetName;
 };
 
 //! Immutable app-owned encoded raster copied from an embedded XCAF texture.
