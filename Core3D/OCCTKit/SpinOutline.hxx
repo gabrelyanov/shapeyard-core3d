@@ -8,7 +8,9 @@
 // table of spec section 3; Admit makes the revolve definition (plane XZ, 360
 // degrees) and runs the existing full admission; Recognize reads a saved
 // profile back and accepts it only when expanding the read-back points gives
-// the saved loop again, piece for piece, bit for bit (CTO decision 2).
+// the saved loop again, piece for piece: the user's points, identifiers and
+// piece kinds exactly, the derived arc numbers and joints within 1e-9 (CTO 30
+// Nov 20:34, decision 2 changed, so a later maths library keeps saved Spins).
 #include "ProfileDefinition.hxx"
 #include <gp_Pnt2d.hxx>
 #include <cmath>
@@ -85,7 +87,8 @@ struct Element {
 // centre is placed from the anchor so an anchor on the centre line with a
 // level tangent keeps its centre exactly at out = 0 (risk point A). Returns
 // false for an arc of 180 degrees or more; writes a line when the arc is
-// almost straight (radius above 100,000 chords).
+// almost straight (radius above 100,000 chords, or a radius or centre beyond
+// the profile's own limit of 1,000,000: CTO 30 Nov 20:34 item 1).
 inline bool ArcWithTangent(V a, V b, V tangent, bool anchoredAtStart,
                            ProfileCurveID identifier, Element& out) {
     const V w = sub(b, a);
@@ -104,6 +107,9 @@ inline bool ArcWithTangent(V a, V b, V tangent, bool anchoredAtStart,
     const V c{anchor.x + (p.x == 0 ? 0.0 : p.x * signedRadius),
               anchor.y + (p.y == 0 ? 0.0 : p.y * signedRadius)};
     const double radius = std::abs(signedRadius);
+    if (!(radius <= kLimit) || !(std::abs(c.x) <= kLimit) || !(std::abs(c.y) <= kLimit)) {
+        out.kind = ProfileCurveKind::Line; return true;
+    }
     const double toDegrees = 180.0 / pi();
     const double first = std::atan2(a.y - c.y, a.x - c.x);
     const double last = std::atan2(b.y - c.y, b.x - c.x);
@@ -165,7 +171,7 @@ inline Result Expand(const Definition& d) noexcept {
             const auto& a = d.points[i]; const auto& b = d.points[i + 1];
             if (std::hypot(b.out - a.out, b.up - a.up) < kApart) { r.status = Status::SamePlace; r.where = i + 1; return r; }
         }
-        if (d.points.front().up == d.points.back().up) { r.status = Status::SameEndHeight; r.where = n; return r; }
+        if (std::abs(d.points.front().up - d.points.back().up) < kApart) { r.status = Status::SameEndHeight; r.where = n; return r; }
         for (int i = 1; i + 1 < n; ++i)
             if (d.points[i].out == 0) { r.status = Status::TouchesCentreInside; r.where = i + 1; return r; }
 
@@ -294,26 +300,39 @@ inline Result Admit(const Definition& d, ProfileDefinition& out) noexcept {
     } catch (...) { out = {}; r.status = Status::CrossesItself; return r; }
 }
 
+// Identifiers, piece kinds, counts and the user's points (101-124, 201-224)
+// must match exactly; joints, closing points and arc numbers are derived by
+// atan2/hypot/sqrt and may differ in their last digits between builds, so they
+// are compared within kDerived (CTO 30 Nov 20:34 item 2).
+constexpr double kDerived = 1e-9;
 inline bool SameLoop(const ProfileCurveLoop& a, const ProfileCurveLoop& b) noexcept {
+    const auto near = [](double x, double y) { return std::abs(x - y) <= kDerived; };
+    const auto userPoint = [](ProfileCurveID id) {
+        return (id > 100 && id <= 100 + ProfileCurveID(kMaximumPoints))
+            || (id > 200 && id <= 200 + ProfileCurveID(kMaximumPoints));
+    };
     if (a.identifier != b.identifier || a.vertices.size() != b.vertices.size()
         || a.segments.size() != b.segments.size()) return false;
     for (std::size_t i = 0; i < a.vertices.size(); ++i) {
         const auto& x = a.vertices[i]; const auto& y = b.vertices[i];
-        if (x.identifier != y.identifier || x.point.X() != y.point.X() || x.point.Y() != y.point.Y()) return false;
+        if (x.identifier != y.identifier) return false;
+        if (userPoint(x.identifier) ? (x.point.X() != y.point.X() || x.point.Y() != y.point.Y())
+                                    : (!near(x.point.X(), y.point.X()) || !near(x.point.Y(), y.point.Y()))) return false;
     }
     for (std::size_t i = 0; i < a.segments.size(); ++i) {
         const auto& x = a.segments[i]; const auto& y = b.segments[i];
         if (x.identifier != y.identifier || x.startVertex != y.startVertex || x.endVertex != y.endVertex
-            || x.kind != y.kind || x.center.X() != y.center.X() || x.center.Y() != y.center.Y()
-            || x.radius != y.radius || x.startDegrees != y.startDegrees
-            || x.sweepDegrees != y.sweepDegrees) return false;
+            || x.kind != y.kind || !near(x.center.X(), y.center.X()) || !near(x.center.Y(), y.center.Y())
+            || !near(x.radius, y.radius) || !near(x.startDegrees, y.startDegrees)
+            || !near(x.sweepDegrees, y.sweepDegrees)) return false;
     }
     return true;
 }
 
 // The inverse of Expand. True only for a 360-degree revolve on plane XZ with
 // one loop whose identifiers fit the table AND whose re-expansion equals the
-// saved loop bit for bit (CTO decision 2); anything else is not a Spin.
+// saved loop (SameLoop: exact points and identifiers, derived numbers within
+// 1e-9); anything else is not a Spin.
 inline bool Recognize(const ProfileDefinition& p, Definition& out) noexcept {
     out = {};
     try {
