@@ -23017,6 +23017,20 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                 e.colourCarrierNaming.push_back(std::move(naming));
             }
             if(colourSubshapes){
+                // A part's own kept record (a typed profile, a Case's enclosure,
+                // a Sweep or a Loft) is a shape under the part, not a face. Its
+                // record is compared in object.IsEqual; its naming history is
+                // held here so the colour session leaves it exactly as it was
+                // (CTO read 1 Dec 13:30, Sweep case).
+                const auto& own=e.object.object.object;
+                for(const TDF_Label* record:{&own.profile.label,&own.enclosure.label,&own.sweep.label,&own.loft.label}){
+                    if(record->IsNull())continue;
+                    bool hasNaming=false;core3d::treatment_history::NamingState naming;
+                    if(!CaptureTreatmentNamingState(*record,hasNaming,naming))return refused(__LINE__);
+                    if(hasNaming)e.colourCarrierNaming.push_back(std::move(naming));
+                }
+            }
+            if(colourSubshapes){
                 // A Join/Cut recipe is a whole-result NamedShape carrier, not
                 // an editable face. Admit only the strict reader's exact
                 // carrier, retaining its canonical recipe, original shapes
@@ -23113,6 +23127,14 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                     if(!compositeLabel.IsNull()&&child.IsEqual(compositeLabel))continue;
                     const auto& curveLabel=state->roots.at(key).colourCurveLabel;
                     if(!curveLabel.IsNull()&&child.IsEqual(curveLabel))continue;
+                    // Only this part's own profile, enclosure, Sweep and Loft
+                    // record labels; any other child that is not a face still
+                    // refuses.
+                    const auto& own=state->roots.at(key).object.object.object;
+                    bool ownRecord=false;
+                    for(const TDF_Label* record:{&own.profile.label,&own.enclosure.label,&own.sweep.label,&own.loft.label})
+                        if(!record->IsNull()&&child.IsEqual(*record))ownRecord=true;
+                    if(ownRecord)continue;
                     if(face.IsNull()||face.ShapeType()!=TopAbs_FACE){
 #if DEBUG
                         std::string detail="colour.non-face:"+PBRLabelKey(child)
