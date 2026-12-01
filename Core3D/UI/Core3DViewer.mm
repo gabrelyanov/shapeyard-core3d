@@ -8341,6 +8341,7 @@ struct EnclosureSolidGeometry {
     retained_edge_treatment::ReplayBudget treatmentBudget;
     // D253 source-edit rebind inputs: main-thread verified value data only.
     std::optional<retained_edge_treatment::SourceRebindRoles> treatmentRebind;
+    std::shared_ptr<const retained_edge_treatment::SourceRebindProof> treatmentRebindProof;
     std::optional<retained_edge_treatment::BaseRecipe> treatmentRebuildSource;
 };
 struct CutSolidGeometry {
@@ -10172,12 +10173,29 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareStoredEnclosureRebuild(
             // A source edit moves native edges; the stored selector witnesses
             // must be verified against the old source and rebound against the
             // actually rebuilt stage, never replayed with stale midpoints.
-            et::SourceRebindRoles roles;et::ReplayBudget rebindBudget=original.edgeTreatment->chargedBudget_;et::Refusal rebindRefusal=et::Refusal::ReplayMismatch;
+            auto roles=std::shared_ptr<et::SourceRebindRoles>(new et::SourceRebindRoles);et::ReplayBudget rebindBudget=original.edgeTreatment->chargedBudget_;et::Refusal rebindRefusal=et::Refusal::ReplayMismatch;
             if(!et::CaptureSourceRebindRoles(original.edgeTreatment->base_,*original.edgeTreatment->definition_,
-                original.edgeTreatment->definitionBytes_,rebindBudget,rebindRefusal,roles))return {};
+                original.edgeTreatment->definitionBytes_,rebindBudget,rebindRefusal,*roles)){
+#if DEBUG
+                std::fprintf(stderr,"M111_ENCLOSURE_PREPARE capture refused refusal=%d steps=%zu\n",int(rebindRefusal),original.edgeTreatment->definition_->steps.size());
+#endif
+                return {};}
+            // As for a Profile edit: the roles captured and charged here are
+            // issued once as a proof bound to this edit's live operation, so
+            // the commit verifies that very capture instead of capturing the
+            // old source a second time on the same operation's allowance.
+            auto capture=std::shared_ptr<et::EnclosureRebindCapture>(new et::EnclosureRebindCapture);
+            capture->snapshot_=original.edgeTreatment;capture->nonce_=original.edgeTreatment->nonce_;
+            auto proof=std::shared_ptr<et::SourceRebindProof>(new et::SourceRebindProof);
+            proof->enclosureOperation_=capture;proof->snapshot_=original.edgeTreatment;proof->roles_=roles;
+            proof->ownerLabel_=original.edgeTreatment->ownerLabel_;proof->sourceLabel_=original.edgeTreatment->sourceLabel_;
+            proof->fence_=original.edgeTreatment->owner_.fence;proof->nonce_=original.edgeTreatment->nonce_;
+            proof->sourceBytes_=original.edgeTreatment->sourceBytes_;proof->treatmentBytes_=original.edgeTreatment->definitionBytes_;
+            proof->admittedBudget_=rebindBudget;capture->sourceRebindProof_=proof;
             auto enclosureGeometry=std::get<std::shared_ptr<EnclosureSolidGeometry>>(work->geometry);
-            enclosureGeometry->treatmentRebind=std::move(roles);enclosureGeometry->treatmentRebuildSource=parameters;enclosureGeometry->treatmentBudget=rebindBudget;
+            enclosureGeometry->treatmentRebind=*roles;enclosureGeometry->treatmentRebindProof=std::move(proof);enclosureGeometry->treatmentRebuildSource=parameters;enclosureGeometry->treatmentBudget=rebindBudget;
             work->edgeTreatmentSnapshot=original.edgeTreatment;work->edgeTreatmentEdit=retained_edge_treatment::RebuildSource{parameters};
+            record.requested.enclosureRebindCapture=std::move(capture);
         }
         record.requested.label = label; record.requested.presentation = selected;
         record.requested.shape = record.previous.shape; record.requested.transform = record.previous.transform;
@@ -10838,7 +10856,15 @@ bool Core3DViewer::buildNativeSolidGeometry(const NativeSolidGeometryPayload& pa
                     &&canonicalDigest==reopenedDigest)(*p)->result.solid=canonical;
             }
         }
-        if((*p)->built&&(*p)->treatmentRebind&&(*p)->treatmentRebuildSource){(*p)->treatmentBase=(*p)->result.solid;retained_edge_treatment::SourceRebindResult rebound;retained_edge_treatment::Refusal refusal=retained_edge_treatment::Refusal::BuildFailed;if(!retained_edge_treatment::ApplySourceRebind(*(*p)->treatmentRebind,*(*p)->treatmentRebuildSource,(*p)->treatmentBase,(*p)->treatmentBudget,refusal,rebound))return (*p)->built=false;(*p)->treatmentDefinition=rebound.definition;(*p)->treatmentProofs=rebound.proofs;(*p)->result.solid=rebound.treated;}
+        if((*p)->built&&(*p)->treatmentRebind&&(*p)->treatmentRebuildSource){(*p)->treatmentBase=(*p)->result.solid;retained_edge_treatment::SourceRebindResult rebound;retained_edge_treatment::Refusal refusal=retained_edge_treatment::Refusal::BuildFailed;if(!retained_edge_treatment::ApplySourceRebind(*(*p)->treatmentRebind,*(*p)->treatmentRebuildSource,(*p)->treatmentBase,(*p)->treatmentBudget,refusal,rebound)){
+#if DEBUG
+            std::size_t selectorSteps=0,rawSteps=0;for(const auto& step:(*p)->treatmentRebind->original.steps)(step.selector?selectorSteps:rawSteps)++;
+            std::fprintf(stderr,"M111_ENCLOSURE_REBIND refused refusal=%d selectorSteps=%zu rawSteps=%zu rawRoles=%zu\n",int(refusal),selectorSteps,rawSteps,(*p)->treatmentRebind->rawSteps.size());
+#endif
+            return (*p)->built=false;}(*p)->treatmentDefinition=rebound.definition;(*p)->treatmentProofs=rebound.proofs;(*p)->result.solid=rebound.treated;}
+#if DEBUG
+        if(!(*p)->built)std::fprintf(stderr,"M111_ENCLOSURE_REBIND enclosure build failed\n");
+#endif
         return (*p)->built;
     }
     return false;
@@ -10965,6 +10991,13 @@ bool Core3DViewer::attachModelingRebuildPermit(const std::shared_ptr<NativeSolid
             ||!receipt::CaptureEffect(work->owner,record.previous.label,source)||!(source==*permit->expectedSource_))return false;
         permit->attached_=true;work->modelingPermit=std::move(permit);return true;
     }catch(...){return false;}
+}
+
+bool Core3DViewer::isCaseEditWithKeptEdgeTreatment(const std::shared_ptr<NativeSolidWork>& work) noexcept {
+    if(!work||!work->edgeTreatmentSnapshot||!work->edgeTreatmentEdit)return false;
+    const auto* rebuild=std::get_if<retained_edge_treatment::RebuildSource>(&*work->edgeTreatmentEdit);
+    return rebuild&&std::holds_alternative<enclosure::Parameters>(rebuild->requested)
+        &&std::holds_alternative<std::shared_ptr<EnclosureSolidGeometry>>(work->geometry);
 }
 
 OrdinaryEditResult Core3DViewer::commitNativeSolid(const std::shared_ptr<NativeSolidWork>& work) noexcept {
@@ -11127,7 +11160,7 @@ OrdinaryEditResult Core3DViewer::commitNativeSolid(const std::shared_ptr<NativeS
                 if(const auto profileGeometry=std::get_if<std::shared_ptr<ProfileSolidGeometry>>(&work->geometry)){
                     if(!*profileGeometry||!(*profileGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*profileGeometry)->treatmentDefinition;treatment->base_=(*profileGeometry)->treatmentBase;treatment->proofs_=(*profileGeometry)->treatmentProofs;treatment->budget_=(*profileGeometry)->treatmentBudget;treatment->sourceRebindProof_=(*profileGeometry)->treatmentRebindProof;
                 }else if(const auto enclosureGeometry=std::get_if<std::shared_ptr<EnclosureSolidGeometry>>(&work->geometry)){
-                    if(!*enclosureGeometry||!(*enclosureGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*enclosureGeometry)->treatmentDefinition;treatment->base_=(*enclosureGeometry)->treatmentBase;treatment->proofs_=(*enclosureGeometry)->treatmentProofs;treatment->budget_=(*enclosureGeometry)->treatmentBudget;
+                    if(!*enclosureGeometry||!(*enclosureGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*enclosureGeometry)->treatmentDefinition;treatment->base_=(*enclosureGeometry)->treatmentBase;treatment->proofs_=(*enclosureGeometry)->treatmentProofs;treatment->budget_=(*enclosureGeometry)->treatmentBudget;treatment->sourceRebindProof_=(*enclosureGeometry)->treatmentRebindProof;
                 }else if(const auto loftGeometry=std::get_if<std::shared_ptr<LoftSolidGeometry>>(&work->geometry)){
                     if(!*loftGeometry||!(*loftGeometry)->treatmentDefinition)return OrdinaryEditResult::Invalid;treatment->definition_=*(*loftGeometry)->treatmentDefinition;treatment->base_=(*loftGeometry)->treatmentBase;treatment->proofs_=(*loftGeometry)->treatmentProofs;treatment->budget_=(*loftGeometry)->treatmentBudget;
                 }else return OrdinaryEditResult::Invalid;
@@ -15080,17 +15113,45 @@ bool Core3DViewer::frameModel(
     const double targetWidth, const double targetHeight,
     const ObjectFrameIdentity* objectIdentity, const bool fillTarget,
     const double* viewFromCenter, const double* viewUp) noexcept {
+#ifdef DEBUG
+    // Fix list C2 (Astra C6-4: Frame All refused a tapered sweep): which check refused; "" after a framing.
+    _debugLastFrameRefusal = "";
+    _debugLastFrameInstances = -1;
+    _debugLastFrameUsed = -1;
+    const auto why = [&](const char* reason) { _debugLastFrameRefusal = reason; };
+    const auto gate = [&]() -> const char* {
+        try {
+            if (_rawR2PreviewPresentation) return "busy-raw-r2-preview";
+            if (_objectInteractor == nullptr || _shapeInteractor == nullptr) return "busy-no-interactor";
+            if (hasUnresolvedOrdinaryEdit()) return "busy-unresolved-ordinary-edit";
+            if (HasActiveOperationLedger(_objectInteractor, _shapeInteractor)) return "busy-active-operation";
+            if (myDoc.IsNull()) return "busy-no-document";
+            if (myDoc->NativeBooleanOwnerBlocksOtherWork()) return "busy-boolean-owner";
+            if (!nativeOpeningReady(0)) return "busy-native-opening";
+            const Handle(TDocStd_Document) document = myDoc->Document();
+            if (document.IsNull()) return "busy-no-ocaf-document";
+            if (document->HasOpenCommand()) return "busy-open-command";
+            return "busy-other";
+        } catch (...) { return "busy-exception"; }
+    };
+#else
+    const auto why = [](const char*) {};
+    const auto gate = []() -> const char* { return ""; };
+#endif
     // Target coordinates are normalized to the full viewport, origin top-left.
     if (!std::isfinite(targetX) || !std::isfinite(targetY)
         || !std::isfinite(targetWidth) || !std::isfinite(targetHeight)
         || targetX < 0.0 || targetY < 0.0
         || targetWidth <= 0.0 || targetHeight <= 0.0
         || targetX + targetWidth > 1.0 || targetY + targetHeight > 1.0) {
+        why("target-rect");
         return false;
     }
-    if (![NSThread isMainThread] || !canBeginCommittedEdit()
-        || myView.IsNull() || myContext.IsNull()
+    if (![NSThread isMainThread]) { why("not-main-thread"); return false; }
+    if (!canBeginCommittedEdit()) { why(gate()); return false; }
+    if (myView.IsNull() || myContext.IsNull()
         || viewportWidth == 0 || viewportHeight == 0) {
+        why("no-view");
         return false;
     }
     // Set only once the camera is about to be turned; the catch below puts it
@@ -15101,9 +15162,10 @@ bool Core3DViewer::frameModel(
         // Reuse the bounded, document-authoritative extraction contract. This
         // reads existing triangulations only and excludes gizmos/preview actors.
         const auto snapshot = captureSceneSnapshot(viewportWidth, viewportHeight);
-        if (snapshot == nullptr
-            || (selectedObjectsOnly
-                && snapshot->selectionMode != scene::ElementKind::Object)) {
+        if (snapshot == nullptr) { why("no-snapshot"); return false; }
+        if (selectedObjectsOnly
+            && snapshot->selectionMode != scene::ElementKind::Object) {
+            why("selected-not-object-mode");
             return false;
         }
         if (objectIdentity != nullptr
@@ -15113,8 +15175,13 @@ bool Core3DViewer::frameModel(
                 || objectIdentity->documentGeneration
                     != snapshot->revisions.documentGeneration
                 || objectIdentity->modelRevision != snapshot->revisions.model)) {
+            why("identity-differs");
             return false;
         }
+#ifdef DEBUG
+        _debugLastFrameInstances = static_cast<int>(snapshot->instances.size());
+        _debugLastFrameUsed = 0;
+#endif
         Bnd_Box bounds;
         for (const auto& instance : snapshot->instances) {
             if (!instance.visible || instance.role != scene::RenderRole::Model
@@ -15123,9 +15190,12 @@ bool Core3DViewer::frameModel(
                     != objectIdentity->entityIdentifier)) {
                 continue;
             }
-            if (instance.meshIndex >= snapshot->meshes.size()) { return false; }
+            if (instance.meshIndex >= snapshot->meshes.size()) { why("mesh-index"); return false; }
             const auto& local = snapshot->meshes[instance.meshIndex].localBounds;
-            if (!local.valid) { return false; }
+            if (!local.valid) { why("mesh-bounds-invalid"); return false; }
+#ifdef DEBUG
+            ++_debugLastFrameUsed;
+#endif
             const auto& m = instance.worldFromObject.values;
             for (const double x : {local.minimum.x, local.maximum.x}) {
                 for (const double y : {local.minimum.y, local.maximum.y}) {
@@ -15134,17 +15204,19 @@ bool Core3DViewer::frameModel(
                         const double wy = m[1]*x + m[5]*y + m[9]*z + m[13];
                         const double wz = m[2]*x + m[6]*y + m[10]*z + m[14];
                         if (!std::isfinite(wx) || !std::isfinite(wy)
-                            || !std::isfinite(wz)) { return false; }
+                            || !std::isfinite(wz)) { why("world-bounds-not-finite"); return false; }
                         bounds.Add(gp_Pnt(wx, wy, wz));
                     }
                 }
             }
         }
-        if (bounds.IsVoid() || bounds.IsWhole() || bounds.IsOpen()) { return false; }
-        if ((viewFromCenter == nullptr) != (viewUp == nullptr)) { return false; }
+        if (bounds.IsVoid() || bounds.IsWhole() || bounds.IsOpen()) { why("bounds-void"); return false; }
+        if ((viewFromCenter == nullptr) != (viewUp == nullptr)) { why("view-direction"); return false; }
         if (viewFromCenter == nullptr) {
-            return FitCameraToBounds(myView, bounds,
+            const bool fitted = FitCameraToBounds(myView, bounds,
                 targetX, targetY, targetWidth, targetHeight, fillTarget);
+            if (!fitted) { why("fit-refused"); }
+            return fitted;
         }
         // Camera only: look at the model from the given side, then fit as
         // above. Any failure puts the exact previous camera back.
@@ -15153,18 +15225,20 @@ bool Core3DViewer::frameModel(
         if (!std::isfinite(from.X()) || !std::isfinite(from.Y()) || !std::isfinite(from.Z())
             || !std::isfinite(up.X()) || !std::isfinite(up.Y()) || !std::isfinite(up.Z())
             || from.Magnitude() < 1e-9 || up.Magnitude() < 1e-9
-            || from.IsParallel(up, 1e-3)) { return false; }
+            || from.IsParallel(up, 1e-3)) { why("view-direction-invalid"); return false; }
         previous = new Graphic3d_Camera(myView->Camera());
         myView->Camera()->SetDirection(gp_Dir(from.Reversed()));
         myView->Camera()->SetUp(gp_Dir(up));
         myView->Camera()->OrthogonalizeUp();
         if (!FitCameraToBounds(myView, bounds,
                 targetX, targetY, targetWidth, targetHeight, fillTarget)) {
+            why("fit-refused-turned");
             myView->Camera()->Copy(previous);
             return false;
         }
         return true;
     } catch (...) {
+        why("exception");
         if (!previous.IsNull() && !myView.IsNull() && !myView->Camera().IsNull()) {
             try { myView->Camera()->Copy(previous); } catch (...) {}
         }

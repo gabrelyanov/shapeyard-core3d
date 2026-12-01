@@ -10107,6 +10107,15 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     return (record<0||words.length==0)?words:[NSString stringWithFormat:@"%@#%d",words,record];
 }
 
+- (NSString *)debugLastFrameRefusalReason {
+    if(!NSThread.isMainThread||!_isSetuped||GLController==nil||GLController.viewer==nullptr)return @"";
+    const char* reason=GLController.viewer->debugLastFrameRefusal();
+    NSString *words=reason?([NSString stringWithUTF8String:reason]?:@""):@"";
+    if(words.length==0)return words;
+    return [NSString stringWithFormat:@"%@ n=%d used=%d",words,
+        GLController.viewer->debugLastFrameInstances(),GLController.viewer->debugLastFrameUsed()];
+}
+
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for(const auto& row:core3d::detached_loft_cut_probe::Run())
@@ -22111,6 +22120,7 @@ static bool Core3DPublishCommittedSpatialSweep(
 #if DEBUG
                 const auto timingCommitStart = std::chrono::steady_clock::now();
 #endif
+                const bool caseEditWithKeptTreatment = core3d::Core3DViewer::isCaseEditWithKeptEdgeTreatment(pendingWork);
                 const auto native = currentViewer->commitNativeSolid(pendingWork);
 #if DEBUG
                 const auto timingCommitEnd = std::chrono::steady_clock::now();
@@ -22130,9 +22140,15 @@ static bool Core3DPublishCommittedSpatialSweep(
                     case core3d::OrdinaryEditResult::Invalid: result = Core3DProfileConstructionResultRejected; break;
                     case core3d::OrdinaryEditResult::OutcomeUnknown: result = Core3DProfileConstructionResultRecoveryRequired; break;
                     case core3d::OrdinaryEditResult::RetryableFailure: result = Core3DProfileConstructionResultFailed; break;
-                    case core3d::OrdinaryEditResult::BudgetRefused: result = Core3DProfileConstructionResultRejected; break;
+                    case core3d::OrdinaryEditResult::BudgetRefused:
+                        result = caseEditWithKeptTreatment ? Core3DProfileConstructionResultTooManyBevelledEdges
+                            : Core3DProfileConstructionResultRejected;
+                        break;
                 }
                 if(result!=Core3DProfileConstructionResultCommitted)CORE3D_CUT_NOTE("commit.ordinary-result");
+#if DEBUG
+                if(result!=Core3DProfileConstructionResultCommitted)std::fprintf(stderr,"M111_COMMIT ordinary=%d result=%d\n",int(native),int(result));
+#endif
 #if DEBUG
                 if(deadlineTicket)deadlineTicket->_phase.store(Core3DDebugNativeSolidDeadlinePhase::CommitReturned);
 #endif

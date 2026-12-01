@@ -240,6 +240,9 @@ struct OrdinaryTransformChange {
     std::shared_ptr<const profile_d4::CurrentCapture> profileD4Capture;
     std::shared_ptr<const profile_d4::PreparedHostEdit> profileD4Result;
     std::optional<enclosure::Parameters> enclosureRebuild;
+    // Keeps a Case edit's edge-treatment rebind proof live until its commit.
+    std::shared_ptr<const retained_edge_treatment::EnclosureRebindCapture>
+        enclosureRebindCapture;
     std::optional<planar_sweep::Definition> sweepRebuild;
     std::optional<rectangular_loft::Definition> loftRebuild;
     std::optional<rectangular_loft::StationDimensionEdit> loftStationEdit;
