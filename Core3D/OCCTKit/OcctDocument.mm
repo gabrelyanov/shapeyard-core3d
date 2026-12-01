@@ -22826,11 +22826,18 @@ struct PBRRootEntry {
     TDF_Label colourCompositeLabel;
     PBRBytes colourCompositeBytes;
     std::vector<PBRDigest> colourCompositeSources;
+    // A Tube made along a Path keeps the Path's construction curve as a
+    // strict Core3D_BoundedCurve record under the part. It is not a face:
+    // colour leaves it untouched and holds its exact bytes and binding.
+    TDF_Label colourCurveLabel;
+    PBRBytes colourCurveBytes;
     bool equals(const PBRRootEntry& b)const noexcept {
         return object.IsEqual(b.object)&&geometry==b.geometry&&raw==b.raw
             &&colourCompositeLabel.IsEqual(b.colourCompositeLabel)
             &&colourCompositeBytes==b.colourCompositeBytes
             &&colourCompositeSources==b.colourCompositeSources
+            &&colourCurveLabel.IsEqual(b.colourCurveLabel)
+            &&colourCurveBytes==b.colourCurveBytes
             &&SameTreatmentNamingSet(colourCarrierNaming,b.colourCarrierNaming,true);
     }
 };
@@ -22981,6 +22988,19 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                         e.colourCompositeSources.push_back(digest);
                     }
                 }
+                // The strict reader admits only an exact, owner-bound record
+                // whose binding is one forward wire with no other attribute.
+                core3d::bounded_curve::Record curve;
+                if(!core3d::bounded_curve::Read(myOcafDoc,l,curve))return refused(__LINE__);
+                if(curve.value){
+                    e.colourCurveLabel=curve.label;
+                    e.colourCurveBytes=curve.value->definitionBytes;
+                    e.colourCurveBytes.insert(e.colourCurveBytes.end(),curve.value->ownerBytes.begin(),curve.value->ownerBytes.end());
+                    bool hasNaming=false;core3d::treatment_history::NamingState naming;
+                    if(!CaptureTreatmentNamingState(curve.label,hasNaming,naming)
+                        ||!hasNaming)return refused(__LINE__);
+                    e.colourCarrierNaming.push_back(std::move(naming));
+                }
             }
             PBRGeometryStream stream(geometry);std::ostream out(&stream);out.imbue(std::locale::classic());
             BRepTools::Write(e.object.object.object.shape,out,Standard_True,Standard_True,TopTools_FormatVersion_VERSION_3);
@@ -23016,6 +23036,8 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
                     if(!retained.label.IsNull()&&child.IsEqual(retained.label))continue;
                     const auto& compositeLabel=state->roots.at(key).colourCompositeLabel;
                     if(!compositeLabel.IsNull()&&child.IsEqual(compositeLabel))continue;
+                    const auto& curveLabel=state->roots.at(key).colourCurveLabel;
+                    if(!curveLabel.IsNull()&&child.IsEqual(curveLabel))continue;
                     if(face.IsNull()||face.ShapeType()!=TopAbs_FACE){
 #if DEBUG
                         std::string detail="colour.non-face:"+PBRLabelKey(child)
