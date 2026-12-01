@@ -33,6 +33,8 @@
 #endif
 #include <BRepTools.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
+#include <BRepBuilderAPI_Copy.hxx>
+#include <chrono>
 #include <TDF_ChildIterator.hxx>
 #include <TDataStd_Real.hxx>
 #include <TNaming_NamedShape.hxx>
@@ -253,6 +255,40 @@ protected:
 
 private:
     const std::atomic_bool* myCancelled;
+};
+
+//! Cone part 1 (CTO 30 Nov 22:08, production pass 1 Dec 01:00): the mesher run
+//! of a Fine retry that goes under the 0.01 mm floor breaks at the user's
+//! Cancel or when its time is up. BRepMesh asks between faces, so one face
+//! already being meshed finishes first.
+class NativeExportDeadlineProgress final : public Message_ProgressIndicator {
+    DEFINE_STANDARD_RTTI_INLINE(
+        NativeExportDeadlineProgress,
+        Message_ProgressIndicator)
+
+public:
+    NativeExportDeadlineProgress(const std::atomic_bool* cancelled,
+                                 std::chrono::steady_clock::time_point deadline)
+    : myCancelled(cancelled), myDeadline(deadline) {
+    }
+
+    bool TimeIsUp() const { return std::chrono::steady_clock::now() >= myDeadline; }
+
+protected:
+    Standard_Boolean UserBreak() override {
+        const bool cancelled = myCancelled != nullptr
+            && myCancelled->load(std::memory_order_acquire);
+        return cancelled || TimeIsUp() ? Standard_True : Standard_False;
+    }
+
+    void Show(
+        const Message_ProgressScope&,
+        const Standard_Boolean) override {
+    }
+
+private:
+    const std::atomic_bool* myCancelled;
+    std::chrono::steady_clock::time_point myDeadline;
 };
 
 //! OCCT 7.8 RWMesh_FaceIterator keys a sub-shape colour as
@@ -2765,6 +2801,56 @@ Standard_Integer RemoveCollapsedExportTriangles(
 // scope stays one piece as before.
 constexpr double kOwnSizeFloorMeters = 1.0e-5;
 
+// Cone part 1's limit: the triangles `part` gets at Standard, which meshes the
+// whole `scope` as one piece with Standard's chord coefficient and turn angle
+// (Core3DExportStandardDeviationCoefficient and ...AngleDegrees, the one place
+// Core3DViewController+ExportManager.mm also takes them from, CTO read 1 Dec
+// 04:21 change D) and, when a face misses, retries at 0.25, 0.125 and 0.0625
+// of it with interior control (refinementFactors below). Meshed on a copy with
+// the same ladder, so the part's own mesh is untouched; 0 when the copy has no
+// mesh.
+const double kStandardDeviationCoefficient = Core3DExportStandardDeviationCoefficient;
+const double kStandardDeviationAngleDegrees = Core3DExportStandardDeviationAngleDegrees;
+std::int64_t StandardExportTriangles(
+    const TopoDS_Shape& scope, const TopoDS_Shape& part,
+    const std::shared_ptr<NativeExportState>& state) {
+    Handle(Prs3d_Drawer) drawer = new Prs3d_Drawer();
+    drawer->SetTypeOfDeflection(Aspect_TOD_RELATIVE);
+    drawer->SetDeviationCoefficient(kStandardDeviationCoefficient);
+    drawer->SetMaximalChordialDeviation(state->maximalChordialDeviation);
+    const Standard_Real deflection = StdPrs_ToolTriangulatedShape::GetDeflection(scope, drawer);
+    if (!std::isfinite(deflection) || deflection <= 0.0) { return 0; }
+    BRepBuilderAPI_Copy copier(part, Standard_True, Standard_False);
+    if (!copier.IsDone()) { return 0; }
+    const TopoDS_Shape copied = copier.Shape();
+    const Standard_Real angle = kStandardDeviationAngleDegrees * M_PI / 180.0;
+    constexpr double standardFactors[] = {1.0, 0.25, 0.125, 0.0625};
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        ThrowIfCancelled(state);
+        if (attempt > 0) { BRepTools::Clean(copied); }
+        const Standard_Real target = std::max(Precision::Confusion(), deflection * standardFactors[attempt]);
+        BRepMesh_IncrementalMesh mesher;
+        mesher.ChangeParameters().Deflection = target;
+        mesher.ChangeParameters().Angle = angle;
+        mesher.ChangeParameters().InParallel = Standard_True;
+        if (attempt > 0) {
+            mesher.ChangeParameters().DeflectionInterior = target;
+            mesher.ChangeParameters().AngleInterior = angle;
+            mesher.ChangeParameters().EnableControlSurfaceDeflectionAllSurfaces = Standard_True;
+        }
+        mesher.SetShape(copied);
+        mesher.Perform();
+        if (mesher.IsDone() && BRepTools::Triangulation(copied, deflection)) { break; }
+    }
+    std::int64_t triangles = 0;
+    for (TopExp_Explorer faces(copied, TopAbs_FACE); faces.More(); faces.Next()) {
+        TopLoc_Location location;
+        const auto mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+        if (!mesh.IsNull()) { triangles += mesh->NbTriangles(); }
+    }
+    return triangles;
+}
+
 void MeshPrivateExportSurfaces(
     const TopoDS_Shape& compound,
     const std::shared_ptr<NativeExportState>& state,
@@ -2882,6 +2968,9 @@ void MeshPrivateExportSurfaces(
     Message_ProgressScope piecesScope(whole.Next(4), "Refine export mesh",
         std::max<Standard_Integer>(1, static_cast<Standard_Integer>(pieces.size())));
     std::int64_t meshedNodes = 0, meshedTriangles = 0;
+    // Cone part 1: ONE 2 s budget for every under-floor try of this export,
+    // started at the first such try (CTO read 1 Dec 04:21 change B).
+    std::optional<std::chrono::steady_clock::time_point> underFloorDeadline;
     for (const MeshPiece& piece : pieces) {
         const TopoDS_Shape& meshingShape = piece.shape;
         const Standard_Real deflection = piece.deflection;
@@ -2901,6 +2990,28 @@ void MeshPrivateExportSurfaces(
         const int maximumAttempts = qualityPreset ? (parametricRetry ? 5 : 4) : 2;
         Message_ProgressScope meshScope(pieceRange, "Refine export mesh", maximumAttempts);
         bool validMesh = false;
+        // Cone part 1 (CTO 30 Nov 22:08; limit from the production pass 1 Dec
+        // 01:00): at Fine per part the 0.5x and 0.25x retries may go under the
+        // 0.01 mm floor for a face that missed (a small cone's side face is
+        // meshed at about twice the asked fineness). Such a retry re-meshes the
+        // whole part finer, so it stops, with the meshing sentence naming
+        // Standard, when the part would pass 3 x its Standard triangles or
+        // the export has spent 2 s under the floor. Only a try that would
+        // repeat a floor-held target already tried goes under the floor; the
+        // fifth (parametric) try keeps the old ladder's floor.
+        constexpr double kUnderFloorMostStandardTimes = 3.0;
+        constexpr auto kUnderFloorMostTime = std::chrono::seconds(2);
+        std::int64_t standardTriangles = -1;
+        // Change A: the floor-held targets this part already tried (plain
+        // mesher, attempts 0 to 3). A try goes under the floor only when its
+        // floor-held target is among them, so every target the old ladder
+        // tried is still tried, in the same order, before any under-floor try.
+        std::vector<double> triedTargets;
+        const auto refuseUnderFloor = [] {
+            throw NativeExportFailure(Core3DNativeExportErrorMeshingFailed,
+                "The committed geometry could not be meshed within the requested quality. "
+                "Choose Standard and export again.");
+        };
         for (int attempt = 0; attempt < maximumAttempts; ++attempt) {
             ThrowIfCancelled(state);
             // Keep the original first refinement and final fallback. Before
@@ -2941,7 +3052,23 @@ void MeshPrivateExportSurfaces(
             const double factor = perPartFine ? perPartFactors[attempt] : refinementFactors[attempt];
             double target = attempt == 0 || !qualityPreset ? deflection
                 : std::max(Precision::Confusion(), deflection * factor);
-            if (perPartFine) { target = std::max(target, std::min(deflection, ownSizeFloor)); }
+            bool underFloor = false;
+            if (perPartFine) {
+                const double floored = std::max(target, std::min(deflection, ownSizeFloor));
+                underFloor = attempt >= 2 && attempt < 4 && floored > target
+                    && std::find(triedTargets.begin(), triedTargets.end(), floored) != triedTargets.end();
+                if (!underFloor) { target = floored; }
+                if (attempt < 4) { triedTargets.push_back(target); }
+            }
+            if (underFloor) {
+                if (!underFloorDeadline) {
+                    underFloorDeadline = std::chrono::steady_clock::now() + kUnderFloorMostTime;
+                }
+                if (std::chrono::steady_clock::now() >= *underFloorDeadline) { refuseUnderFloor(); }
+                if (standardTriangles < 0) {
+                    standardTriangles = StandardExportTriangles(compound, meshingShape, state);
+                }
+            }
             // Cone part 2 (CTO 30 Nov 22:08): Viewport's one retry asks for half
             // the deflection, not the same again (a small cone's side face is
             // meshed at about twice the asked deflection and missed both times).
@@ -2960,14 +3087,45 @@ void MeshPrivateExportSurfaces(
                 mesher.ChangeParameters().EnableControlSurfaceDeflectionAllSurfaces = Standard_True;
             }
             mesher.SetShape(meshingShape);
+            Handle(NativeExportDeadlineProgress) deadlineProgress = underFloor
+                ? new NativeExportDeadlineProgress(&state->cancelled, *underFloorDeadline) : nullptr;
+            Message_ProgressScope deadlineScope(
+                deadlineProgress.IsNull() ? Message_ProgressRange() : deadlineProgress->Start(),
+                "Refine export mesh under the floor", 1);
+            const Message_ProgressRange attemptRange = underFloor ? deadlineScope.Next(1) : meshScope.Next(1);
             if (attempt == 4) {
                 Handle(IMeshTools_Context) context = new BRepMesh_Context();
                 context->SetFaceDiscret(new BRepMesh_FaceDiscret(new ExportParametricFactory(deflection)));
-                mesher.Perform(context, meshScope.Next(1));
+                mesher.Perform(context, attemptRange);
             } else {
-                mesher.Perform(meshScope.Next(1));
+                mesher.Perform(attemptRange);
             }
             ThrowIfCancelled(state);
+            if (underFloor) {
+                if (deadlineProgress->TimeIsUp()) {
+#if DEBUG
+                    NSLog(@"[NativeExportMeshDiagnostic] underFloor attempt=%d time is up", attempt);
+#endif
+                    refuseUnderFloor();
+                }
+                std::int64_t pieceTriangles = 0;
+                for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
+                    TopLoc_Location location;
+                    const auto mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                    if (!mesh.IsNull()) { pieceTriangles += mesh->NbTriangles(); }
+                }
+#if DEBUG
+                NSLog(@"[NativeExportMeshDiagnostic] underFloor attempt=%d target=%.17g standardTriangles=%lld "
+                      "pieceTriangles=%lld done=%d valid=%d secondsLeft=%.3f",
+                    attempt, target, static_cast<long long>(standardTriangles),
+                    static_cast<long long>(pieceTriangles), mesher.IsDone(),
+                    BRepTools::Triangulation(meshingShape, deflection),
+                    std::chrono::duration<double>(*underFloorDeadline - std::chrono::steady_clock::now()).count());
+#endif
+                if (pieceTriangles > kUnderFloorMostStandardTimes * static_cast<double>(standardTriangles)) {
+                    refuseUnderFloor();
+                }
+            }
             if (qualityPreset) {
                 std::int64_t nodes = meshedNodes, triangles = meshedTriangles;
                 for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
