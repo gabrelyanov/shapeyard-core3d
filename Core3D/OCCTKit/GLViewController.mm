@@ -7566,7 +7566,29 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
             vertexSelectionModeActive = vertexSelectionModeActive
                 || value == AIS_Shape::SelectionMode(TopAbs_VERTEX);
         }
+        // B20Ai-OBS1 (CTO 1 Dec 10:20 item 1): the whole-part look the viewport draws, read from the
+        // shading aspect (its interior colour for an "aspect" material, the material's own colour for a
+        // physical one such as OCCT's default Brass), so a check can compare a part drawn right after
+        // Create with the same part drawn after save and reopen.
+        Standard_Real drawnRed = -1.0;
+        Standard_Real drawnGreen = -1.0;
+        Standard_Real drawnBlue = -1.0;
+        Standard_Integer drawnMaterial = -1;
+        const Handle(Prs3d_ShadingAspect) drawnShading =
+            shape->Attributes().IsNull()
+                ? Handle(Prs3d_ShadingAspect)()
+                : shape->Attributes()->ShadingAspect();
+        if (!drawnShading.IsNull()) {
+            drawnShading->Color().Values(
+                drawnRed, drawnGreen, drawnBlue, Quantity_TOC_sRGB);
+            drawnMaterial = static_cast<Standard_Integer>(
+                drawnShading->Material().Name());
+        }
         [states addObject:@{
+            @"drawnRed": @(drawnRed),
+            @"drawnGreen": @(drawnGreen),
+            @"drawnBlue": @(drawnBlue),
+            @"drawnMaterial": @(drawnMaterial),
             @"translationX": @(translation.X()),
             @"translationY": @(translation.Y()),
             @"translationZ": @(translation.Z()),

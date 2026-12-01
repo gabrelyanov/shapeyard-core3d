@@ -4996,6 +4996,13 @@ bool Core3DViewer::reconcileNativeOpeningEdit(
                         && myContext->IsSelected(*previous);
                     presentation = new AIS_Shape(shape);
                     presentation->SetLocalTransformation(state.transform);
+                    // B20Ai-OBS1 (CTO 1 Dec 10:20 item 1): start from the look a reopen draws a part
+                    // with no stored colour (traverseDocument's default style: Shiny Plastified, GRAY80),
+                    // not OCCT's default Brass that showed a new Tube orange until Home. A stored
+                    // material or colour still replaces it just below, as before.
+                    presentation->SetMaterial(
+                        Graphic3d_MaterialAspect(Graphic3d_NameOfMaterial_ShinyPlastified));
+                    presentation->SetColor(Quantity_Color(Quantity_NOC_GRAY80));
                     myDoc->LoadObjectMeterial(label, presentation);
                     myContext->Display(
                         presentation, AIS_Shaded, 0, Standard_False);
