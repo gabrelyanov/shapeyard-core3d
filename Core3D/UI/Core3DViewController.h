@@ -1271,6 +1271,11 @@ __attribute__((objc_subclassing_restricted))
 //! main thread, any selection mode. The Objects list names such an unnamed part "Case N".
 - (BOOL)partHoldsCaseRecordWithEntityIdentifier:(NSString *)entityIdentifier
     NS_SWIFT_NAME(partHoldsCaseRecord(entityIdentifier:));
+//! Spin walk W-e (CTO 1 Dec 10:20 item 4): YES when the part's stored outline reads back as a Spin (the same
+//! test as spinOutlineOfProfile:). Read-only, main thread, any selection mode, nothing picked or changed.
+//! The Objects list names such an unnamed part "Spin N" after save and reopen too.
+- (BOOL)partHoldsSpinOutlineWithEntityIdentifier:(NSString *)entityIdentifier
+    NS_SWIFT_NAME(partHoldsSpinOutline(entityIdentifier:));
 - (void)rebuildStoredEnclosure:(Core3DStoredEnclosureSnapshot *)original
     definition:(Core3DEnclosureDefinition *)definition expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion
