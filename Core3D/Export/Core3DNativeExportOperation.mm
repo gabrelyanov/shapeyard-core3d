@@ -466,6 +466,13 @@ protected:
         } else {
             name = sourceName;
         }
+        // One "o <part name>" record per part, before its g line(s), on both
+        // routes below: Blender 5.3 splits an OBJ by object, so without it
+        // every part arrived as one mesh named after the file (19 Nov
+        // 139841a6, held until after 5.35 in b9796edb).
+        if (!writer.WriteObject(name)) {
+            return false;
+        }
         TopoDS_Shape shape;
         XCAFPrs_IndexedDataMapOfShapeStyle styles;
         if (!CollectNestedLocationStyles(label, shape, styles)) {
