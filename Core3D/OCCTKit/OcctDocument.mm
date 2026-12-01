@@ -22917,7 +22917,15 @@ std::shared_ptr<const OcctPBRScalarState> OcctDocument::CapturePBRScalarState(co
             ||!XCAFDoc_DocumentTool::CheckVisMaterialTool(myOcafDoc->Main()))return refused(__LINE__);
         auto state=std::make_shared<OcctPBRScalarState>();state->data=myOcafDoc->GetData();state->target=PBRLabelKey(target);
         state->colourSubshapes=colourSubshapes;
-        if(!XCAFDoc_DocumentTool::GetLengthUnit(myOcafDoc,state->metersPerUnit)||!std::isfinite(state->metersPerUnit)||state->metersPerUnit<=0)return refused(__LINE__);
+        if(!XCAFDoc_DocumentTool::GetLengthUnit(myOcafDoc,state->metersPerUnit)){
+            // A project made by 5.34 or earlier stores no length unit (5.34 never wrote one; opening
+            // and saving here adds none). A colour changes no size, so the colour session records
+            // the unit as absent (0) and its unchanged-proof compares that exactly: a unit that
+            // appears during the session is a change and refuses. Nothing is written. Every other
+            // caller of this capture keeps refusing such a project as before.
+            if(!colourSubshapes)return refused(__LINE__);
+            state->metersPerUnit=0;
+        }else if(!std::isfinite(state->metersPerUnit)||state->metersPerUnit<=0)return refused(__LINE__);
         if(!CaptureSavedGroups(state->groups))return refused(__LINE__);
         const auto receiptStatus=core3d::receipt::Read(myOcafDoc,state->receipts);if(receiptStatus!=core3d::receipt::ReadStatus::Absent&&receiptStatus!=core3d::receipt::ReadStatus::Valid)return refused(__LINE__);
         auto tool=XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());TDF_LabelSequence materials;tool->GetMaterials(materials);
