@@ -2998,50 +2998,44 @@ void MeshPrivateExportSurfaces(
         // Standard, when the part would pass 3 x its Standard triangles or
         // the export has spent 2 s under the floor. Only a try that would
         // repeat a floor-held target already tried goes under the floor; the
-        // fifth (parametric) try keeps the old ladder's floor.
+        // fifth (parametric) try keeps the old ladder's floor and, where its
+        // test holds, runs instead of any under-floor try.
         constexpr double kUnderFloorMostStandardTimes = 3.0;
         constexpr auto kUnderFloorMostTime = std::chrono::seconds(2);
         std::int64_t standardTriangles = -1;
         // Change A: the floor-held targets this part already tried (plain
         // mesher, attempts 0 to 3). A try goes under the floor only when its
-        // floor-held target is among them, so every target the old ladder
-        // tried is still tried, in the same order, before any under-floor try.
+        // floor-held target is among them, so every target of the old tries 1
+        // to 4 is still tried, in the same order, before any under-floor try.
+        // The old fifth (parametric) try comes first too: when its own test
+        // holds before the first under-floor try, that try is skipped and the
+        // fifth try runs as before (re-read 1 Dec 10:50).
         std::vector<double> triedTargets;
         const auto refuseUnderFloor = [] {
             throw NativeExportFailure(Core3DNativeExportErrorMeshingFailed,
                 "The committed geometry could not be meshed within the requested quality. "
                 "Choose Standard and export again.");
         };
+        // The fifth try's own test: a face of the mesh this part has now
+        // misses the requested deflection and lies on a bilinear (twisted
+        // flat) surface.
+        const auto parametricTryApplies = [&]() {
+            for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
+                ThrowIfCancelled(state);
+                const auto face = TopoDS::Face(faces.Current());
+                const auto spline = Handle(Geom_BSplineSurface)::DownCast(BRep_Tool::Surface(face));
+                if (!BRepTools::Triangulation(face, deflection) && ExportBilinearSurface(spline)) { return true; }
+            }
+            return false;
+        };
+        bool fifthTryChecked = false;
         for (int attempt = 0; attempt < maximumAttempts; ++attempt) {
             ThrowIfCancelled(state);
             // Keep the original first refinement and final fallback. Before
             // the final fourfold refinement step, try a half-sized step: a
             // transformed curved face may only narrowly miss the same proof.
             // Every accepted mesh still satisfies the requested deflection.
-            if (attempt == 4) {
-                bool hasEligibleFailure = false;
-                for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
-                    ThrowIfCancelled(state);
-                    const auto face = TopoDS::Face(faces.Current());
-                    const auto spline = Handle(Geom_BSplineSurface)::DownCast(BRep_Tool::Surface(face));
-                    if (!BRepTools::Triangulation(face, deflection) && ExportBilinearSurface(spline)) {
-                        hasEligibleFailure = true; break;
-                    }
-                }
-                if (!hasEligibleFailure) break;
-            }
-            if (attempt > 0 && !qualityPreset) {
-                bool cleared = false;
-                for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
-                    ThrowIfCancelled(state);
-                    const auto face = TopoDS::Face(faces.Current());
-                    if (!BRep_Tool::Surface(face).IsNull() && !BRepTools::Triangulation(face, deflection)) {
-                        BRepTools::Clean(face);
-                        cleared = true;
-                    }
-                }
-                if (!cleared) break;
-            } else if (attempt > 0) { BRepTools::Clean(meshingShape); }
+            if (attempt == 4 && !parametricTryApplies()) { break; }
             constexpr double refinementFactors[] = {1.0, 0.25, 0.125, 0.0625, 0.0625};
             // R9-S17 follow-up (a) (CTO 23 Nov 18:54), Fine per part only: the
             // first retry asks for the requested fineness again with interior
@@ -3060,6 +3054,28 @@ void MeshPrivateExportSurfaces(
                 if (!underFloor) { target = floored; }
                 if (attempt < 4) { triedTargets.push_back(target); }
             }
+            // Cone part 1, re-read 1 Dec 10:50 (change A, the fifth try):
+            // before this part's first under-floor try, the old ladder's
+            // fifth-try test is applied to the mesh the last floor-held try
+            // left. If it holds, the under-floor tries are skipped and the
+            // fifth try runs as it did before, so a part that exports today
+            // gets today's mesh.
+            if (underFloor && !fifthTryChecked) {
+                fifthTryChecked = true;
+                if (parametricRetry && parametricTryApplies()) { attempt = 3; continue; }
+            }
+            if (attempt > 0 && !qualityPreset) {
+                bool cleared = false;
+                for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
+                    ThrowIfCancelled(state);
+                    const auto face = TopoDS::Face(faces.Current());
+                    if (!BRep_Tool::Surface(face).IsNull() && !BRepTools::Triangulation(face, deflection)) {
+                        BRepTools::Clean(face);
+                        cleared = true;
+                    }
+                }
+                if (!cleared) break;
+            } else if (attempt > 0) { BRepTools::Clean(meshingShape); }
             if (underFloor) {
                 if (!underFloorDeadline) {
                     underFloorDeadline = std::chrono::steady_clock::now() + kUnderFloorMostTime;
