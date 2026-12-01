@@ -4363,6 +4363,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         case BevelFailureKind::NoSizeFits:
             result.kind = Core3DRoundFailureKindNoSizeFits;
             break;
+        case BevelFailureKind::InsideAndOutsideCorners:
+            result.kind = Core3DRoundFailureKindInsideAndOutsideCorners;
+            break;
     }
     return result;
 }
