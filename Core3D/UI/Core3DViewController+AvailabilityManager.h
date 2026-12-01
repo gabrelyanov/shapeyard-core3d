@@ -34,11 +34,15 @@ NS_ASSUME_NONNULL_BEGIN
 //! imported mesh). Not debug-only: the column keeps that part's other cells
 //! dimmed with a reason in the App Store app too.
 - (BOOL)singleSelectedPartIsMesh NS_SWIFT_NAME(singleSelectedPartIsMesh());
-//! Export support is document-wide rather than selection-based. In
-//! particular, STEP is unavailable while any TriangleMesh definition remains.
+//! Export support is document-wide rather than selection-based. STEP holds
+//! solid parts only (fix list A8): it is offered while a solid part is shown
+//! and its file leaves mesh parts out.
 - (BOOL)canExportType:(ExportType)exportType
     NS_SWIFT_NAME(canExport(type:));
 - (NSArray<NSNumber *> *_Nonnull)availableExportTypes;
+//! Fix list A8: how many shown parts are mesh parts (a mesh copy or an
+//! imported mesh) that a STEP file leaves out. 0 when none or unreadable.
+- (NSInteger)stepLeftOutMeshPartCount NS_SWIFT_NAME(stepLeftOutMeshPartCount());
 
 @end
 

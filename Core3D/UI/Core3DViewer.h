@@ -725,6 +725,8 @@ namespace core3d {
         static bool attachModelingCreationPermit(const std::shared_ptr<NativeSolidWork>& work,
             std::shared_ptr<NativeModelingCommitPermit> permit) noexcept;
         OrdinaryEditResult commitNativeSolid(const std::shared_ptr<NativeSolidWork>& work) noexcept;
+        // True for a Case (enclosure) source edit that replays a kept edge treatment.
+        static bool isCaseEditWithKeptEdgeTreatment(const std::shared_ptr<NativeSolidWork>& work) noexcept;
         
         void showGrid(bool show);
         

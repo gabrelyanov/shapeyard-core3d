@@ -2704,6 +2704,9 @@ OrdinaryEditResult OrdinaryEditController::stageAndCommit(std::uint64_t token) n
 #endif
                         );
                 if(!treatmentStaged){
+#if DEBUG
+                    std::fprintf(stderr,"M111_STAGE refusal=%s\n",core3d::retained_edge_treatment::RefusalCode(refusal));
+#endif
                     if(refusal==core3d::retained_edge_treatment::Refusal::Budget)
                         ledger.retainedBudgetRefused=true;
                     throw Standard_Failure(core3d::retained_edge_treatment::RefusalCode(refusal));
