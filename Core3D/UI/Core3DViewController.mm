@@ -6,6 +6,7 @@
 #include <StdSelect_ViewerSelector3d.hxx>
 #endif
 #include "../OCCTKit/PlanarSweepTangentArc.hxx"
+#include "../OCCTKit/SpinOutline.hxx"
 #include "../OCCTKit/CommittedFaceCheckedBits.h"
 #include "../OCCTKit/PartBooleanOwner.hxx"
 #include "../OCCTKit/PartBooleanFamilyAdmission.hxx"
@@ -910,6 +911,52 @@ void Core3DAddDebugOrphanVisualMaterial(
 // OcctDocument.mm: the edges between two faces of different looks on a stored part.
 bool LookBorderEdgesOfPart(const OcctDocument& document, const TDF_Label& part,
     std::vector<TopoDS_Edge>& borders) noexcept;
+
+static Core3DProfileCurveLoop *Core3DSpinPublicLoop(const core3d::ProfileCurveLoop& loop) {
+    if(loop.vertices.size()<2||loop.vertices.size()!=loop.segments.size())return nil;
+    NSMutableArray<Core3DProfileCurveVertex *> *vertices=[NSMutableArray arrayWithCapacity:loop.vertices.size()];
+    NSMutableArray<Core3DProfileCurveSegment *> *segments=[NSMutableArray arrayWithCapacity:loop.segments.size()];
+    for(const auto& v:loop.vertices){
+        auto value=[[Core3DProfileCurveVertex alloc] initWithIdentifier:v.identifier point:CGPointMake(v.point.X(),v.point.Y())];
+        if(!value)return nil;
+        [vertices addObject:value];
+    }
+    for(const auto& v:loop.segments){
+        auto value=[[Core3DProfileCurveSegment alloc] initWithIdentifier:v.identifier
+            startVertex:v.startVertex endVertex:v.endVertex kind:static_cast<Core3DProfileCurveKind>(v.kind)
+            center:CGPointMake(v.center.X(),v.center.Y()) radius:v.radius
+            startDegrees:v.startDegrees sweepDegrees:v.sweepDegrees];
+        if(!value)return nil;
+        [segments addObject:value];
+    }
+    return [[Core3DProfileCurveLoop alloc] initWithIdentifier:loop.identifier vertices:vertices segments:segments];
+}
+
+@interface Core3DSpinOutlineResult ()
+- (instancetype)initWithStatusName:(NSString *)statusName where:(NSInteger)where
+    loop:(nullable Core3DProfileCurveLoop *)loop definition:(nullable Core3DProfileDefinition *)definition;
+@end
+@implementation Core3DSpinOutlineResult
+- (instancetype)initWithStatusName:(NSString *)statusName where:(NSInteger)where
+    loop:(Core3DProfileCurveLoop *)loop definition:(Core3DProfileDefinition *)definition {
+    self=[super init];
+    if(self){_statusName=[statusName copy];_where=where;_loop=loop;_definition=definition;}
+    return self;
+}
+@end
+
+@interface Core3DSpinOutline ()
+- (instancetype)initWithPoints:(NSArray<NSValue *> *)points corners:(NSArray<NSNumber *> *)corners
+    curves:(NSArray<NSNumber *> *)curves;
+@end
+@implementation Core3DSpinOutline
+- (instancetype)initWithPoints:(NSArray<NSValue *> *)points corners:(NSArray<NSNumber *> *)corners
+    curves:(NSArray<NSNumber *> *)curves {
+    self=[super init];
+    if(self){_points=[points copy];_corners=[corners copy];_curves=[curves copy];}
+    return self;
+}
+@end
 
 @implementation Core3DGeometrySnapFeedback
 - (instancetype)initWithNative:(const core3d::ObjectInteractor::GeometryMoveSnap&)value {
@@ -18559,6 +18606,28 @@ namespace core3d::part_boolean::owner { int CommitReadbackFailureCount() noexcep
     return NO;
 }
 
+- (BOOL)partHoldsSpinOutlineWithEntityIdentifier:(NSString *)entityIdentifier {
+    if (![NSThread isMainThread] || ![entityIdentifier isKindOfClass:[NSString class]]
+        || entityIdentifier.length == 0 || entityIdentifier.length > 128 || !entityIdentifier.UTF8String
+        || GLController == nil || GLController.viewer == nullptr) return NO;
+    try {
+        const auto owner = GLController.viewer->getDocument();
+        if (owner.IsNull() || owner->Document().IsNull()) return NO;
+        const auto document = owner->Document();
+        TDF_LabelSequence labels;
+        XCAFDoc_DocumentTool::ShapeTool(document->Main())->GetFreeShapes(labels);
+        for (int i = 1; i <= labels.Length(); ++i) {
+            const auto label = labels.Value(i);
+            if (owner->EntityIdentifierForLabel(label) != entityIdentifier.UTF8String) continue;
+            core3d::profile::Record record;
+            if (!core3d::profile::Read(document, label, record) || record.label.IsNull()) return NO;
+            core3d::spin_outline::Definition spin;
+            return core3d::spin_outline::Recognize(record.parameters.definition, spin);
+        }
+    } catch (...) {}
+    return NO;
+}
+
 - (void)rebuildStoredEnclosure:(Core3DStoredEnclosureSnapshot *)original
     definition:(Core3DEnclosureDefinition *)definition expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion {
@@ -20220,6 +20289,59 @@ namespace core3d::part_boolean::owner { int CommitReadbackFailureCount() noexcep
                 completion(result);
             }];
     }catch(...){completion(Core3DProfileConstructionResultRejected);}
+}
+
++ (Core3DSpinOutlineResult *)spinOutlineWithPoints:(NSArray<NSValue *> *)points
+    corners:(NSArray<NSNumber *> *)corners curves:(NSArray<NSNumber *> *)curves
+    metersPerUnit:(double)metersPerUnit {
+    namespace spin=core3d::spin_outline;
+    spin::Result result;result.status=spin::Status::BadNumber;
+    core3d::ProfileDefinition admitted;
+    try {
+        if([points isKindOfClass:NSArray.class]&&[corners isKindOfClass:NSArray.class]
+            &&[curves isKindOfClass:NSArray.class]&&corners.count==points.count
+            &&(points.count==0||curves.count+1==points.count)&&points.count<=64){
+            spin::Definition d;bool typed=true;
+            for(NSUInteger i=0;i<points.count&&typed;++i){
+                NSValue *v=points[i];NSNumber *c=corners[i];
+                if(![v isKindOfClass:NSValue.class]||![c isKindOfClass:NSNumber.class]){typed=false;break;}
+                const CGPoint p=v.CGPointValue;d.points.push_back({double(p.x),double(p.y),c.boolValue==YES});
+            }
+            for(NSNumber *c in curves){
+                if(![c isKindOfClass:NSNumber.class]){typed=false;break;}
+                d.pieces.push_back(c.boolValue?spin::Piece::Curve:spin::Piece::Line);
+            }
+            if(typed)result=spin::Admit(d,admitted);
+        }
+    }catch(...){result={};result.status=spin::Status::BadNumber;admitted={};}
+    Core3DProfileCurveLoop *loop=Core3DSpinPublicLoop(result.loop);
+    Core3DProfileDefinition *definition=nil;
+    if(result.status==spin::Status::Accepted&&loop&&std::isfinite(metersPerUnit)&&metersPerUnit>0)
+        definition=[[Core3DProfileDefinition alloc] initWithCurveOuter:loop inner:@[]
+            plane:Core3DProfilePlaneXZ parameter:360 revolve:YES metersPerUnit:metersPerUnit];
+    NSString *name=@(spin::StatusName(result.status));
+    if(result.status==spin::Status::Accepted&&!definition)name=@"BadNumber";
+    return [[Core3DSpinOutlineResult alloc] initWithStatusName:name where:result.where loop:loop definition:definition];
+}
++ (Core3DSpinOutline *)spinOutlineOfProfile:(Core3DProfileDefinition *)definition {
+    namespace spin=core3d::spin_outline;
+    try {
+        if(![definition isKindOfClass:Core3DProfileDefinition.class]||!definition.curveOuter
+            ||definition.curveInner.count!=0)return nil;
+        core3d::ProfileDefinition p;
+        p.curves=core3d::ProfileCurveSection{[definition.curveOuter nativeLoop],{}};
+        p.plane=int(definition.plane);p.depth=definition.parameter;p.revolve=definition.revolve;
+        spin::Definition d;
+        if(!spin::Recognize(p,d))return nil;
+        NSMutableArray<NSValue *> *points=[NSMutableArray array];
+        NSMutableArray<NSNumber *> *corners=[NSMutableArray array],*curves=[NSMutableArray array];
+        for(const auto& point:d.points){
+            [points addObject:[NSValue valueWithCGPoint:CGPointMake(point.out,point.up)]];
+            [corners addObject:@(point.corner)];
+        }
+        for(const auto piece:d.pieces)[curves addObject:@(piece==spin::Piece::Curve)];
+        return [[Core3DSpinOutline alloc] initWithPoints:points corners:corners curves:curves];
+    }catch(...){return nil;}
 }
 
 + (NSArray<NSNumber *> *)sweepTangentArcFrom:(CGPoint)a corner:(CGPoint)corner
