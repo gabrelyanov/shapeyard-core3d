@@ -9,6 +9,8 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
+#include <ChFi3d.hxx>
+#include <ChFiDS_TypeOfConcavity.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLProp_SLProps.hxx>
 #include <BinTools.hxx>
@@ -731,6 +733,57 @@ inline bool BeginWorkingStages(const TopoDS_Shape& base,
     return true;
 }
 
+// CTO 1 Dec 10:20 (3): a Bevel whose edges are ALL inside corners fills those
+// corners, so it ADDS material and the removal check below refuses it. Such a
+// Bevel may pass only when every edge the kernel treated (the picked edges and
+// any smooth chain it took with them) is concave between its two faces, the
+// result is a valid solid inside the old bounding box, and the added volume is
+// positive and below the old volume times this one cap. A pick that mixes
+// inside and outside corners stays refused as before (NonRemoving).
+// Only reached after the removal check failed: every other Bevel is unchanged.
+constexpr double kInsideCornerFillCap = 0.02;
+enum class InsideCorners : std::uint8_t { None, All, Mixed, Budget };
+inline InsideCorners ClassifyInsideCorners(const TopoDS_Shape& current,
+    const std::vector<TopoDS_Edge>& treated, ReplayBudget& budget,
+    const std::atomic_bool& stop) noexcept {
+    try {
+        if (treated.empty()) return InsideCorners::None;
+        if (tb::ChargeTraversal(current, budget, stop, tb::Site::C16KernelBuild)
+                != tb::WalkStatus::Completed) return InsideCorners::Budget;
+        TopTools_IndexedDataMapOfShapeListOfShape owners;
+        TopExp::MapShapesAndAncestors(current, TopAbs_EDGE, TopAbs_FACE, owners);
+        std::size_t concave = 0;
+        for (const auto& edge : treated) {
+            if (!budget.visit(1, tb::Site::C16KernelBuild)) return InsideCorners::Budget;
+            if (!owners.Contains(edge)) return InsideCorners::None;
+            TopTools_IndexedMapOfShape faces;
+            for (TopTools_ListIteratorOfListOfShape it(owners.FindFromKey(edge));
+                 it.More(); it.Next()) faces.Add(it.Value());
+            if (faces.Extent() != 2) return InsideCorners::None;
+            if (ChFi3d::DefineConnectType(edge, TopoDS::Face(faces(1)),
+                    TopoDS::Face(faces(2)), 1e-6, Standard_False) == ChFiDS_Concave) ++concave;
+        }
+        return concave == treated.size() ? InsideCorners::All
+            : concave > 0 ? InsideCorners::Mixed : InsideCorners::None;
+    } catch (...) { return InsideCorners::None; }
+}
+inline bool InsideBox(const TopoDS_Shape& before, const TopoDS_Shape& after) noexcept {
+    try {
+        Bnd_Box a, b;
+        BRepBndLib::AddOptimal(before, a, Standard_False, Standard_False);
+        BRepBndLib::AddOptimal(after, b, Standard_False, Standard_False);
+        if (a.IsVoid() || b.IsVoid() || a.IsOpen() || b.IsOpen()) return false;
+        double aa[6], bb[6];
+        a.Get(aa[0], aa[1], aa[2], aa[3], aa[4], aa[5]);
+        b.Get(bb[0], bb[1], bb[2], bb[3], bb[4], bb[5]);
+        const double tol = 1e-6 * std::sqrt(a.SquareExtent());
+        for (unsigned i = 0; i < 3; ++i)
+            if (!std::isfinite(bb[i]) || !std::isfinite(bb[i + 3])
+                || bb[i] < aa[i] - tol || bb[i + 3] > aa[i + 3] + tol) return false;
+        return true;
+    } catch (...) { return false; }
+}
+
 inline bool BuildWorkingStage(const Definition& definition, const Step& step,
     WorkingStageSequence& sequence, StepProof& proof, ReplayBudget& budget,
     Refusal& refusal, const std::atomic_bool& stop,
@@ -833,6 +886,7 @@ inline bool BuildWorkingStage(const Definition& definition, const Step& step,
     GProp_GProps before;
     BRepGProp::VolumeProperties(current, before);
     TopoDS_Shape candidate;
+    std::vector<TopoDS_Edge> treated;
     double localAmount = 0;
     if (sequence.frame.preservePhysicalMillimetres(step.amountMM, localAmount)
             != wf::Status::Ready) {
@@ -851,6 +905,8 @@ inline bool BuildWorkingStage(const Definition& definition, const Step& step,
         if (stop.load()) { refusal = Refusal::Cancelled; return false; }
         if (!build.IsDone()) { refusal = Refusal::BuildFailed; return false; }
         candidate = build.Shape();
+        for (int c = 1; c <= build.NbContours(); ++c)
+            for (int e = 1; e <= build.NbEdges(c); ++e) treated.push_back(build.Edge(c, e));
     } else {
         BRepFilletAPI_MakeFillet build(current);
         for (const auto& edge : edges) {
@@ -867,6 +923,8 @@ inline bool BuildWorkingStage(const Definition& definition, const Step& step,
             return false;
         }
         candidate = build.Shape();
+        for (int c = 1; c <= build.NbContours(); ++c)
+            for (int e = 1; e <= build.NbEdges(c); ++e) treated.push_back(build.Edge(c, e));
     }
 #if DEBUG
     const int rawKernelRootType = candidate.IsNull() ? -1 : int(candidate.ShapeType());
@@ -919,7 +977,22 @@ inline bool BuildWorkingStage(const Definition& definition, const Step& step,
         sequence.frame.usedTransform());
 #endif
     if (!candidateValid || !std::isfinite(removedMM3) || removedMM3 <= 1e-5) {
-        refusal = Refusal::NonRemoving; return false;
+        // Inside corners only (CTO 1 Dec 10:20 (3)): the Bevel fills them.
+        const double addedMM3 = -removedMM3;
+        const auto corners = candidateValid && std::isfinite(addedMM3) && addedMM3 > 1e-5
+            ? ClassifyInsideCorners(current, treated, budget, stop) : InsideCorners::None;
+        if (corners == InsideCorners::Budget) {
+            refusal = stop.load() ? Refusal::Cancelled : Refusal::Budget; return false;
+        }
+        const bool fills = corners == InsideCorners::All
+            && std::isfinite(before.Mass()) && before.Mass() > 0
+            && addedMM3 < before.Mass() * kInsideCornerFillCap
+            && InsideBox(current, candidate);
+#if DEBUG
+        std::fprintf(stderr, "INSIDE_CORNER_FILL treated=%zu corners=%d added=%.6g cap=%.6g fills=%d\n",
+            treated.size(), int(corners), addedMM3, before.Mass() * kInsideCornerFillCap, int(fills));
+#endif
+        if (!fills) { refusal = Refusal::NonRemoving; return false; }
     }
     proof.feature = step.feature;
     proof.inputVolumeMM3 = before.Mass();
