@@ -192,6 +192,34 @@ __attribute__((objc_subclassing_restricted))
 
 @end
 
+//! Spin (lathe) outline, N/SPIN-TOOL-SPEC-DRAFT-20261130.md section 4. Detached
+//! values: no document, history or display authority. statusName is one of
+//! Accepted, TooFewPoints, TooManyPoints, BadNumber, LeftOfCentre, SamePlace,
+//! SameEndHeight, TouchesCentreInside, CurveCrossesCentre, SharpCurve, TooThin,
+//! CrossesItself; where is the 1-based point number a refusal is about (0: none).
+__attribute__((objc_subclassing_restricted))
+@interface Core3DSpinOutlineResult : NSObject
+@property(nonatomic,copy,readonly) NSString *statusName;
+@property(nonatomic,readonly) NSInteger where;
+//! The closed line-and-arc loop to draw (nil when the points could not be expanded).
+@property(nonatomic,strong,readonly,nullable) Core3DProfileCurveLoop *loop;
+//! The revolve definition to create (nil unless statusName is Accepted).
+@property(nonatomic,strong,readonly,nullable) Core3DProfileDefinition *definition;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+@end
+
+//! A saved part read back as the user's Spin points (out, up), corner switches
+//! and pieces (0 Line, 1 Curve; one fewer than points).
+__attribute__((objc_subclassing_restricted))
+@interface Core3DSpinOutline : NSObject
+@property(nonatomic,copy,readonly) NSArray<NSValue *> *points;
+@property(nonatomic,copy,readonly) NSArray<NSNumber *> *corners;
+@property(nonatomic,copy,readonly) NSArray<NSNumber *> *curves;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+@end
+
 @interface Core3DViewController : UIViewController {
     UIStateChanging _currentStateChanging;
     PrimitiveSelectionType _currentSelectionType;
@@ -1243,6 +1271,11 @@ __attribute__((objc_subclassing_restricted))
 //! main thread, any selection mode. The Objects list names such an unnamed part "Case N".
 - (BOOL)partHoldsCaseRecordWithEntityIdentifier:(NSString *)entityIdentifier
     NS_SWIFT_NAME(partHoldsCaseRecord(entityIdentifier:));
+//! Spin walk W-e (CTO 1 Dec 10:20 item 4): YES when the part's stored outline reads back as a Spin (the same
+//! test as spinOutlineOfProfile:). Read-only, main thread, any selection mode, nothing picked or changed.
+//! The Objects list names such an unnamed part "Spin N" after save and reopen too.
+- (BOOL)partHoldsSpinOutlineWithEntityIdentifier:(NSString *)entityIdentifier
+    NS_SWIFT_NAME(partHoldsSpinOutline(entityIdentifier:));
 - (void)rebuildStoredEnclosure:(Core3DStoredEnclosureSnapshot *)original
     definition:(Core3DEnclosureDefinition *)definition expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion
@@ -1413,6 +1446,16 @@ __attribute__((objc_subclassing_restricted))
 //! Result order: trimA x/y, trimB x/y, center x/y, radius, start/sweep degrees.
 + (nullable NSArray<NSNumber *> *)sweepTangentArcFrom:(CGPoint)a corner:(CGPoint)corner
     to:(CGPoint)b radius:(double)radius NS_SWIFT_NAME(sweepTangentArc(from:corner:to:radius:));
+//! Spin: the outline's status, its drawable loop and (when Accepted) the
+//! revolve definition. points are CGPoint(out, up) in document units; corners
+//! one BOOL per point; curves one BOOL per piece (points.count - 1).
++ (Core3DSpinOutlineResult *)spinOutlineWithPoints:(NSArray<NSValue *> *)points
+    corners:(NSArray<NSNumber *> *)corners curves:(NSArray<NSNumber *> *)curves
+    metersPerUnit:(double)metersPerUnit NS_SWIFT_NAME(spinOutline(points:corners:curves:metersPerUnit:));
+//! Spin: a saved profile read back as points; nil when it is not a Spin part
+//! (re-expanding the read-back points must give the saved loop bit for bit).
++ (nullable Core3DSpinOutline *)spinOutlineOfProfile:(Core3DProfileDefinition *)definition
+    NS_SWIFT_NAME(spinOutline(ofProfile:));
 //! Returns the native admission name for the complete candidate, including invalid paths.
 + (NSString *)sweepAdmissionWithPathIdentifier:(uint32_t)identifier
     vertices:(NSArray<Core3DProfileCurveVertex *> *)vertices
