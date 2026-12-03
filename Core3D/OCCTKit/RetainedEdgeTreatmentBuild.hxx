@@ -38,9 +38,11 @@
 #include <ostream>
 #include <streambuf>
 #include <utility>
-#if DEBUG
+// InsideBox (the inside-corners Bevel, 1 Dec) measures boxes in every build, so these two are not DEBUG-only: a
+// pure Release build (no DEBUG define, what Xcode Cloud archives) failed on BRepBndLib::AddOptimal there.
 #include <BRepBndLib.hxx>
 #include <Bnd_Box.hxx>
+#if DEBUG
 #include <mutex>
 #endif
 
