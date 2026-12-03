@@ -38,9 +38,9 @@
 #include <ostream>
 #include <streambuf>
 #include <utility>
-#if DEBUG
 #include <BRepBndLib.hxx>
 #include <Bnd_Box.hxx>
+#if DEBUG
 #include <mutex>
 #endif
 
