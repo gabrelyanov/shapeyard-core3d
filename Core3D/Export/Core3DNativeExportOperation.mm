@@ -55,8 +55,6 @@
 #include <RWObj_ObjMaterialMap.hxx>
 #include <Message_LazyProgressScope.hxx>
 #include <XCAFDoc_VisMaterial.hxx>
-#include <Graphic3d_MaterialAspect.hxx>
-#include <Graphic3d_PBRMaterial.hxx>
 #include <RWStl.hxx>
 #include <STEPCAFControl_Writer.hxx>
 #include <APIHeaderSection_MakeHeader.hxx>
@@ -431,14 +429,6 @@ public:
         myPresetMaterials = labels;
     }
 
-    //! A part's Material-tab preset (no authored PBR), so a plain face's Pr is
-    //! the roughness the scene snapshot gives it (ResolvePlainFaceRoughness).
-    void MarkPartPreset(const TDF_Label& label, Graphic3d_NameOfMaterial preset) {
-        TCollection_AsciiString entry;
-        TDF_Tool::Entry(label, entry);
-        myPartPresets[entry.ToCString()] = preset;
-    }
-
     Standard_Integer ExpectedTextureCount() const {
         return myCreatesMaterialFile ? myTextures.Extent() : 0;
     }
@@ -446,12 +436,6 @@ public:
     using PBRScalars = std::array<double, 6>; // RGB, metallic, roughness, PBR flag
     const std::unordered_map<std::string, PBRScalars>& MaterialScalars() const {
         return myMaterialScalars;
-    }
-
-    //! CTO 1 Dec 07:00 item 2: the roughness a plain (non-PBR) material has in
-    //! the scene snapshot FBX writes from, so OBJ writes it as Pr.
-    const std::unordered_map<std::string, double>& PlainRoughness() const {
-        return myPlainRoughness;
     }
 
     //! CTO 30 Nov 22:08: one material naming rule in all four formats. The
@@ -508,9 +492,6 @@ protected:
         name.RightAdjust();
         TCollection_AsciiString entry;
         TDF_Tool::Entry(label, entry);
-        const auto partPreset = myPartPresets.find(entry.ToCString());
-        myCurrentPreset = partPreset != myPartPresets.end()
-            ? std::optional<Graphic3d_NameOfMaterial>(partPreset->second) : std::nullopt;
         const auto objectsName = name.IsEmpty()
             ? myPartNames.find(entry.ToCString()) : myPartNames.end();
         if (objectsName != myPartNames.end()) {
@@ -657,25 +638,6 @@ protected:
             myMaterialOrder.emplace_back(writer.ActiveMaterial().ToCString());
             myMaterialBases.emplace(writer.ActiveMaterial().ToCString(), base);
         }
-        if (!writer.ActiveMaterial().IsEmpty() && !hasPBR
-            && myPlainRoughness.count(writer.ActiveMaterial().ToCString()) == 0) {
-            // The roughness the scene snapshot gives this face (FBX writes
-            // that one), from OcctSceneSnapshotBuilder's own ResolveMaterial:
-            // the part's preset (Plaster, Satin ...), else a common
-            // material's, else the default look's (CTO read 1 Dec 16:35).
-            // Kd, Ka, Ks and Ns stay as OCCT wrote them.
-            double roughness = -1.0;
-            if (!core3d::scene::ResolvePlainFaceRoughness(face, myCurrentPreset, roughness)
-                || !std::isfinite(roughness) || roughness < 0.0 || roughness > 1.0) {
-                throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
-                    "An OBJ material has an invalid roughness.");
-            }
-            if (myPlainRoughness.size() >= 100'000) {
-                throw NativeExportFailure(Core3DNativeExportErrorInvalidArtifact,
-                    "The OBJ material count exceeds the export budget.");
-            }
-            myPlainRoughness.emplace(writer.ActiveMaterial().ToCString(), roughness);
-        }
         if (!writer.ActiveMaterial().IsEmpty()
             && (hasPBR || myConvention != Core3DOBJColorConventionCurrent)) {
             // Match the writer's effective face color, including occurrence and
@@ -817,9 +779,6 @@ private:
     std::ofstream myPositions;
     std::size_t myPositionCount = 0;
     std::unordered_map<std::string, PBRScalars> myMaterialScalars;
-    std::unordered_map<std::string, double> myPlainRoughness;
-    std::unordered_map<std::string, Graphic3d_NameOfMaterial> myPartPresets;
-    std::optional<Graphic3d_NameOfMaterial> myCurrentPreset;
     std::vector<std::string> myMaterialOrder;
     std::unordered_map<std::string, std::string> myMaterialBases;
     NCollection_Map<Handle(Image_Texture)> myTextures;
@@ -836,8 +795,7 @@ void PreserveOBJMaterialScalars(
     const std::shared_ptr<NativeExportState>& state,
     const ValidatedOBJWriter& writer) {
     const auto& materials = writer.MaterialScalars();
-    const auto& plainRoughness = writer.PlainRoughness();
-    if (materials.empty() && plainRoughness.empty()) {
+    if (materials.empty()) {
         return;
     }
     auto path = std::filesystem::path(state->primaryPath);
@@ -874,12 +832,6 @@ void PreserveOBJMaterialScalars(
                     output << "Pm " << found->second[3] << '\n'
                            << "Pr " << found->second[4] << '\n';
                 }
-            }
-            const auto plain = plainRoughness.find(active);
-            if (plain != plainRoughness.end()
-                && (found == materials.end() || found->second[5] != 1.0)) {
-                // A plain colour: Pr only (no Pm, read as metal 0 as FBX has it).
-                output << "Pr " << plain->second << '\n';
             }
         } else if (line.rfind("Kd ", 0) == 0 && materials.count(active) != 0) {
             if (!colors.insert(active).second) {
@@ -3753,14 +3705,6 @@ NativeExportResult RunNativeExport(
                     "The OBJ color table is unavailable.");
                 ValidatedOBJWriter writer(state);
                 writer.MarkPresetMaterials(presetMaterials);
-                for (TDF_LabelSequence::Iterator root(rootLabels); root.More(); root.Next()) {
-                    XCAFDoc_VisMaterialPBR authored;
-                    Graphic3d_NameOfMaterial preset = Graphic3d_NameOfMaterial_DEFAULT;
-                    if (!document->TryPBRMaterialForLabel(root.Value(), authored)
-                        && document->TryMaterialNameForLabel(root.Value(), preset)) {
-                        writer.MarkPartPreset(root.Value(), preset);
-                    }
-                }
                 if (!state->partNames.empty()) {
                     for (TDF_LabelSequence::Iterator root(rootLabels); root.More(); root.Next()) {
                         const auto named = state->partNames.find(

@@ -1984,6 +1984,9 @@ __attribute__((objc_subclassing_restricted))
 - (void)debugSetRadialArrayProfileCopyFault:(NSInteger)mode;
 - (void)debugSetMaximumRadialArrayTopologyNodes:(NSUInteger)limit;
 - (BOOL)debugMutateRadialArraySourcePersistedTransform;
+//! Reference-edit CommitCommand modes: 0 normal, 1 false-after-close,
+//! 2 throw-after-close.
+- (void)debugSetRadialArrayReferenceEditCommitMode:(NSInteger)mode;
 //! Read-only identity proof over every committed free-simple definition.
 //! Pairwise shape partnership and TriangleMesh triangulation handle identity
 //! are intentionally unavailable in renderer-neutral scene snapshots.
@@ -2905,6 +2908,15 @@ __attribute__((objc_subclassing_restricted))
 #endif
 
 - (void)addTestPrimitives;
+//! Lesson "Do it for me" on a Bevel card (every build): picks the part's edges by topology number in Edge mode, as
+//! taps would; NO (nothing picked) when the part, the mode or a number does not fit.
+- (BOOL)lessonSelectEdgeTopologyIndicesWithEntityIdentifier:(NSString *)entityIdentifier
+    edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices
+    NS_SWIFT_NAME(lessonSelectEdges(entityIdentifier:edgeTopologyIndices:));
+//! The part's edges in topology order: a straight edge's ends [x0,y0,z0,x1,y1,z1] (placed, document units), an
+//! empty array for any other edge.
+- (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier
+    NS_SWIFT_NAME(lessonEdgeSegments(entityIdentifier:));
 
 - (Core3DEdgeTreatmentCapture *)captureEdgeTreatment:(NSString *)entityIdentifier
     expected:(Core3DSceneSnapshot *)expected NS_SWIFT_NAME(captureEdgeTreatment(entityIdentifier:expected:));

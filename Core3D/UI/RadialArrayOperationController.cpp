@@ -993,6 +993,7 @@ Standard_Boolean RadialArrayOperationController::begin() noexcept
     _previewValid = Standard_False;
     clearCommandOwnership();
     _pendingResults.clear();
+    _pendingReferenceEdit.reset();
     _stagedReference.reset();
     _state = RadialArrayPreviewState::Selecting;
     ++_generation;
@@ -1177,6 +1178,7 @@ Standard_Boolean RadialArrayOperationController::setCount(
         || _state == RadialArrayPreviewState::Committing
         || _state == RadialArrayPreviewState::OutcomeUnknown
         || _ownsDocumentCommand || !_pendingResults.empty()
+        || _pendingReferenceEdit.has_value()
         || !sourceIsCurrent(Standard_True)
         || !canAdmitCount(*_source, theCount)) {
         return Standard_False;
@@ -1220,6 +1222,7 @@ Standard_Boolean RadialArrayOperationController::setSweepDegrees(
         || _state == RadialArrayPreviewState::Committing
         || _state == RadialArrayPreviewState::OutcomeUnknown
         || _ownsDocumentCommand || !_pendingResults.empty()
+        || _pendingReferenceEdit.has_value()
         || !sourceIsCurrent(Standard_True)) {
         return Standard_False;
     }
@@ -1294,6 +1297,7 @@ OcctReferenceAxisReadState RadialArrayOperationController::referenceAxis(
 {
     if (!_source.has_value()
         || _referenceAuthorityToken == 0
+        || _pendingReferenceEdit.has_value()
         || !sourceIsCurrent(Standard_True)) {
         return OcctReferenceAxisReadState::Invalid;
     }
@@ -1315,7 +1319,7 @@ const gp_Ax1& RadialArrayOperationController::activeWorldAxis() const noexcept
 std::uint64_t
 RadialArrayOperationController::referenceAuthorityToken() const noexcept
 {
-    return _source.has_value()
+    return _source.has_value() && !_pendingReferenceEdit.has_value()
         && sourceIsCurrent(Standard_True)
         ? _referenceAuthorityToken
         : 0;
@@ -1335,6 +1339,7 @@ RadialArrayOperationController::convertReferenceAxisSpaces(
             && theDirectionSpace != OcctReferenceSpace::World)
         || theExpectedAuthorityToken == 0
         || theExpectedAuthorityToken != _referenceAuthorityToken
+        || _pendingReferenceEdit.has_value()
         || !sourceIsCurrent(Standard_True)) {
         return Standard_False;
     }
@@ -1415,7 +1420,7 @@ Standard_Boolean
 RadialArrayOperationController::hasUnresolvedState() const noexcept
 {
     return !_previewObjects.empty() || !_pendingResults.empty()
-        || _ownsDocumentCommand;
+        || _pendingReferenceEdit.has_value() || _ownsDocumentCommand;
 }
 
 Standard_Boolean
@@ -1429,10 +1434,12 @@ Standard_Boolean RadialArrayOperationController::canApply() const noexcept
 {
     return (_state == RadialArrayPreviewState::Ready
             && _previewValid && _source.has_value()
+            && !_pendingReferenceEdit.has_value()
             && !IsNearZeroStep(_sweepDegrees, _count)
             && _previewObjects.size()
                 == static_cast<std::size_t>(_count - 1))
         || (_state == RadialArrayPreviewState::OutcomeUnknown
+            && !_pendingReferenceEdit.has_value()
             && (_ownsDocumentCommand || !_pendingResults.empty()));
 }
 
@@ -1443,6 +1450,7 @@ Standard_Boolean RadialArrayOperationController::capturePreview(
     if (_state != RadialArrayPreviewState::Ready || !_previewValid
         || !_source.has_value() || !sourceIsCurrent(Standard_True)
         || _referenceAuthorityToken == 0
+        || _pendingReferenceEdit.has_value()
         || HasUnsupportedOverlayTexture(_source->label)
         || _previewObjects.empty()
         || _previewObjects.size()
@@ -1530,6 +1538,7 @@ RadialArrayOperationController::canPublishEmptyPreview() const noexcept
         && IsNearZeroStep(_sweepDegrees, _count)
         && _previewObjects.empty()
         && _pendingResults.empty()
+        && !_pendingReferenceEdit.has_value()
         && !_ownsDocumentCommand
         && sourceIsCurrent(Standard_True)
         && !HasUnsupportedOverlayTexture(_source->label);
@@ -1724,34 +1733,8 @@ RadialArrayOperationController::inspectPendingResults() noexcept
             return DocumentState::Unavailable;
         }
         clearCommandOwnership();
-        // A staged centre is written in the same command as the copies, before
-        // the first copy. Read the part's centre before the "no copies yet"
-        // answer (Fable review 23, finding 3): if that command was closed and
-        // kept by anything but this tool's abort, the part holds the chosen
-        // centre and an Undo step with no copy, and that is not "nothing
-        // happened". All copies committed still needs the chosen centre.
-        Standard_Boolean isSourceAxisBefore = Standard_True;
-        Standard_Boolean isSourceAxisAfter = Standard_True;
-        if (_stagedReference.has_value()) {
-            if (!_source.has_value() || aDocument != _source->document) {
-                return DocumentState::PartialOrMismatched;
-            }
-            OcctReferenceAxis aSourceAxis;
-            const OcctReferenceAxisReadState aSourceState =
-                _document->ReadReferenceAxisForLabel(
-                    _source->label, aSourceAxis);
-            isSourceAxisBefore =
-                aSourceState == _source->referenceAxisState
-                && aSourceState != OcctReferenceAxisReadState::Invalid
-                && !ReferenceAxisDiffers(aSourceAxis, _source->referenceAxis);
-            isSourceAxisAfter =
-                aSourceState == _stagedReference->state
-                && aSourceState != OcctReferenceAxisReadState::Invalid
-                && !ReferenceAxisDiffers(aSourceAxis, _stagedReference->axis);
-        }
         if (_pendingResults.empty()) {
-            return isSourceAxisBefore ? DocumentState::None
-                                      : DocumentState::PartialOrMismatched;
+            return DocumentState::None;
         }
         OcctObjectNameState aSourceProfileOwner;
         pattern_recipe_clone::Source aSourceSweepLoft;
@@ -1840,19 +1823,159 @@ RadialArrayOperationController::inspectPendingResults() noexcept
             }
             ++aCommittedCount;
         }
-        // Without a staged centre both centre answers stay true.
+        if (_stagedReference.has_value()) {
+            // The staged centre is written in the same command as the copies:
+            // all copies committed means it is stored, none means it is not.
+            OcctReferenceAxis aSourceAxis;
+            const OcctReferenceAxisReadState aSourceState =
+                _document->ReadReferenceAxisForLabel(
+                    _source->label, aSourceAxis);
+            const Standard_Boolean isBefore =
+                aSourceState == _source->referenceAxisState
+                && aSourceState != OcctReferenceAxisReadState::Invalid
+                && !ReferenceAxisDiffers(aSourceAxis, _source->referenceAxis);
+            const Standard_Boolean isAfter =
+                aSourceState == _stagedReference->state
+                && aSourceState != OcctReferenceAxisReadState::Invalid
+                && !ReferenceAxisDiffers(aSourceAxis, _stagedReference->axis);
+            if (_pendingResults.empty()) {
+                return isBefore ? DocumentState::None
+                                : DocumentState::PartialOrMismatched;
+            }
+            if (aCommittedCount == _pendingResults.size()) {
+                return isAfter ? DocumentState::AllCommitted
+                               : DocumentState::PartialOrMismatched;
+            }
+            if (aMissingCount == _pendingResults.size()) {
+                return isBefore ? DocumentState::None
+                                : DocumentState::PartialOrMismatched;
+            }
+            return DocumentState::PartialOrMismatched;
+        }
         if (aCommittedCount == _pendingResults.size()) {
-            return isSourceAxisAfter ? DocumentState::AllCommitted
-                                     : DocumentState::PartialOrMismatched;
+            return DocumentState::AllCommitted;
         }
         if (aMissingCount == _pendingResults.size()) {
-            return isSourceAxisBefore ? DocumentState::None
-                                      : DocumentState::PartialOrMismatched;
+            return DocumentState::None;
         }
         return DocumentState::PartialOrMismatched;
     } catch (...) {
         return DocumentState::Unavailable;
     }
+}
+
+RadialArrayOperationController::ReferenceDocumentState
+RadialArrayOperationController::inspectPendingReferenceEdit() noexcept
+{
+    if (_document.IsNull()) {
+        return ReferenceDocumentState::Unavailable;
+    }
+    try {
+        OCC_CATCH_SIGNALS
+        const Handle(TDocStd_Document) aDocument = _document->Document();
+        if (aDocument.IsNull() || aDocument->GetData().IsNull()) {
+            return ReferenceDocumentState::Unavailable;
+        }
+        if (aDocument->HasOpenCommand()) {
+            if (ownedCommandIsCurrent(aDocument)) {
+                return ReferenceDocumentState::OpenCommand;
+            }
+            clearCommandOwnership();
+            return ReferenceDocumentState::Unavailable;
+        }
+        clearCommandOwnership();
+        if (!_pendingReferenceEdit.has_value()) {
+            return ReferenceDocumentState::None;
+        }
+        if (!_source.has_value() || _source->label.IsNull()
+            || _source->label.Data() != aDocument->GetData()) {
+            return ReferenceDocumentState::Mismatched;
+        }
+        OcctReferenceAxis anAxis;
+        const OcctReferenceAxisReadState aState =
+            _document->ReadReferenceAxisForLabel(
+                _source->label, anAxis);
+        if (aState == OcctReferenceAxisReadState::Invalid) {
+            return ReferenceDocumentState::Mismatched;
+        }
+        if (aState == _pendingReferenceEdit->expectedState
+            && !ReferenceAxisDiffers(
+                anAxis, _pendingReferenceEdit->expectedAxis)) {
+            return ReferenceDocumentState::Expected;
+        }
+        if (aState == _pendingReferenceEdit->previousState
+            && !ReferenceAxisDiffers(
+                anAxis, _pendingReferenceEdit->previousAxis)) {
+            return ReferenceDocumentState::Previous;
+        }
+        return ReferenceDocumentState::Mismatched;
+    } catch (...) {
+        return ReferenceDocumentState::Unavailable;
+    }
+}
+
+Standard_Boolean
+RadialArrayOperationController::refreshSourceAfterReferenceEdit() noexcept
+{
+    if (!_source.has_value()) {
+        return Standard_False;
+    }
+    const SourceSnapshot aPrevious = *_source;
+    SourceSnapshot aReplacement;
+    if (!captureSelectedSource(aReplacement)
+        || aReplacement.document != aPrevious.document
+        || aReplacement.presentation != aPrevious.presentation
+        || !aReplacement.label.IsEqual(aPrevious.label)
+        || aReplacement.entityIdentifier != aPrevious.entityIdentifier
+        || aReplacement.definitionIdentifier
+            != aPrevious.definitionIdentifier
+        || aReplacement.representation != aPrevious.representation
+        || aReplacement.destinationRepresentation
+            != aPrevious.destinationRepresentation
+        || aReplacement.storedShape.IsNull()
+        || !aReplacement.storedShape.IsEqual(aPrevious.storedShape)
+        || TransformDiffers(aReplacement.transform, aPrevious.transform)
+        || aReplacement.topologyNodeCount
+            != aPrevious.topologyNodeCount
+        || aReplacement.metersPerUnit != aPrevious.metersPerUnit
+        || !aReplacement.profileOwner.IsEqual(aPrevious.profileOwner)
+        || aReplacement.profileCurrent != aPrevious.profileCurrent
+        || aReplacement.retainedProfileTopologyNodes != aPrevious.retainedProfileTopologyNodes
+        || aReplacement.enclosureCurrent != aPrevious.enclosureCurrent
+        || aReplacement.retainedEnclosureTopologyNodes != aPrevious.retainedEnclosureTopologyNodes) {
+        return Standard_False;
+    }
+    const Standard_Integer aMaximum = maximumAdmittedCount(aReplacement);
+    if (aMaximum < _count || !canAdmitCount(aReplacement, _count)) {
+        return Standard_False;
+    }
+    _source = std::move(aReplacement);
+    _maximumAdmittedCount = aMaximum;
+    if (!advanceReferenceAuthorityToken()) {
+        // The edit/rollback outcome is known, but no globally unique lease can
+        // be issued. Invalidate mutation/capture authority and fail closed
+        // without retaining an OutcomeUnknown document ledger forever.
+        (void)clearPreviewObjects();
+        _previewValid = Standard_False;
+        _state = RadialArrayPreviewState::Failed;
+        ++_generation;
+        notifyStateChanged();
+        return Standard_True;
+    }
+    if (IsNearZeroStep(_sweepDegrees, _count)) {
+        if (!clearPreviewObjects()) {
+            _state = RadialArrayPreviewState::Failed;
+        } else {
+            _state = RadialArrayPreviewState::Selecting;
+        }
+    } else if (!rebuildPreview()) {
+        _state = RadialArrayPreviewState::Failed;
+    } else {
+        _state = RadialArrayPreviewState::Ready;
+    }
+    ++_generation;
+    notifyStateChanged();
+    return Standard_True;
 }
 
 Standard_Boolean
@@ -1894,10 +2017,67 @@ RadialArrayOperationController::axisAdmitsCurrentPreview(
 }
 
 RadialArrayReferenceEditResult
+RadialArrayOperationController::reconcileReferenceEdit() noexcept
+{
+    ReferenceDocumentState aState = inspectPendingReferenceEdit();
+    if (aState == ReferenceDocumentState::OpenCommand
+        && abortOwnedCommand()) {
+        aState = inspectPendingReferenceEdit();
+    }
+    if (aState == ReferenceDocumentState::Expected) {
+        const PendingReferenceEdit anEdit = *_pendingReferenceEdit;
+        _pendingReferenceEdit.reset();
+        if (!refreshSourceAfterReferenceEdit()) {
+            _pendingReferenceEdit = anEdit;
+            _state = RadialArrayPreviewState::OutcomeUnknown;
+            ++_generation;
+            notifyStateChanged();
+            return RadialArrayReferenceEditResult::OutcomeUnknown;
+        }
+        try {
+            _document->NotifyChanges();
+        } catch (...) {
+        }
+        return RadialArrayReferenceEditResult::Applied;
+    }
+    if (aState == ReferenceDocumentState::Previous
+        || aState == ReferenceDocumentState::None) {
+        if (aState == ReferenceDocumentState::Previous) {
+            const PendingReferenceEdit anEdit = *_pendingReferenceEdit;
+            _pendingReferenceEdit.reset();
+            if (!refreshSourceAfterReferenceEdit()) {
+                _pendingReferenceEdit = anEdit;
+                _state = RadialArrayPreviewState::OutcomeUnknown;
+                ++_generation;
+                notifyStateChanged();
+                return RadialArrayReferenceEditResult::OutcomeUnknown;
+            }
+        }
+        _pendingReferenceEdit.reset();
+        if (_state == RadialArrayPreviewState::Committing
+            || _state == RadialArrayPreviewState::OutcomeUnknown) {
+            _state = _previewValid
+                ? RadialArrayPreviewState::Ready
+                : RadialArrayPreviewState::Failed;
+            ++_generation;
+            notifyStateChanged();
+        }
+        return RadialArrayReferenceEditResult::RetryableFailure;
+    }
+    _state = RadialArrayPreviewState::OutcomeUnknown;
+    ++_generation;
+    notifyStateChanged();
+    return RadialArrayReferenceEditResult::OutcomeUnknown;
+}
+
+RadialArrayReferenceEditResult
 RadialArrayOperationController::editReferenceAxis(
     const std::optional<OcctReferenceAxis>& theAxis,
     const std::uint64_t theExpectedAuthorityToken) noexcept
 {
+    if (_pendingReferenceEdit.has_value()) {
+        return reconcileReferenceEdit();
+    }
     if (!_source.has_value()
         || theExpectedAuthorityToken == 0
         || theExpectedAuthorityToken != _referenceAuthorityToken
@@ -1951,16 +2131,27 @@ RadialArrayOperationController::editReferenceAxis(
                 return RadialArrayReferenceEditResult::RetryableFailure;
             }
         }
-        // The document's own answer for this candidate (Fable review 23,
-        // finding 4): the stored transform, the stored values and the world
-        // limit Apply's read-back uses, so a centre the part could not hold
-        // is refused here, at the choice, and never only at the tick.
-        gp_Ax1 aWorldAxis;
-        if (!_document->ResolveCandidateReferenceAxisInWorld(
-                _source->label, aWantedAxis, TopLoc_Location(), aWorldAxis)) {
+        // Same resolution as OcctDocument::ResolveReferenceAxisInWorld for
+        // a free definition: Object-bound parts go through the validated
+        // object transform, World-bound parts stay fixed.
+        gp_Pnt aWorldPivot = aWantedAxis.pivot;
+        if (aWantedAxis.pivotSpace == OcctReferenceSpace::Object) {
+            aWorldPivot.Transform(_source->transform);
+        }
+        gp_Vec aWorldDirection(aWantedAxis.direction);
+        if (aWantedAxis.directionSpace == OcctReferenceSpace::Object) {
+            aWorldDirection.Transform(_source->transform);
+        }
+        const Standard_Real aSquaredMagnitude =
+            aWorldDirection.SquareMagnitude();
+        if (!std::isfinite(aWorldPivot.X()) || !std::isfinite(aWorldPivot.Y())
+            || !std::isfinite(aWorldPivot.Z())
+            || !std::isfinite(aSquaredMagnitude)
+            || aSquaredMagnitude
+                <= std::numeric_limits<Standard_Real>::epsilon()) {
             return RadialArrayReferenceEditResult::RetryableFailure;
         }
-        aStaged.worldAxis = aWorldAxis;
+        aStaged.worldAxis = gp_Ax1(aWorldPivot, gp_Dir(aWorldDirection));
     } catch (...) {
         return RadialArrayReferenceEditResult::RetryableFailure;
     }
@@ -2040,10 +2231,10 @@ RadialArrayOperationController::finishCommittedOperation() noexcept
 
 RadialArrayApplyResult RadialArrayOperationController::apply() noexcept
 {
-    if (!hasActiveOperation()) {
-        // A reference chosen while the tool is open is staged
-        // (_stagedReference) and is written below inside Apply's own
-        // command, with the copies.
+    if (!hasActiveOperation() || _pendingReferenceEdit.has_value()) {
+        // A legacy reference ledger is never folded into Apply. A reference
+        // chosen while the tool is open is staged (_stagedReference) and is
+        // written below inside Apply's own command, with the copies.
         return RadialArrayApplyResult::NoChange;
     }
     if (_state == RadialArrayPreviewState::OutcomeUnknown
@@ -2394,30 +2585,6 @@ RadialArrayApplyResult RadialArrayOperationController::apply() noexcept
         } catch (...) {
             isWritten = Standard_False;
         }
-#ifdef DEBUG
-        // Fault 16 (Fable review 23, finding 2): the document took the centre, but the
-        // read-back is treated as differing, so the abort below is the only thing that gives
-        // the part its old centre back. Without a staged centre the fault stays unused.
-        if (_debugProfileCopyFault == 16) {
-            _debugProfileCopyFault = 0;
-            isWritten = Standard_False;
-        }
-        // Fault 17 (Fable review 23, finding 3): as fault 16, the abort fails too, and then the
-        // still-open command is closed and KEPT by something other than this tool's abort
-        // (committed here). The part holds the chosen centre and an Undo step with no copy; the
-        // tool must not read that as "nothing happened" on the next tick.
-        if (_debugProfileCopyFault == 17) {
-            _debugProfileCopyFault = 0;
-            try {
-                (void)aDocument->CommitCommand();
-            } catch (...) {
-            }
-            _state = RadialArrayPreviewState::OutcomeUnknown;
-            ++_generation;
-            notifyStateChanged();
-            return RadialArrayApplyResult::NoChange;
-        }
-#endif
         if (!isWritten) {
             _state = abortOwnedCommand()
                 ? (_previewValid ? RadialArrayPreviewState::Ready
@@ -2687,7 +2854,8 @@ Standard_Boolean RadialArrayOperationController::cancel() noexcept
     }
     if (_state == RadialArrayPreviewState::Committing
         || _state == RadialArrayPreviewState::OutcomeUnknown
-        || _ownsDocumentCommand || !_pendingResults.empty()) {
+        || _ownsDocumentCommand || !_pendingResults.empty()
+        || _pendingReferenceEdit.has_value()) {
         _state = RadialArrayPreviewState::OutcomeUnknown;
         ++_generation;
         notifyStateChanged();
@@ -2707,6 +2875,7 @@ void RadialArrayOperationController::clearInactiveState() noexcept
 {
     _previewObjects.clear();
     _pendingResults.clear();
+    _pendingReferenceEdit.reset();
     _stagedReference.reset();
     _source.reset();
     _count = kDefaultCount;
@@ -2728,9 +2897,8 @@ RadialArrayOperationController::debugPreviewState() const noexcept
     aState.referenceAuthorityToken = _referenceAuthorityToken;
     aState.previewBodyCount = _previewObjects.size();
     aState.pendingResultCount = _pendingResults.size();
-    // The September centre ledger is gone (Fable review 23, finding 6): a
-    // centre chosen in the open tool is staged, never a separate command.
-    aState.hasPendingReferenceEdit = Standard_False;
+    aState.hasPendingReferenceEdit =
+        _pendingReferenceEdit.has_value();
     aState.activeOperation = hasActiveOperation();
     aState.previewValid = _previewValid;
     aState.canApply = canApply();
@@ -2791,7 +2959,7 @@ void RadialArrayOperationController::debugSetPostCommitInspectMode(
 void RadialArrayOperationController::debugSetProfileCopyFault(
     const Standard_Integer theMode) noexcept
 {
-    _debugProfileCopyFault = theMode >= 0 && theMode <= 17 ? theMode : 0;
+    _debugProfileCopyFault = theMode >= 0 && theMode <= 15 ? theMode : 0;
 }
 
 void RadialArrayOperationController::debugSetMaximumTopologyNodes(
@@ -2800,6 +2968,13 @@ void RadialArrayOperationController::debugSetMaximumTopologyNodes(
     _debugMaximumTopologyNodes = std::max<Standard_Size>(
         1,
         std::min(theLimit, kMaximumAggregateTopologyNodes));
+}
+
+void RadialArrayOperationController::debugSetReferenceEditCommitMode(
+    const Standard_Integer theMode) noexcept
+{
+    _debugReferenceEditCommitMode = theMode >= 0 && theMode <= 2
+        ? theMode : 0;
 }
 
 Standard_Boolean RadialArrayOperationController::

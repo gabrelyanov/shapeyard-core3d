@@ -5069,11 +5069,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     const Core3DRadialArrayReferenceEditResult result =
         PublicRadialReferenceEditResult(nativeResult);
     if (result != Core3DRadialArrayReferenceEditResultNoChange) {
-        // The centre is only staged in the open tool (Fable review 23, finding 6): selection and
-        // history are unchanged. Keep checkSelections' fence and boundary refresh, but skip its
-        // delegate pass, which announces every UI state (History included); the editor announces Apply.
-        _committedBoundariesDirty = YES;
-        _viewer->observeNativePlanningInteraction(false);
+        [self checkSelections];
         [self requestRender];
     }
     return result;
@@ -5094,11 +5090,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     const Core3DRadialArrayReferenceEditResult result =
         PublicRadialReferenceEditResult(nativeResult);
     if (result != Core3DRadialArrayReferenceEditResultNoChange) {
-        // The centre is only staged in the open tool (Fable review 23, finding 6): selection and
-        // history are unchanged. Keep checkSelections' fence and boundary refresh, but skip its
-        // delegate pass, which announces every UI state (History included); the editor announces Apply.
-        _committedBoundariesDirty = YES;
-        _viewer->observeNativePlanningInteraction(false);
+        [self checkSelections];
         [self requestRender];
     }
     return result;
@@ -5992,6 +5984,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 		foreignEntityIdentifier:foreignEntityIdentifier];
 }
 
+#endif // DEBUG
+
+// The exact-owner edge publication: every build (the lesson uses it; see below).
 - (BOOL)debugSelectEdgeTopologyIndicesWithEntityIdentifier:
 			(NSString *)entityIdentifier
 	edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices
@@ -6195,6 +6190,88 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 		return NO;
 	}
 }
+
+
+// LESSON-FORMAT v2.5 "Do it for me" on a Bevel card (CTO 4 Dec 05:23 fault 3): the lesson picks the card's edges
+// itself in the App Store build too, so the exact-owner edge publication above (also used by the DEBUG seams) is
+// compiled in every build, and these two answer for the lesson.
+- (BOOL)lessonSelectEdgeTopologyIndicesWithEntityIdentifier:(NSString *)entityIdentifier
+	edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices {
+	return [self
+		debugSelectEdgeTopologyIndicesWithEntityIdentifier:entityIdentifier
+		edgeTopologyIndices:edgeTopologyIndices
+		reverseFirstEdge:NO
+		foreignEntityIdentifier:nil];
+}
+
+- (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier {
+	if (![NSThread isMainThread] || _viewer == nullptr
+		|| _viewer->AisContext().IsNull()
+		|| _viewer->getDocument().IsNull()
+		|| ![entityIdentifier isKindOfClass:NSString.class]
+		|| entityIdentifier.length == 0
+		|| entityIdentifier.UTF8String == nullptr) {
+		return @[];
+	}
+	try {
+		OCC_CATCH_SIGNALS
+		const std::string requested(entityIdentifier.UTF8String);
+		Handle(AIS_Shape) found;
+		AIS_ListOfInteractive displayedObjects;
+		_viewer->AisContext()->DisplayedObjects(AIS_KOI_Shape, -1, displayedObjects);
+		for (AIS_ListIteratorOfListOfInteractive presentation(displayedObjects);
+			 presentation.More(); presentation.Next()) {
+			const TDF_Label label = _viewer->getDocument()->ShapeLabel(presentation.Value());
+			if (label.IsNull()
+				|| _viewer->getDocument()->EntityIdentifierForLabel(label) != requested) {
+				continue;
+			}
+			const Handle(AIS_Shape) candidate = Handle(AIS_Shape)::DownCast(presentation.Value());
+			if (candidate.IsNull() || candidate->Shape().IsNull()
+				|| !_viewer->getDocument()->IsPresentationEditable(candidate)) {
+				continue;
+			}
+			if (!found.IsNull()) {
+				return @[]; // two presentations claim the part: nothing is guessed
+			}
+			found = candidate;
+		}
+		if (found.IsNull()) {
+			return @[];
+		}
+		// The same numbering the edge publication resolves (TopExp::MapShapes over the presentation's shape).
+		TopTools_IndexedMapOfShape edges;
+		TopExp::MapShapes(found->Shape(), TopAbs_EDGE, edges);
+		if (edges.Extent() > 4096) {
+			return @[];
+		}
+		const gp_Trsf place = found->LocalTransformation();
+		NSMutableArray<NSArray<NSNumber *> *> *segments =
+			[NSMutableArray arrayWithCapacity:static_cast<NSUInteger>(edges.Extent())];
+		for (Standard_Integer index = 1; index <= edges.Extent(); ++index) {
+			const TopoDS_Edge edge = TopoDS::Edge(edges.FindKey(index));
+			if (BRep_Tool::Degenerated(edge)
+				|| BRepAdaptor_Curve(edge).GetType() != GeomAbs_Line) {
+				[segments addObject:@[]];
+				continue;
+			}
+			TopoDS_Vertex first, last;
+			TopExp::Vertices(edge, first, last);
+			if (first.IsNull() || last.IsNull()) {
+				[segments addObject:@[]];
+				continue;
+			}
+			const gp_Pnt a = BRep_Tool::Pnt(first).Transformed(place);
+			const gp_Pnt b = BRep_Tool::Pnt(last).Transformed(place);
+			[segments addObject:@[@(a.X()), @(a.Y()), @(a.Z()), @(b.X()), @(b.Y()), @(b.Z())]];
+		}
+		return segments;
+	} catch (...) {
+		return @[];
+	}
+}
+
+#ifdef DEBUG
 
 - (BOOL)debugSelectRetainedOperationPresentation {
     if (![NSThread isMainThread] || _viewer == nullptr) {
@@ -6678,6 +6755,14 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         && _viewer->getObjectInteractor() != nullptr
         && _viewer->getObjectInteractor()
             ->debugMutateRadialArraySourcePersistedTransform();
+}
+
+- (void)debugSetRadialArrayReferenceEditCommitMode:(NSInteger)mode {
+    if (_viewer != nullptr && _viewer->getObjectInteractor() != nullptr) {
+        _viewer->getObjectInteractor()
+            ->debugSetRadialArrayReferenceEditCommitMode(
+                static_cast<Standard_Integer>(mode));
+    }
 }
 
 - (NSDictionary<NSString *, NSNumber *> *)debugBooleanPreviewState {
