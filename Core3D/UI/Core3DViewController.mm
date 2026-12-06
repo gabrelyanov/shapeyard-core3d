@@ -25091,6 +25091,10 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
     return [GLController debugMutateRadialArraySourcePersistedTransform];
 }
 
+- (void)debugSetRadialArrayReferenceEditCommitMode:(NSInteger)mode {
+    [GLController debugSetRadialArrayReferenceEditCommitMode:mode];
+}
+
 - (NSDictionary<NSString *, NSNumber *> *)debugGeometryCopyIndependenceState {
     Standard_Size definitionCount = 0;
     Standard_Size triangleMeshDefinitionCount = 0;
@@ -29800,6 +29804,16 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
 
 - (void)addTestPrimitives {
     [_glController addTestPrimitives];
+}
+
+- (BOOL)lessonSelectEdgeTopologyIndicesWithEntityIdentifier:(NSString *)entityIdentifier
+    edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices {
+    return [GLController lessonSelectEdgeTopologyIndicesWithEntityIdentifier:entityIdentifier
+                                                         edgeTopologyIndices:edgeTopologyIndices];
+}
+
+- (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier {
+    return [GLController lessonEdgeSegmentsWithEntityIdentifier:entityIdentifier] ?: @[];
 }
 
 - (void)viewWillUpdateUIState:(UIStateChanging)state {}

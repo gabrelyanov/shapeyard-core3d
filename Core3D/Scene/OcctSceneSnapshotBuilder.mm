@@ -5750,24 +5750,6 @@ std::uint64_t PresentationOverlayPayloadFingerprint(
 
 } // namespace
 
-bool ResolvePlainFaceRoughness(const RWMesh_FaceIterator& face,
-                               const std::optional<Graphic3d_NameOfMaterial>& preset,
-                               double& roughness) noexcept
-{
-    try {
-        MaterialSnapshot material;
-        Handle(Image_Texture) base, emissive, metallicRoughness, occlusion, normal;
-        if (!ResolveMaterial(face, preset, std::nullopt, std::nullopt, true, false,
-                             material, base, emissive, metallicRoughness, occlusion, normal)) {
-            return false;
-        }
-        roughness = material.roughness;
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 bool EdgeDrawClassesEnabled() noexcept {
     std::atomic<int>& value = EdgeDrawClassesSwitch();
     int current = value.load();
@@ -22705,12 +22687,6 @@ OcctSceneSnapshotBuilder::BuildPrivateExportDerivative(
         TDF_LabelMap reliefConstructionOwners;
         if (!CaptureTextReliefConstructionOwners(
                 ocaf, reliefConstructionOwners)) return {};
-        // "Only selected objects" (CTO 18 Nov 09:23): in Face, Edge or Vertex mode
-        // the part that owns a selected element is exported whole. A valid scene
-        // marks exactly those owners selected in every mode (IsValidSceneSnapshotImpl),
-        // so `selected` names the parts to keep in each mode, here and in the saved-
-        // group captures below. The pick table and selection kept below are only
-        // compacted to the kept parts, never written into a file.
         std::unordered_map<std::string, std::size_t> wanted;
         for (std::size_t i = 0; i < source.instances.size(); ++i) {
             const auto& item = source.instances[i];
@@ -22719,7 +22695,8 @@ OcctSceneSnapshotBuilder::BuildPrivateExportDerivative(
                 wanted.emplace(item.entityIdentifier, i);
             }
         }
-        if (wanted.empty()) { return {}; }
+        if (wanted.empty() || (selectedObjectsOnly
+            && source.selectionMode != ElementKind::Object)) { return {}; }
         struct ExportOccurrence {
             std::size_t instance;
             std::size_t definition;

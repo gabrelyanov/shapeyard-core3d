@@ -197,6 +197,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL) canApplyBoolean;
 - (BOOL) hasActiveBoolean;
 - (BOOL) hasTrialMirrorObjects;
+//! Lesson "Do it for me" (every build): picks a part's edges by their topology numbers in Edge mode, the same exact
+//! owners a tap makes; NO when the part, the mode or a number does not fit (nothing is picked then).
+- (BOOL)lessonSelectEdgeTopologyIndicesWithEntityIdentifier:(NSString *)entityIdentifier
+	edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices;
+//! One entry per edge of the part, in topology order: a straight edge's two ends [x0,y0,z0,x1,y1,z1] in the
+//! part's placed coordinates (document units), an empty array for any other edge; empty when the part is not found.
+- (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier;
 #ifdef DEBUG
 //! Test only: build no selection outline, so the engine highlight fallback draws instead.
 - (void)debugSetForceSelectionOutlineFallback:(BOOL)force;
@@ -285,6 +292,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)debugSetRadialArrayProfileCopyFault:(NSInteger)mode;
 - (void)debugSetMaximumRadialArrayTopologyNodes:(NSUInteger)limit;
 - (BOOL)debugMutateRadialArraySourcePersistedTransform;
+- (void)debugSetRadialArrayReferenceEditCommitMode:(NSInteger)mode;
 - (void)debugSetExtrusionCommitMode:(NSInteger)mode;
 - (void)debugSetExtrusionAbortFailureCount:(NSUInteger)count;
 - (void)debugSetExtrusionPostCommitInspectFailureCount:(NSUInteger)count;
