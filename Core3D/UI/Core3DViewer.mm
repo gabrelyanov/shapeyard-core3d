@@ -3004,7 +3004,7 @@ std::string Core3DViewer::booleanPreviewTargetAt(double x, double y) noexcept {
 #endif
         for(const auto& [preview,label]:previews){
             if(preview.IsNull()||preview->Shape().IsNull()||label.IsNull())continue;
-            const gp_Trsf inverse=preview->Transformation().Inverted();
+            const gp_Trsf inverse=preview->LocalTransformation().Inverted();
             IntCurvesFace_ShapeIntersector ray;ray.Load(preview->Shape(),1e-7);
             ray.Perform(gp_Lin(gp_Pnt(ox,oy,oz).Transformed(inverse),
                                gp_Dir(dx,dy,dz).Transformed(inverse)),-1e9,1e9);
@@ -3014,7 +3014,7 @@ std::string Core3DViewer::booleanPreviewTargetAt(double x, double y) noexcept {
             if(!ray.IsDone())continue;
             for(int hit=1;hit<=ray.NbPnt();++hit){
                 // Depth along the eye ray in world units (the inverse may scale).
-                const gp_Pnt world=ray.Pnt(hit).Transformed(preview->Transformation());
+                const gp_Pnt world=ray.Pnt(hit).Transformed(preview->LocalTransformation());
                 const double depth=gp_Vec(gp_Pnt(ox,oy,oz),world).Dot(gp_Vec(dx,dy,dz));
                 if(depth<nearest){nearest=depth;entity=myDoc->EntityIdentifierForLabel(label);}
             }
@@ -3029,7 +3029,7 @@ std::string Core3DViewer::booleanPreviewTargetAt(double x, double y) noexcept {
         nearest=1e300;
         for(const auto& [source,label]:sources){
             if(source.IsNull()||source->Shape().IsNull()||label.IsNull())continue;
-            const gp_Trsf inverse=source->Transformation().Inverted();
+            const gp_Trsf inverse=source->LocalTransformation().Inverted();
             IntCurvesFace_ShapeIntersector ray;ray.Load(source->Shape(),1e-7);
             ray.Perform(gp_Lin(gp_Pnt(ox,oy,oz).Transformed(inverse),
                                gp_Dir(dx,dy,dz).Transformed(inverse)),-1e9,1e9);
@@ -3038,7 +3038,7 @@ std::string Core3DViewer::booleanPreviewTargetAt(double x, double y) noexcept {
 #endif
             if(!ray.IsDone())continue;
             for(int hit=1;hit<=ray.NbPnt();++hit){
-                const gp_Pnt world=ray.Pnt(hit).Transformed(source->Transformation());
+                const gp_Pnt world=ray.Pnt(hit).Transformed(source->LocalTransformation());
                 const double depth=gp_Vec(gp_Pnt(ox,oy,oz),world).Dot(gp_Vec(dx,dy,dz));
                 if(depth<nearest){nearest=depth;entity=myDoc->EntityIdentifierForLabel(label);}
             }
