@@ -13,7 +13,6 @@
 #include "../OCCTKit/NativeContactSource.hpp"
 #include "../OCCTKit/PaintedAtlasBake.hxx"
 
-#include <Graphic3d_NameOfMaterial.hxx>
 #include <Standard_Handle.hxx>
 #include <TDF_Label.hxx>
 
@@ -29,7 +28,6 @@
 class AIS_InteractiveContext;
 class AIS_Shape;
 class OcctDocument;
-class RWMesh_FaceIterator;
 class V3d_View;
 
 namespace core3d::scene {
@@ -59,16 +57,6 @@ struct PrivateExportFinalMesh final {
 // Shared native fine-profile mesher used by the layout-only producer and the
 // existing DEBUG final-result oracle. It never bakes or publishes an atlas.
 bool MeshSavedGroupLayoutPrivateSurfaces(const TopoDS_Shape& shape) noexcept;
-
-//! CTO read 1 Dec 16:35 (OBJ Pr, a19a0696): the roughness the scene snapshot,
-//! and so the FBX writer, gives a face with no authored PBR material, from the
-//! same ResolveMaterial: the part's Material-tab preset when it has one
-//! (Plaster, Satin, Plastic ...), else the face's common material or the
-//! default look. The OBJ writer writes it as Pr. False when the snapshot would
-//! refuse the material.
-bool ResolvePlainFaceRoughness(const RWMesh_FaceIterator& face,
-                               const std::optional<Graphic3d_NameOfMaterial>& preset,
-                               double& roughness) noexcept;
 
 struct SavedGroupAllMemberLayout final {
     std::vector<std::string> memberDefinitions;
