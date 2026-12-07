@@ -489,7 +489,8 @@ __attribute__((objc_subclassing_restricted))
 //! the Join / Cut / Overlap asked for); empty when the preview was shown.
 - (NSString *)lastBakedBooleanPreviewRefusal NS_SWIFT_NAME(lastBakedBooleanPreviewRefusal());
 //! While a Join/Cut preview shows: the kept part whose result is under the drawable point
-//! (the same point viewWillSelect gets), or nil. Lets a second tap un-pick an object to cut.
+//! (the same point viewWillSelect gets); when Cut removed that surface, the kept part whose
+//! original solid is there, or nil. Lets a second tap un-pick an object to cut.
 - (nullable NSString *)booleanPreviewEntityAtDrawablePoint:(CGPoint)point
     NS_SWIFT_NAME(booleanPreviewEntity(atDrawablePoint:));
 //! Join / Cut / Overlap without keeping the originals (one Undo step): used

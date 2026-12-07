@@ -563,7 +563,8 @@ namespace core3d {
     bool showBakedBooleanBatchPreview(const std::vector<std::string>& targetEntities,
         const std::vector<std::string>& toolEntities, int operation, std::string& refusal) noexcept;
     //! While a Join/Cut preview shows: the kept part whose previewed result is under the
-    //! view pixel (x, y), nearest first, or "" (the App Store Subtract un-pick tap).
+    //! view pixel (x, y), nearest first; when Cut removed that surface, the kept part whose
+    //! original solid is there. "" when neither is hit (the App Store Subtract un-pick tap).
     std::string booleanPreviewTargetAt(double x, double y) noexcept;
     //! Puts every part back; the part that stays is selected again unless
     //! `reselectTarget` is false (the App Store Subtract un-pick of the last object).
