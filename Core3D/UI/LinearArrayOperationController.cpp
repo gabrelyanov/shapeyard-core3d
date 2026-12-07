@@ -616,9 +616,15 @@ Standard_Boolean LinearArrayOperationController::captureSelectedSource(
         if (!_document->CaptureObjectNameStateForLabel(aLabel, aProfileOwner)
             // Route B1 (CTO 15 Nov 10:39): a standalone saved Hole is copied
             // as a plain solid; the source keeps its resizable Hole record.
+            // R13F-1 part 3 (25 Nov): so is an ordinary joined part (a Join
+            // that keeps its two parts), by Duplicate's rule since R2-N02.
             || !pattern_recipe_clone::Capture(aDocument, aLabel, aSweepLoft,
-                retained_solid::HasRecord(aLabel)
-                    && _document->CanBakeSavedCutForFaceEdit(aLabel))) {
+                (retained_solid::HasRecord(aLabel)
+                        && _document->CanBakeSavedCutForFaceEdit(aLabel))
+                    || (composite_recipe::HasRecord(aLabel)
+                        && (_document->CanBakeBooleanResultForFaceEdit(aLabel)
+                            // R14F-3 follow-up: and a Tube made along a Path.
+                            || _document->CanCopySpatialSweepAsPlainSolid(aLabel))))) {
             return Standard_False;
         }
         // Treatment replay builds different topology from BRepBuilderAPI_Copy.
@@ -1509,7 +1515,7 @@ LinearArrayOperationController::inspectPendingResults() const noexcept
                 || aProfile.IsCurrent(aDocument, aResult.label) != _source->profileCurrent
                 || !_document->CaptureObjectNameStateForLabel(aResult.label, aName)
                 || aName.namePresent != _source->profileOwner.namePresent
-                || (aName.namePresent && !aName.name.IsEqual(_source->profileOwner.name))
+                || (aName.namePresent && !aName.name.IsEqual(aResult.expectedName))
                 || aResult.expectedShape.IsNull()
                 || !aStored.IsEqual(aResult.expectedShape)
                 || aResult.entityIdentifier.empty()
@@ -2031,7 +2037,9 @@ LinearArrayApplyResult LinearArrayOperationController::apply() noexcept
                 return retainRetryableOrUnknown(__LINE__);
             }
             if (_source->profileOwner.namePresent) {
-                TDataStd_Name::Set(aLabel, _source->profileOwner.name);
+                // Every copy takes the next free number, as Duplicate does.
+                aPending.expectedName = _document->NextFreeCopyName(_source->profileOwner.name, {});
+                TDataStd_Name::Set(aLabel, aPending.expectedName);
             } else {
                 aLabel.ForgetAttribute(TDataStd_Name::GetID());
             }

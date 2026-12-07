@@ -582,6 +582,8 @@ namespace core3d {
         gp_Pnt& worldPoint, gp_Dir& worldDirection) noexcept;
     //! True when the part is a Join, Cut or Overlap result keeping its originals.
     bool isBooleanResult(const std::string& entity) noexcept;
+    //! Fix list A4: the part keeps the saved hole Hole size resizes, of the kind a Ramp makes fixed.
+    bool hasResizableSavedHole(const std::string& entity) noexcept;
     //! The same point and direction in the part's own coordinates (document
     //! units, before its placement), for the saved-hole command.
     bool partLocalAnchor(const std::string& entity, const gp_Pnt& worldPoint,
@@ -723,6 +725,8 @@ namespace core3d {
         static bool attachModelingCreationPermit(const std::shared_ptr<NativeSolidWork>& work,
             std::shared_ptr<NativeModelingCommitPermit> permit) noexcept;
         OrdinaryEditResult commitNativeSolid(const std::shared_ptr<NativeSolidWork>& work) noexcept;
+        // True for a Case (enclosure) source edit that replays a kept edge treatment.
+        static bool isCaseEditWithKeptEdgeTreatment(const std::shared_ptr<NativeSolidWork>& work) noexcept;
         
         void showGrid(bool show);
         
@@ -825,6 +829,15 @@ namespace core3d {
         void debugSetOrdinaryVisibilityAfterRepairFailures(int count) noexcept {
             _debugOrdinaryVisibilityAfterRepairFailures = count > 0 ? count : 0;
         }
+        //! Fix list A9: the check editSavedGroup last refused on ("" after a commit); static strings only.
+        const char* debugLastSavedGroupRefusal() const noexcept { return _debugLastSavedGroupRefusal; }
+        //! The member (0-based, the group's order) the refusal names, or -1.
+        int debugLastSavedGroupRefusalRecord() const noexcept { return _debugLastSavedGroupRefusalRecord; }
+        //! Fix list C2 (Astra C6-4): the check frameModel last refused on ("" after a framing); static strings only.
+        const char* debugLastFrameRefusal() const noexcept { return _debugLastFrameRefusal; }
+        //! The scene instances the last frameModel saw, and how many it framed.
+        int debugLastFrameInstances() const noexcept { return _debugLastFrameInstances; }
+        int debugLastFrameUsed() const noexcept { return _debugLastFrameUsed; }
 #endif
         //! Operations: 0 create, 1 rename, 2 ungroup, 3 hide, 4 show, 5 reset authored origin.
         OrdinaryEditResult editSavedGroup(int operation, const std::string& groupIdentifier,
@@ -1246,6 +1259,16 @@ namespace core3d {
         bool reconcileNativeOpeningEdit(
             const native_opening::Fence& fence,
             const native_opening::CommittedEditPublication& publication) noexcept;
+        //! R13P-4: last-resort settlement of the shared native-opening fence
+        //! after a committed edit whose part-by-part publication could not be
+        //! proven. Draws the whole document again from OCAF (the path Undo,
+        //! Redo and project open use) and requires an ordinary scene snapshot;
+        //! only then are the fence slots cleared. Runs no OCAF command, keeps
+        //! every stored byte, and leaves the fence exactly as it was on any
+        //! refusal. `ownerContext` names the issuer that must hold the fence;
+        //! 0 settles only a fence whose issuer no longer exists.
+        bool settleNativeOpeningFenceByDocumentRedraw(
+            std::uint64_t ownerContext) noexcept;
         // document traversal
         bool traverseDocument (const Handle(TDocStd_Document)& theDoc);
         bool traverseLabel (const Handle(TDocStd_Document)& theDoc,
@@ -1327,6 +1350,13 @@ namespace core3d {
         int _debugOrdinaryRepairFailures = 0;
         int _debugOrdinaryCreationAfterRepairFailures = 0;
         int _debugOrdinaryVisibilityAfterRepairFailures = 0;
+        const char* _debugLastSavedGroupRefusal = "";
+        int _debugLastSavedGroupRefusalRecord = -1;
+        const char* _debugLastVisibilityAdmitRefusal = "";
+        int _debugLastVisibilityAdmitRecord = -1;
+        const char* _debugLastFrameRefusal = "";
+        int _debugLastFrameInstances = -1;
+        int _debugLastFrameUsed = -1;
         int _debugOrdinaryRedrawFailures = 0;
         int _debugOrdinaryOwnerResolutionFailures = 0;
         int _debugOrdinaryRedrawAttempts = 0;

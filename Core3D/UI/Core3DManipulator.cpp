@@ -930,6 +930,7 @@ void Core3DManipulator::Detach()
     
     Handle(AIS_InteractiveObject) anObject = Object();
 	mySourceShapes.clear();
+	myAxisScaleMaps.clear();
 
     const Handle(AIS_InteractiveContext)& aContext = anObject->GetContext();
     if (!aContext.IsNull())
@@ -1140,6 +1141,8 @@ Standard_Boolean Core3DManipulator::ObjectTransformation (const Standard_Integer
                 // The start direction is identical to itself. Computing its
                 // angle can yield signed roundoff; the gesture seed is exact.
                 myPrevState = 0.0;
+                myHasAngularStep = Standard_False;
+                myAngularStep = 0.0;
 #ifdef DEBUG
                 const gp_Dir aStartAxis = gce_MakeDir(aPosLoc, myStartPick);
                 myDebugLegacyPreviousAngle = aStartAxis.AngleWithRef(
@@ -1187,13 +1190,34 @@ Standard_Boolean Core3DManipulator::ObjectTransformation (const Standard_Integer
             {
                 theTrsf = gp_Trsf();
                 myPrevState = 0.0;
+                myHasAngularStep = Standard_False;
                 return Standard_True;
             }
             
             if(snapping_angular.has_value()) {
                 const auto radians_step = *snapping_angular * M_PI / 180.;
                 auto steps = anAngle / radians_step;
-                anAngle = floor(steps) * radians_step;
+                Standard_Real aStep = floor(steps);
+                // R14F-5: a finger shifts a point or two as it lifts. Once a step
+                // is reached, the turn drops one step back towards the start only
+                // after the finger has gone back a quarter of a step; floor alone
+                // dropped it on the first point back, and a turn of one step went
+                // back to nothing. (floor reaches the first step against the
+                // positive direction at once, so that step is not held.)
+                constexpr Standard_Real kStepHold = 0.25;
+                const bool aBackTowardsStart = myHasAngularStep
+                    && ((myAngularStep >= 1.0 && aStep == myAngularStep - 1.0
+                            && steps > myAngularStep - kStepHold)
+                        || (myAngularStep <= -2.0 && aStep == myAngularStep + 1.0
+                            && steps < myAngularStep + 1.0 + kStepHold));
+                if (aBackTowardsStart) {
+                    aStep = myAngularStep;
+                }
+                myAngularStep = aStep;
+                myHasAngularStep = Standard_True;
+                anAngle = aStep * radians_step;
+            } else {
+                myHasAngularStep = Standard_False;
             }
             
 #ifdef DEBUG
@@ -1289,6 +1313,7 @@ Standard_Boolean Core3DManipulator::ProcessDragging (const Handle(AIS_Interactiv
 
 void Core3DManipulator::UpdateCachedShapes() {
 	mySourceShapes.clear();
+	myAxisScaleMaps.clear();
 	
 	Handle(Core3DManipulatorObjectSequence) anObjects = Objects();
 	Core3DManipulatorObjectSequence::Iterator anObjIter (*anObjects);
@@ -1414,6 +1439,8 @@ void Core3DManipulator::NonUniformScale (const Standard_Real scaleFactor, const 
                     theCtx->Redisplay(presentation, Standard_False);
                 }
             }
+            // M14-1: the source shapes are shown again, so no size change is pending.
+            myAxisScaleMaps.clear();
             myOldScaleFactor = 1.0;
             myOldIndexScale = myCurrentIndex;
             return;
@@ -1497,6 +1524,15 @@ void Core3DManipulator::NonUniformScale (const Standard_Real scaleFactor, const 
 				Handle(AIS_Shape) newShape = Handle(AIS_Shape)::DownCast(anObjIter.ChangeValue());
 				newShape->SetShape(tran.Shape());
 				theCtx->Redisplay(anObjIter.Value(), Standard_False);
+				// M14-1: the shape now shown is exactly `t` applied to the cached source shape
+				// (location removed, same coordinates). The commit hands this to the shared
+				// resize route so a colour put on one face follows that face, as By numbers
+				// does. Without a cached source `t` is only a step from the last preview: no map.
+				if (useCachedShape && mySourceShapes.find(anObjIter.Value()) != mySourceShapes.end()) {
+					myAxisScaleMaps[anObjIter.Value()] = t;
+				} else {
+					myAxisScaleMaps.erase(anObjIter.Value());
+				}
 //				std::cout << "replaced scaled shape with " << scaleFactor << std::endl;
 			}
 		}

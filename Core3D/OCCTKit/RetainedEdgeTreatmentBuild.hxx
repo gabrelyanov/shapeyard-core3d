@@ -9,6 +9,8 @@
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
+#include <ChFi3d.hxx>
+#include <ChFiDS_TypeOfConcavity.hxx>
 #include <BRepGProp.hxx>
 #include <BRepLProp_SLProps.hxx>
 #include <BinTools.hxx>
@@ -36,9 +38,9 @@
 #include <ostream>
 #include <streambuf>
 #include <utility>
-#if DEBUG
 #include <BRepBndLib.hxx>
 #include <Bnd_Box.hxx>
+#if DEBUG
 #include <mutex>
 #endif
 
@@ -731,6 +733,57 @@ inline bool BeginWorkingStages(const TopoDS_Shape& base,
     return true;
 }
 
+// CTO 1 Dec 10:20 (3): a Bevel whose edges are ALL inside corners fills those
+// corners, so it ADDS material and the removal check below refuses it. Such a
+// Bevel may pass only when every edge the kernel treated (the picked edges and
+// any smooth chain it took with them) is concave between its two faces, the
+// result is a valid solid inside the old bounding box, and the added volume is
+// positive and below the old volume times this one cap. A pick that mixes
+// inside and outside corners stays refused as before (NonRemoving).
+// Only reached after the removal check failed: every other Bevel is unchanged.
+constexpr double kInsideCornerFillCap = 0.02;
+enum class InsideCorners : std::uint8_t { None, All, Mixed, Budget };
+inline InsideCorners ClassifyInsideCorners(const TopoDS_Shape& current,
+    const std::vector<TopoDS_Edge>& treated, ReplayBudget& budget,
+    const std::atomic_bool& stop) noexcept {
+    try {
+        if (treated.empty()) return InsideCorners::None;
+        if (tb::ChargeTraversal(current, budget, stop, tb::Site::C16KernelBuild)
+                != tb::WalkStatus::Completed) return InsideCorners::Budget;
+        TopTools_IndexedDataMapOfShapeListOfShape owners;
+        TopExp::MapShapesAndAncestors(current, TopAbs_EDGE, TopAbs_FACE, owners);
+        std::size_t concave = 0;
+        for (const auto& edge : treated) {
+            if (!budget.visit(1, tb::Site::C16KernelBuild)) return InsideCorners::Budget;
+            if (!owners.Contains(edge)) return InsideCorners::None;
+            TopTools_IndexedMapOfShape faces;
+            for (TopTools_ListIteratorOfListOfShape it(owners.FindFromKey(edge));
+                 it.More(); it.Next()) faces.Add(it.Value());
+            if (faces.Extent() != 2) return InsideCorners::None;
+            if (ChFi3d::DefineConnectType(edge, TopoDS::Face(faces(1)),
+                    TopoDS::Face(faces(2)), 1e-6, Standard_False) == ChFiDS_Concave) ++concave;
+        }
+        return concave == treated.size() ? InsideCorners::All
+            : concave > 0 ? InsideCorners::Mixed : InsideCorners::None;
+    } catch (...) { return InsideCorners::None; }
+}
+inline bool InsideBox(const TopoDS_Shape& before, const TopoDS_Shape& after) noexcept {
+    try {
+        Bnd_Box a, b;
+        BRepBndLib::AddOptimal(before, a, Standard_False, Standard_False);
+        BRepBndLib::AddOptimal(after, b, Standard_False, Standard_False);
+        if (a.IsVoid() || b.IsVoid() || a.IsOpen() || b.IsOpen()) return false;
+        double aa[6], bb[6];
+        a.Get(aa[0], aa[1], aa[2], aa[3], aa[4], aa[5]);
+        b.Get(bb[0], bb[1], bb[2], bb[3], bb[4], bb[5]);
+        const double tol = 1e-6 * std::sqrt(a.SquareExtent());
+        for (unsigned i = 0; i < 3; ++i)
+            if (!std::isfinite(bb[i]) || !std::isfinite(bb[i + 3])
+                || bb[i] < aa[i] - tol || bb[i + 3] > aa[i + 3] + tol) return false;
+        return true;
+    } catch (...) { return false; }
+}
+
 inline bool BuildWorkingStage(const Definition& definition, const Step& step,
     WorkingStageSequence& sequence, StepProof& proof, ReplayBudget& budget,
     Refusal& refusal, const std::atomic_bool& stop,
@@ -833,6 +886,7 @@ inline bool BuildWorkingStage(const Definition& definition, const Step& step,
     GProp_GProps before;
     BRepGProp::VolumeProperties(current, before);
     TopoDS_Shape candidate;
+    std::vector<TopoDS_Edge> treated;
     double localAmount = 0;
     if (sequence.frame.preservePhysicalMillimetres(step.amountMM, localAmount)
             != wf::Status::Ready) {
@@ -851,6 +905,8 @@ inline bool BuildWorkingStage(const Definition& definition, const Step& step,
         if (stop.load()) { refusal = Refusal::Cancelled; return false; }
         if (!build.IsDone()) { refusal = Refusal::BuildFailed; return false; }
         candidate = build.Shape();
+        for (int c = 1; c <= build.NbContours(); ++c)
+            for (int e = 1; e <= build.NbEdges(c); ++e) treated.push_back(build.Edge(c, e));
     } else {
         BRepFilletAPI_MakeFillet build(current);
         for (const auto& edge : edges) {
@@ -867,6 +923,8 @@ inline bool BuildWorkingStage(const Definition& definition, const Step& step,
             return false;
         }
         candidate = build.Shape();
+        for (int c = 1; c <= build.NbContours(); ++c)
+            for (int e = 1; e <= build.NbEdges(c); ++e) treated.push_back(build.Edge(c, e));
     }
 #if DEBUG
     const int rawKernelRootType = candidate.IsNull() ? -1 : int(candidate.ShapeType());
@@ -919,7 +977,22 @@ inline bool BuildWorkingStage(const Definition& definition, const Step& step,
         sequence.frame.usedTransform());
 #endif
     if (!candidateValid || !std::isfinite(removedMM3) || removedMM3 <= 1e-5) {
-        refusal = Refusal::NonRemoving; return false;
+        // Inside corners only (CTO 1 Dec 10:20 (3)): the Bevel fills them.
+        const double addedMM3 = -removedMM3;
+        const auto corners = candidateValid && std::isfinite(addedMM3) && addedMM3 > 1e-5
+            ? ClassifyInsideCorners(current, treated, budget, stop) : InsideCorners::None;
+        if (corners == InsideCorners::Budget) {
+            refusal = stop.load() ? Refusal::Cancelled : Refusal::Budget; return false;
+        }
+        const bool fills = corners == InsideCorners::All
+            && std::isfinite(before.Mass()) && before.Mass() > 0
+            && addedMM3 < before.Mass() * kInsideCornerFillCap
+            && InsideBox(current, candidate);
+#if DEBUG
+        std::fprintf(stderr, "INSIDE_CORNER_FILL treated=%zu corners=%d added=%.6g cap=%.6g fills=%d\n",
+            treated.size(), int(corners), addedMM3, before.Mass() * kInsideCornerFillCap, int(fills));
+#endif
+        if (!fills) { refusal = Refusal::NonRemoving; return false; }
     }
     proof.feature = step.feature;
     proof.inputVolumeMM3 = before.Mass();
@@ -1036,6 +1109,11 @@ struct SourceRebindRoles {
     // The measured old-stage roles let phase two prove a unique one-to-one
     // raw-target correspondence without a midpoint or first-match oracle.
     std::vector<std::pair<UUID, std::vector<SelectorUseRole>>> rawSteps;
+    // M11-1 4c (CTO 30 Nov 08:13): parallel to rawSteps; for an Enclosure
+    // step, every edge measured on the old pre-step stage (bevelled or not),
+    // so a Case edit can prove its nearest-edge match is mutual for the whole
+    // class of edges sharing the anchor's role. Empty for other families.
+    std::vector<std::vector<SelectorUseRole>> rawStepsOldEdges;
 };
 struct SourceRebindResult {
     Definition definition{};
@@ -1090,6 +1168,9 @@ inline bool TransformSourceRebindRoles(const SourceRebindRoles& source,
                 if (!transformRole(role)) return false;
         for (auto& step : transformed.rawSteps)
             for (SelectorUseRole& role : step.second)
+                if (!transformRole(role)) return false;
+        for (auto& step : transformed.rawStepsOldEdges)
+            for (SelectorUseRole& role : step)
                 if (!transformRole(role)) return false;
         destination = std::move(transformed);
         return true;
@@ -1295,6 +1376,124 @@ inline bool RebindRawStep(const TopoDS_Shape& stage,
                 }
             }
             if (found < 0) { refusal = Refusal::AnchorMissing; return false; }
+            consumed.insert(found);
+            Anchor& anchor = step.anchors[anchorIndex];
+            const SelectorUseRole& role = measured[std::size_t(found)];
+            anchor.curve = role.curve;
+            anchor.pointMM = role.pointMM;
+            anchor.tangent = role.tangent;
+            anchor.normalA = role.normalA;
+            anchor.normalB = role.normalB;
+            anchor.circleRadiusMM = role.circleRadiusMM;
+        }
+        refusal = Refusal::None;
+        return true;
+    } catch (...) { refusal = Refusal::BuildFailed; return false; }
+}
+
+// Round 17 model 11, M11-1: a raw-anchor step of an edited Case (Enclosure
+// source). A Case edit can change its corner radius, so a corner arc's radius
+// and every edge's position move; the role that survives is the curve kind,
+// the directed tangent and the ordered outward normals of its two faces. Where
+// several new edges share that role (the inner top arc and the inner floor arc
+// of one corner), the one nearest the old witness wins, and two equally near
+// refuse. Each new edge is taken once.
+// 4c (CTO 30 Nov 08:13): "nearest" alone can depend on the new sizes (the
+// inner rim edge and the inner floor edge share their role). A match is kept
+// only when it is mutual for the whole class of the role: the chosen new edge
+// is nearer to this old edge than to any other old edge of that role (bevelled
+// or not, from oldEdges), and no other old edge of that role has the chosen new
+// edge as its own nearest. Otherwise the edit refuses (AnchorAmbiguous).
+inline bool RebindRawStepNearest(const TopoDS_Shape& stage,
+    const std::vector<SelectorUseRole>& oldRoles,
+    const std::vector<SelectorUseRole>& oldEdges, ReplayBudget& budget,
+    Step& step, Refusal& refusal) noexcept {
+    try {
+        if (oldRoles.size() != step.anchors.size()
+            || (!oldRoles.empty() && oldEdges.empty())) {
+            refusal = Refusal::ReplayMismatch; return false;
+        }
+        auto sameRole = [](const SelectorUseRole& a, const SelectorUseRole& b) {
+            return a.curve == b.curve && SameDirection(a.tangent, b.tangent)
+                && SameDirection(a.normalA, b.normalA)
+                && SameDirection(a.normalB, b.normalB);
+        };
+        auto apart = [](const SelectorUseRole& a, const SelectorUseRole& b) {
+            const double dx = a.pointMM[0] - b.pointMM[0],
+                dy = a.pointMM[1] - b.pointMM[1], dz = a.pointMM[2] - b.pointMM[2];
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+        std::vector<SelectorUseRole> measured;
+        if (!MeasureStageRawEdgeWitnesses(stage, 0.001, budget,
+                tb::Site::C18SourceRebindNew, measured)) {
+            refusal = budget.exhausted ? Refusal::Budget : Refusal::UnsupportedEdge;
+            return false;
+        }
+        std::set<int> consumed;
+        for (std::size_t anchorIndex = 0; anchorIndex < step.anchors.size();
+            ++anchorIndex) {
+            const SelectorUseRole& oldRole = oldRoles[anchorIndex];
+            if (oldRole.anchorKey != step.anchors[anchorIndex].key) {
+                refusal = Refusal::ReplayMismatch; return false;
+            }
+            int found = -1;
+            double best = 0, second = -1;
+            for (std::size_t useIndex = 0; useIndex < measured.size(); ++useIndex) {
+                if (!budget.visit(1, tb::Site::C18SourceRebindNew)) {
+                    refusal = Refusal::Budget; return false;
+                }
+                if (consumed.count(int(useIndex))) continue;
+                const SelectorUseRole& candidate = measured[useIndex];
+                if (candidate.curve != oldRole.curve
+                    || !SameDirection(candidate.tangent, oldRole.tangent)
+                    || !SameDirection(candidate.normalA, oldRole.normalA)
+                    || !SameDirection(candidate.normalB, oldRole.normalB)) continue;
+                const double dx = candidate.pointMM[0] - oldRole.pointMM[0],
+                    dy = candidate.pointMM[1] - oldRole.pointMM[1],
+                    dz = candidate.pointMM[2] - oldRole.pointMM[2];
+                const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (!std::isfinite(distance)) { refusal = Refusal::ReplayMismatch; return false; }
+                if (found < 0 || distance < best) {
+                    if (found >= 0) second = best;
+                    found = int(useIndex); best = distance;
+                } else if (second < 0 || distance < second) {
+                    second = distance;
+                }
+            }
+            if (found < 0) { refusal = Refusal::AnchorMissing; return false; }
+            if (second >= 0 && second - best <= 1e-6) {
+                refusal = Refusal::AnchorAmbiguous; return false;
+            }
+            // 4c: mutual for the whole class of this role.
+            const SelectorUseRole& chosen = measured[std::size_t(found)];
+            bool ownSeen = false;
+            for (const SelectorUseRole& other : oldEdges) {
+                if (!budget.visit(1, tb::Site::C18SourceRebindNew)) {
+                    refusal = Refusal::Budget; return false;
+                }
+                if (!sameRole(other, oldRole)) continue;
+                if (!ownSeen && SameWitnessPoint(other.pointMM, oldRole.pointMM)) {
+                    ownSeen = true; continue;
+                }
+                const double toChosen = apart(other, chosen);
+                if (!std::isfinite(toChosen) || toChosen <= best + 1e-6) {
+                    refusal = Refusal::AnchorAmbiguous; return false;
+                }
+                // The other old edge's own nearest new edge of the role.
+                double otherBest = -1;
+                for (const SelectorUseRole& candidate : measured) {
+                    if (!budget.visit(1, tb::Site::C18SourceRebindNew)) {
+                        refusal = Refusal::Budget; return false;
+                    }
+                    if (!sameRole(candidate, oldRole)) continue;
+                    const double d = apart(other, candidate);
+                    if (otherBest < 0 || d < otherBest) otherBest = d;
+                }
+                if (otherBest >= 0 && toChosen - otherBest <= 1e-6) {
+                    refusal = Refusal::AnchorAmbiguous; return false;
+                }
+            }
+            if (!ownSeen) { refusal = Refusal::ReplayMismatch; return false; }
             consumed.insert(found);
             Anchor& anchor = step.anchors[anchorIndex];
             const SelectorUseRole& role = measured[std::size_t(found)];
@@ -1552,7 +1751,9 @@ inline bool CaptureSourceRebindRolesImpl(const TopoDS_Shape& oldStage,
                     ordered.push_back(role);
                 }
                 pending.selectorSteps.push_back({step.feature, std::move(ordered)});
-            } else if (original.base.family == SourceFamily::Profile) {
+            } else if (original.base.family == SourceFamily::Profile
+                || original.base.family == SourceFamily::Enclosure) {
+                // M11-1: an Enclosure raw step is captured the same way.
                 // CLOUD-8242: a raw-anchor step of an admitted Profile source
                 // captures complete measured roles on the actual old pre-step
                 // stage, and every stored anchor must be reproduced by exactly
@@ -1587,6 +1788,9 @@ inline bool CaptureSourceRebindRolesImpl(const TopoDS_Shape& oldStage,
                     ordered.push_back(role);
                 }
                 pending.rawSteps.push_back({step.feature, std::move(ordered)});
+                pending.rawStepsOldEdges.push_back(
+                    original.base.family == SourceFamily::Enclosure
+                        ? measured : std::vector<SelectorUseRole>{});
             }
             StepProof proof;
             if (!detail::BuildWorkingStage(original, step, sequence, proof,
@@ -1822,9 +2026,12 @@ inline bool ApplySourceRebindImpl(const SourceRebindRoles& roles,
                 }
                 step.selector = std::move(receipt);
                 }
-            } else if (rebound.base.family == SourceFamily::Profile) {
+            } else if (rebound.base.family == SourceFamily::Profile
+                || rebound.base.family == SourceFamily::Enclosure) {
                 // Rebind a Profile raw-anchor step through the same unique
                 // role correspondence on its actual working pre-step stage.
+                // M11-1: an Enclosure step takes the nearest edge of the same
+                // role (a Case edit can change the corner radius).
                 if (rawIndex >= roles.rawSteps.size()
                     || roles.rawSteps[rawIndex].first != step.feature
                     || roles.rawSteps[rawIndex].second.size() != step.anchors.size()) {
@@ -1832,7 +2039,14 @@ inline bool ApplySourceRebindImpl(const SourceRebindRoles& roles,
                 }
                 const auto& oldRoles = roles.rawSteps[rawIndex].second;
                 ++rawIndex;
-                if (!detail::RebindRawStep(current, oldRoles, budget, step,
+                if (rebound.base.family == SourceFamily::Enclosure) {
+                    if (rawIndex - 1 >= roles.rawStepsOldEdges.size()) {
+                        refusal = Refusal::ReplayMismatch; return false;
+                    }
+                    if (!detail::RebindRawStepNearest(current, oldRoles,
+                            roles.rawStepsOldEdges[rawIndex - 1], budget, step,
+                            refusal)) return false;
+                } else if (!detail::RebindRawStep(current, oldRoles, budget, step,
                         refusal, requireSameWitnessPoint)) return false;
             }
             StepProof proof;

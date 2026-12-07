@@ -103,7 +103,27 @@ namespace core3d {
 		// Synchronous v1 admission is intentionally far below the absolute
 		// hostile-input requirements (8192/256). This keeps a local feature on
 		// the UI thread bounded while worker/generation-token support is built.
-		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 1024;
+		//! Unique subshapes of the source, the working copy and the result.
+		//! The largest measured need (fix list A2, 29 Nov, run
+		//! push-pull-20261129-180947-91432) is 455: a 100 x 60 x 30 mm Case,
+		//! all edges rounded 0.8 mm, two 50 x 62 x 0.8 mm slots cut. 1,024 is
+		//! about twice that and was this cap's value until M12-3 (1 Dec): the
+		//! joined hollow square bottle (shelled, flat and round Bevel, shoulder
+		//! and neck joined, bore cut) needs 1,264; 2,560 is about twice that.
+		constexpr Standard_Size kMaximumExtrusionSourceSubshapes = 2560;
+		//! Push-pull's own admission budget, counted by occurrence (each edge
+		//! once per face, each vertex once per edge) like Shell's 1,024, which
+		//! it borrowed until fix list A2 (29 Nov): a 50 mm cube with a 3 mm
+		//! bevel, eight 4 x 3 x 20 mm pockets and one 0.3 mm rounded lip needs
+		//! 1,038 (1,006 before the round), the slotted rounded Case above
+		//! 1,037, so every face of them was refused ("Tap one flat face of a
+		//! solid"). 2,048 is about twice the larger need: the offer check runs
+		//! a full validity check on the main thread at every tool-list
+		//! refresh, so the cap stays near what real parts need (CTO 29 Nov
+		//! 16:50). Shell keeps its own cap. M12-3 (1 Dec): the joined hollow
+		//! square bottle needs 3,546 (every face refused); 8,192 is about twice
+		//! that, and opening its front costs 22 ms (Debug, iPad simulator).
+		constexpr Standard_Size kMaximumExtrusionSourceOccurrences = 8192;
 		constexpr Standard_Size kMaximumExtrusionProfileEdges = 64;
 		constexpr Standard_Real kMaximumExtrusionDistance = 100.0;
 		constexpr std::size_t kMaximumExtrusionWorkingShapeBytes =
@@ -1197,7 +1217,9 @@ namespace core3d {
 						// A cycle: settle the flipping plane frames once, start over.
 						if (!settled) {
 							settled = Standard_True;
-							if (SettlePlaneFramesForFile(shape) == 0) {
+							// Planes and (M12-3) circle and ellipse frames.
+							if (SettlePlaneFramesForFile(shape)
+									+ plane_frames::SettleConicFramesForFile(shape) == 0) {
 								std::ostringstream again;
 								BinTools::Write(shape, again);
 								if (!again.good()) { why = 3002; return Standard_False; }
@@ -1658,7 +1680,7 @@ namespace core3d {
 				myDoc,
 				aPresentation,
 				aFace,
-				ShellOperationController::kMaximumSourceTopologyNodes,
+				kMaximumExtrusionSourceOccurrences,
 				ShellOperationController::
 					kMaximumStyledSubshapeLabels,
 				theProof, Standard_True, Standard_True, Standard_True);
@@ -1759,8 +1781,11 @@ namespace core3d {
 					aSourceSubshapeCount,
 					aProfileEdgeCount);
 			}
+			// Shell is judged against its own, smaller cap, exactly as before A2.
 			if (_shellController != nullptr
-				&& !_shellController->hasActiveOperation()) {
+				&& !_shellController->hasActiveOperation()
+				&& aProof.topologyNodeCount
+					<= ShellOperationController::kMaximumSourceTopologyNodes) {
 				ShellSourceSelection aSelection;
 				aSelection.proof = aProof;
 				aSelection.selectionMode =
@@ -1832,7 +1857,7 @@ namespace core3d {
                 || faces.size() != 1) return Standard_False;
             FaceOperationSourceProof captured;
             if (!TryPrepareFaceOperationSource(myContext, myDoc, presentation, faces.front(),
-                    ShellOperationController::kMaximumSourceTopologyNodes,
+                    kMaximumExtrusionSourceOccurrences,
                     ShellOperationController::kMaximumStyledSubshapeLabels,
                     captured, Standard_True, Standard_True, Standard_True)) return Standard_False;
             TDF_Label admitted;
@@ -2033,8 +2058,7 @@ namespace core3d {
 					ShellOperationController::
 						kMaximumStyledSubshapeLabels, Standard_True, Standard_True)
 				|| theProof.topologyNodeCount
-					> ShellOperationController::
-						kMaximumSourceTopologyNodes) {
+					> kMaximumExtrusionSourceOccurrences) {
 				return Standard_False;
 			}
 			Standard_Size aProfileEdgeCount = 0;
@@ -2612,6 +2636,15 @@ namespace core3d {
 	}
 
 	Standard_Boolean ShapeInteractor::applyExtrusion() noexcept {
+		// Debug readout only: which step refused (lastApplyFailureStage). 0 = applied.
+		Standard_Integer applyStage = 0;
+#ifdef DEBUG
+		const auto noteStage = [this, &applyStage]() noexcept {
+			_lastExtrusionApplyFailureStage = applyStage;
+		};
+#else
+		const auto noteStage = []() noexcept {};
+#endif
 		const Standard_Size resultSubshapeCount =
 			_extrusion.candidateSubshapeCount;
 		const Standard_Size resultSolidCount =
@@ -2678,10 +2711,12 @@ namespace core3d {
 			if (_extrusion.commitOutcomeUnknown
 				&& (state == ExtrusionDocumentState::Unavailable
 					|| state == ExtrusionDocumentState::OtherClosedShape)) {
+				applyStage = 14; noteStage();
 				return Standard_False;
 			}
 			if (!canApplyExtrusion()
 				|| state != ExtrusionDocumentState::OpenCommand) {
+				applyStage = canApplyExtrusion() ? 12 : 11; noteStage();
 				(void)discardExtrusionPreview(Standard_True);
 				return Standard_False;
 			}
@@ -2697,12 +2732,20 @@ namespace core3d {
 				std::vector<TDF_Label> faceLabels;
 				std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>
 					colouredFaces;
-				if (!myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label)
+				applyStage = 2;
+				// M15-1 (CTO 1 Dec): a bevelled Case's kept-Bevel record is dropped in
+				// this same command; it only rebuilds the shape it made.
+				const Standard_Boolean prepared =
+					myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label)
+					&& myDoc->DropKeptEdgeTreatmentForFaceEdit(_extrusion.label);
+				if (prepared) applyStage = 3;
+				if (!prepared
 					|| !myDoc->CaptureFaceColours(
 						_extrusion.label, 1.0, faceLabels, colouredFaces)) {
 					throw Standard_Failure(
 						"Unable to read the face colours before extrusion");
 				}
+				applyStage = 8;
 				gp_Pln pickedPlane;
 				const TopoDS_Face& picked = _extrusion.selectedFace;
 				if (_extrusion.splitReferenceEdge < 0 && !colouredFaces.empty()
@@ -2732,7 +2775,11 @@ namespace core3d {
 					colouredFaces.insert(
 						colouredFaces.end(), grown.begin(), grown.end());
 				}
-				if (!myDoc->ReplaceShape(_extrusion.label, candidate)
+				applyStage = 4;
+				const Standard_Boolean replaced =
+					myDoc->ReplaceShape(_extrusion.label, candidate);
+				if (replaced) applyStage = 5;
+				if (!replaced
 					|| !myDoc->CarryFaceColours(_extrusion.label,
 						candidateShape, faceLabels, colouredFaces,
 						Standard_True)) {
@@ -2741,6 +2788,7 @@ namespace core3d {
 				}
 				// Lamp S6-F3 (20 Nov): an unnamed Case is shown as "Case 1" only while it holds its
 				// Case record, which this edit replaces; the shown name is stored in the same step.
+				applyStage = 6;
 				if (!_extrusion.keptName.IsEmpty()) {
 					OcctObjectNameState named;
 					if (!myDoc->CaptureObjectNameStateForLabel(_extrusion.label, named)) {
@@ -2753,11 +2801,13 @@ namespace core3d {
 						throw Standard_Failure("Unable to keep the part's name");
 					}
 				}
+				applyStage = 7;
 				if (myDoc->GeometryRepresentationForLabel(_extrusion.label)
 					!= OcctGeometryRepresentation::BRep) {
 					throw Standard_Failure(
 						"Extrusion result is not persisted as BRep");
 				}
+				applyStage = 9;
 				Standard_Boolean commitReported =
 					document->CommitCommand();
 #ifdef DEBUG
@@ -2792,14 +2842,17 @@ namespace core3d {
 			if (state == ExtrusionDocumentState::CandidateShape
 				&& myDoc->GeometryRepresentationForLabel(
 					_extrusion.label) == OcctGeometryRepresentation::BRep) {
+				applyStage = 0; noteStage();
 				finishCommitted();
 				return Standard_True;
 			}
 			if (state == ExtrusionDocumentState::OpenCommand
 				|| state == ExtrusionDocumentState::OriginalShape) {
+				noteStage();
 				(void)discardExtrusionPreview(Standard_True);
 				return Standard_False;
 			}
+			applyStage = 10; noteStage();
 			// Unknown state must not be visually rewritten as the old shape or
 			// committed a second time while closed. Keep Apply enabled solely as
 			// a retryable state-inspection action.
@@ -2807,6 +2860,7 @@ namespace core3d {
 			_extrusion.commitOutcomeUnknown = Standard_True;
 			return Standard_False;
 		} catch (...) {
+			applyStage = 100 + applyStage; noteStage();
 			(void)discardExtrusionPreview(Standard_True);
 			return Standard_False;
 		}
@@ -2953,7 +3007,7 @@ namespace core3d {
 			myDoc,
 			presentation,
 			face,
-			ShellOperationController::kMaximumSourceTopologyNodes,
+			kMaximumExtrusionSourceOccurrences,
 			ShellOperationController::kMaximumStyledSubshapeLabels,
 			proof, Standard_True, Standard_True, Standard_True)
 			&& beginExtrusionSelectionImpl(proof);
@@ -2984,6 +3038,7 @@ namespace core3d {
 				? _extrusion.candidateSolidCount
 				: _lastExtrusionResultSolidCount;
 			state.lastFailureStage = _lastExtrusionFailureStage;
+			state.lastApplyFailureStage = _lastExtrusionApplyFailureStage;
 			state.lastFeatureStatus = _lastExtrusionFeatureStatus;
 			state.lastCandidateShapeType =
 				_lastExtrusionCandidateShapeType;
@@ -3188,6 +3243,19 @@ namespace core3d {
 				theSelection.retainedCapture.reset();
 				return Standard_True;
 			}
+			// Spin Bevel (CTO 1 Dec 07:00): a part made with Spin is bevelled as the
+			// solid it is; its Spin record stays, not current after the Apply. Also
+			// when that record is already not current (a second Bevel, or after a
+			// stretch; CTO 1 Dec 10:50).
+			Standard_Boolean aSpinCurrent = Standard_False;
+			if ((aCoverage == OcctRetainedRecipeCoverage::CurrentProfile
+					|| aCoverage
+						== OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)
+				&& myDoc->IsSpunProfileForPlainBevel(
+					theSelection.documentLabel, aSpinCurrent)) {
+				theSelection.retainedCapture.reset();
+				return Standard_True;
+			}
 			if ((aCoverage != OcctRetainedRecipeCoverage::CurrentProfile
 					&& aCoverage
 						!= OcctRetainedRecipeCoverage::PresentOutsideP4Coverage)
@@ -3209,10 +3277,18 @@ namespace core3d {
 
 	Standard_Boolean ShapeInteractor::tryCaptureBevelSelection(
 		std::vector<BevelSourceSelection>& theSelection,
-		Standard_Boolean* theOverEdgeLimit) const noexcept {
+		Standard_Boolean* theOverEdgeLimit,
+		Standard_Boolean* theTooDetailed,
+		Standard_Boolean* theAllRound) const noexcept {
 		theSelection.clear();
 		if (theOverEdgeLimit != nullptr) {
 			*theOverEdgeLimit = Standard_False;
+		}
+		if (theTooDetailed != nullptr) {
+			*theTooDetailed = Standard_False;
+		}
+		if (theAllRound != nullptr) {
+			*theAllRound = Standard_False;
 		}
 		if (myContext.IsNull() || myDoc.IsNull()
 			|| _bevelController == nullptr
@@ -3241,7 +3317,10 @@ namespace core3d {
 
 		struct CapturedSource {
 			Handle(AIS_Shape) presentation;
+			// The solid Bevel works on, and the shape the part shows (a
+			// compound around that solid for a Ramp).
 			TopoDS_Shape shape;
+			TopoDS_Shape presentedShape;
 			BevelSourceSelection selection;
 			TopTools_IndexedMapOfShape edges;
 			TopTools_IndexedMapOfShape faces;
@@ -3307,7 +3386,19 @@ namespace core3d {
 						>= BevelOperationController::kMaxSourceBodies) {
 						return Standard_False;
 					}
-					const TopoDS_Shape aShape = aPresentation->Shape();
+					// R9-C3 Ramp (CTO 23 Nov 00:55): a part stored as a compound around
+					// its one solid (a Ramp, an App Store 5.34.1 Union) is bevelled on
+					// that solid, as the controller does (BevelOperationController).
+					const TopoDS_Shape aPresentedShape = aPresentation->Shape();
+					TopoDS_Shape aShape = aPresentedShape;
+					while (!aShape.IsNull() && aShape.ShapeType() == TopAbs_COMPOUND) {
+						TopoDS_Iterator anOnly(aShape);
+						if (!anOnly.More()) break;
+						const TopoDS_Shape aChild = anOnly.Value();
+						anOnly.Next();
+						if (anOnly.More()) break;
+						aShape = aChild;
+					}
 					const TDF_Label aLabel = myDoc->ShapeLabel(aPresentation);
 					const TopoDS_Shape aStoredShape =
 						XCAFDoc_ShapeTool::GetShape(aLabel);
@@ -3318,19 +3409,52 @@ namespace core3d {
 						|| !IsBRepModelingLabel(myDoc, aLabel, Standard_True)
 						|| !myDoc->IsPresentationEditable(aPresentation)
 						|| aStoredShape.IsNull()
-						|| !aStoredShape.IsEqual(aShape)
-						|| !ConsumeBevelSourceTopologyBudget(
+						|| !aStoredShape.IsEqual(aPresentedShape)) {
+						return Standard_False;
+					}
+					if (!ConsumeBevelSourceTopologyBudget(
 							aShape,
 							aPerSourceTopologyLimit,
 							anAggregateTopologyLimit,
 							anAggregateTopologyCount,
 							aSourceTopologyCount)) {
+						// CTO 23 Nov 00:55 (3b): a solid part past Bevel's piece budget
+						// keeps Bevel offered, dimmed with the same reason as the
+						// edge limit.
+#ifdef DEBUG
+						{
+							Standard_Size aFull = 0, aFaces = 0, anEdges = 0;
+							std::vector<TopoDS_Shape> aPending{aShape};
+							while (!aPending.empty() && aFull < 1'000'000) {
+								const TopoDS_Shape aCurrent = aPending.back();
+								aPending.pop_back();
+								++aFull;
+								if (aCurrent.ShapeType() == TopAbs_FACE) ++aFaces;
+								if (aCurrent.ShapeType() == TopAbs_EDGE) ++anEdges;
+								for (TopoDS_Iterator aChild(aCurrent, Standard_True, Standard_True);
+									 aChild.More(); aChild.Next()) {
+									aPending.push_back(aChild.Value());
+								}
+							}
+							fprintf(stderr, "BEVEL_BUDGET too detailed: pieces=%zu (per part %zu, all %zu) faces=%zu edgeUses=%zu\n",
+								static_cast<size_t>(aFull), static_cast<size_t>(aPerSourceTopologyLimit),
+								static_cast<size_t>(anAggregateTopologyLimit), static_cast<size_t>(aFaces),
+								static_cast<size_t>(anEdges));
+						}
+#endif
+						if (theOverEdgeLimit != nullptr) {
+							*theOverEdgeLimit = Standard_True;
+						}
+						if (theTooDetailed != nullptr) {
+							*theTooDetailed = Standard_True;
+						}
 						return Standard_False;
 					}
 
 					auto aCaptured = std::make_unique<CapturedSource>();
 					aCaptured->presentation = aPresentation;
 					aCaptured->shape = aShape;
+					aCaptured->presentedShape = aPresentedShape;
 					aCaptured->selection.original = aPresentation;
 					aCaptured->selection.documentLabel = aLabel;
 					aCaptured->selection.selectionMode =
@@ -3353,8 +3477,7 @@ namespace core3d {
 				const TopoDS_Shape anOwnedShape = aBRepOwner->Shape();
 				TopoDS_Shape aCanonicalSelectedShape;
 				if (_topAbsSelMode == TopAbs_SHAPE) {
-					if (anOwnedShape.ShapeType() != TopAbs_SOLID
-						|| !anOwnedShape.IsEqual(aSource->shape)) {
+					if (!anOwnedShape.IsEqual(aSource->presentedShape)) {
 						return Standard_False;
 					}
 					aCanonicalSelectedShape = aSource->shape;
@@ -3399,6 +3522,7 @@ namespace core3d {
 				aSource->selectedTopology.Add(aCanonicalSelectedShape);
 
 				Standard_Size anOwnerEligibleEdgeCount = 0;
+				Standard_Size anOwnerSmoothEdgeCount = 0;
 				const auto captureEdge = [&](const TopoDS_Edge& anEdge) {
 					const Standard_Integer anIndex =
 						anEdge.IsNull() ? 0 : aSource->edges.FindIndex(anEdge);
@@ -3424,6 +3548,18 @@ namespace core3d {
 							aSource->facesOfEdgeMapped = true;
 						}
 						if (IsSmoothBevelEdge(aSource->facesOfEdge, aCanonicalEdge)) {
+							// A round made by Bevel meets another face; a seam that closes one
+							// face on itself (a sphere, a cylinder's side) is not a round.
+							const Standard_Integer aFacesIndex =
+								aSource->facesOfEdge.FindIndex(aCanonicalEdge);
+							if (aFacesIndex > 0) {
+								const TopTools_ListOfShape& aFaces =
+									aSource->facesOfEdge.FindFromIndex(aFacesIndex);
+								if (aFaces.Extent() == 2
+									&& !aFaces.First().IsSame(aFaces.Last())) {
+									++anOwnerSmoothEdgeCount;
+								}
+							}
 							return Standard_True;
 						}
 					}
@@ -3457,13 +3593,32 @@ namespace core3d {
 						 anEdge.More(); anEdge.Next()) {
 						if (++anEdgeOccurrenceCount
 								> BevelOperationController::
-									kMaxSourceTopologyNodes
-							|| !captureEdge(TopoDS::Edge(anEdge.Current()))) {
+									kMaxSourceTopologyNodes) {
+							if (theOverEdgeLimit != nullptr) {
+								*theOverEdgeLimit = Standard_True;
+							}
+							if (theTooDetailed != nullptr) {
+								*theTooDetailed = Standard_True;
+							}
+							return Standard_False;
+						}
+						if (!captureEdge(TopoDS::Edge(anEdge.Current()))) {
 							return Standard_False;
 						}
 					}
 				}
 				if (anOwnerEligibleEdgeCount == 0) {
+					// Round 10 R10P-S1: every edge is already round (a cube after one round
+					// Bevel). Bevel stays in the column, dimmed with its reason, instead of
+					// leaving it.
+					if (anOwnerSmoothEdgeCount > 0 && _topAbsSelMode != TopAbs_EDGE) {
+						if (theOverEdgeLimit != nullptr) {
+							*theOverEdgeLimit = Standard_True;
+						}
+						if (theAllRound != nullptr) {
+							*theAllRound = Standard_True;
+						}
+					}
 					return Standard_False;
 				}
 			}
@@ -3508,6 +3663,24 @@ namespace core3d {
 		std::vector<BevelSourceSelection> aSelection;
 		Standard_Boolean anOverLimit = Standard_False;
 		return !tryCaptureBevelSelection(aSelection, &anOverLimit) && anOverLimit;
+	}
+
+	Standard_Boolean ShapeInteractor::bevelSelectionTooDetailed() const noexcept {
+		if (_bevelController == nullptr) {
+			return Standard_False;
+		}
+		std::vector<BevelSourceSelection> aSelection;
+		Standard_Boolean aTooDetailed = Standard_False;
+		return !tryCaptureBevelSelection(aSelection, nullptr, &aTooDetailed) && aTooDetailed;
+	}
+
+	Standard_Boolean ShapeInteractor::bevelSelectionAllRound() const noexcept {
+		if (_bevelController == nullptr) {
+			return Standard_False;
+		}
+		std::vector<BevelSourceSelection> aSelection;
+		Standard_Boolean anAllRound = Standard_False;
+		return !tryCaptureBevelSelection(aSelection, nullptr, nullptr, &anAllRound) && anAllRound;
 	}
 
 	Standard_Boolean ShapeInteractor::canBeginRoundSelection() const noexcept {

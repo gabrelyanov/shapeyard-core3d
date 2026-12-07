@@ -1,3 +1,4 @@
+extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG save-refusal trace (SAVE-AFTER-FACE-PAINT 28 Nov)
 // Copyright (c) 2017 OPEN CASCADE SAS
 //
 // This file is part of the examples of the Open CASCADE Technology software library.
@@ -66,6 +67,7 @@
 #include <XCAFPrs_Texture.hxx>
 #include <algorithm>
 #include <array>
+#include <Graphic3d_Camera.hxx>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -162,15 +164,43 @@ void RemoveNativeSelectionStructure(Handle(Graphic3d_Structure)& structure)
     structure.Nullify();
 }
 
-// One depth step of GLView's supported ES2 16-bit fallback keeps coplanar
-// native edges visible. Two steps can expose a hidden edge in perspective
-// when the near plane is small compared with the model's camera distance.
+// Coplanar native edges stay visible by a small depth lead: in perspective a
+// pull toward the eye of a thousandth of the line's distance (independent of
+// the fitted near plane), in orthographic one ES2 16-bit depth step.
 // This only resolves coincident lines: normal scene depth testing stays on,
 // widths/model coordinates stay unchanged, and occColor supplies each style.
+#if DEBUG
+// DEBUG only: draw committed boundaries with the old fixed depth step (before round 10's repair), so a
+// picture check can show the fault and the repair in one run. Read when a boundary structure is built.
+static bool gDebugLegacyBoundaryDepthStep = false;
+#endif
+#if DEBUG
+// Fable review 22 P1: set only by a DEBUG check (debugSetSelectedOutlineKeyedOnProjectionCounter).
+static bool gDebugOutlineKeyedOnProjectionCounter = false;
+#endif
+// True only in a DEBUG check that asks for the old cache key (the camera's ProjectionState() counter);
+// a Release build always keys the selected outline on the projection's values.
+static inline bool OutlineKeyedOnProjectionCounter() {
+#if DEBUG
+    return gDebugOutlineKeyedOnProjectionCounter;
+#else
+    return false;
+#endif
+}
+#if DEBUG
+// CTO 24 Nov 06:48 (hand-in proof 1): selected-outline rebuilds (scene snapshot + wash) counted for the checks.
+static NSUInteger gDebugSelectedOutlineRebuilds = 0;
+#endif
 Handle(Graphic3d_ShaderProgram) NativeBoundaryLineShader(bool screenContour = false)
 {
     Handle(Graphic3d_ShaderProgram) program = new Graphic3d_ShaderProgram();
-    program->SetId(screenContour ? "shapeyard-native-contour-depth-v2" : "shapeyard-native-boundary-depth-v3");
+#if DEBUG
+    const bool legacyStep = !screenContour && gDebugLegacyBoundaryDepthStep;
+#else
+    constexpr bool legacyStep = false;
+#endif
+    program->SetId(screenContour ? "shapeyard-native-contour-depth-v2"
+        : (legacyStep ? "shapeyard-native-boundary-depth-v3" : "shapeyard-native-boundary-depth-v4"));
     program->SetHeader("#version 100");
     program->SetDefaultSampler(Standard_False);
     program->SetNbLightsMax(0);
@@ -187,14 +217,33 @@ void main() {
     if (gl_Position.z >= -gl_Position.w)
         gl_Position.z = max(-gl_Position.w, gl_Position.z - gl_Position.w * (2.0 / 65535.0));
 }
-)GLSL" : R"GLSL(
+)GLSL" : legacyStep ? R"GLSL(
 varying vec3 syBoundaryWorld;
 void main() {
     vec4 world = occModelWorldMatrix * occVertex;
     syBoundaryWorld = world.xyz / world.w;
     gl_Position = occProjectionMatrix * occWorldViewMatrix * world;
-    // OpenGL NDC spans [-1,1]: two NDC steps are one framebuffer step.
     gl_Position.z -= gl_Position.w * (2.0 / 65535.0);
+}
+)GLSL" : R"GLSL(
+varying vec3 syBoundaryWorld;
+void main() {
+    vec4 world = occModelWorldMatrix * occVertex;
+    syBoundaryWorld = world.xyz / world.w;
+    vec4 view = occWorldViewMatrix * world;
+    if (occProjectionMatrix[3][3] == 0.0) {
+        // Perspective: pull the line toward the eye along its own view ray by a thousandth of its
+        // distance (0.1 mm at 100 mm). It stays on the same pixel; only its depth moves, by a world
+        // distance that does not depend on the fitted near plane. The fixed depth-buffer step below
+        // did depend on it: with the near plane close to the eye it let lines many millimetres
+        // behind a surface draw through it (round 10 R10P-S11 = R9-S1).
+        view.xyz *= (1.0 - 1.0e-3);
+        gl_Position = occProjectionMatrix * view;
+    } else {
+        gl_Position = occProjectionMatrix * view;
+        // Orthographic depth is linear: OpenGL NDC spans [-1,1], two NDC steps are one framebuffer step.
+        gl_Position.z -= gl_Position.w * (2.0 / 65535.0);
+    }
 }
 )GLSL"));
     program->AttachShader(Graphic3d_ShaderObject::CreateFromSource(Graphic3d_TOS_FRAGMENT, R"GLSL(
@@ -784,6 +833,8 @@ private:
 - (BOOL)hasExactSealedIdentity;
 - (BOOL)removeOwnedFile;
 @end
+
+extern "C" void ShapeyardDebugNoteGestureTrace(const char* site, int mode, int detail);
 
 @implementation Core3DQueuedPrivateFile {
     BOOL _created;
@@ -1422,6 +1473,13 @@ static BOOL PlainTapsSelectBehindMoveHandles()
     return kPlainTapsSelectBehindMoveHandles;
 }
 
+// Fable review 22 P1: the selected outline depends on the projection's kind, field of view, aspect
+// and scale (with the camera's world-view state), never on the depth range.
+static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d_Camera)& camera)
+{
+    return {camera->IsOrthographic() ? 1.0 : 0.0, camera->FOVy(), camera->Aspect(), camera->Scale()};
+}
+
 @implementation GLViewController {
     dispatch_queue_t _assetDataQueue;
     NSUInteger _pendingAssetDataCount;
@@ -1455,13 +1513,26 @@ static BOOL PlainTapsSelectBehindMoveHandles()
     CGFloat _selectedSurfaceWidthPixels;
     CGFloat _selectedFaceWashOpacity;
     BOOL _selectedSurfaceAppearanceDirty;
+    // Clean view (CTO 29 Nov 16:20): a view state only, never part of the document.
+    BOOL _cleanViewRequested;   // the View menu switch
+    BOOL _cleanViewLook;        // the look applied now (the switch, in Object mode with no tool open)
+    BOOL _cleanViewSavedBackground;
+    Quantity_Color _cleanViewBackgroundTop;
+    Quantity_Color _cleanViewBackgroundBottom;
+    Aspect_GradientFillMethod _cleanViewBackgroundMethod;
     BOOL _debugForceSelectionOutlineFallback;
     BOOL _selectedSurfaceWasFace;
     Handle(Graphic3d_Structure) _selectedFaceWash;
     std::vector<TopoDS_Shape> _selectedWashFaces;
     std::vector<NativeContourGeometry> _selectedContourGeometry;
     Standard_Size _selectedContourViewState;
-    Standard_Size _selectedContourProjectionState;
+    // Fable review 22 P1: the projection is keyed on the values the outline depends on, not on
+    // the camera's ProjectionState() counter. The per-frame near-plane lift (Core3DView::RenderFrame)
+    // changes the depth range and puts it back on every drawn frame, which moves that counter twice
+    // per frame; keyed on the counter, a selected part's outline was rebuilt (scene snapshot + wash
+    // display) on every frame and asked for the next one. The outline does not depend on near/far.
+    std::array<double, 4> _selectedContourProjectionKey;
+    Standard_Size _selectedContourProjectionState;   // DEBUG legacy key only
     CGSize _selectedContourDrawable;
     const void *_selectedContourDocument;
 
@@ -1481,6 +1552,8 @@ static BOOL PlainTapsSelectBehindMoveHandles()
     std::vector<Handle(AIS_Shape)> _boundaryPresentations;
     BOOL _rawTouchRendering;
     BOOL _rawTouchWasCancelled;
+    // R14F-5: this touch sequence was cancelled by UIKit and its held handle was resolved as a lift.
+    BOOL _rawCancelResolvedAsLift;
     NSMutableSet<UITouch *> *_rawViewportTouches;
     BOOL _pinchRendering;
     BOOL _panRendering;
@@ -1837,6 +1910,18 @@ static BOOL PlainTapsSelectBehindMoveHandles()
 #if DEBUG
         const auto timingDrawStart = std::chrono::steady_clock::now();
 #endif
+        // A picture of the model (saveSnapshot) shows the grid and the axis lines again when it is
+        // done; in Clean view they are taken away again before the next frame.
+        // A tool that needs the grid or the edges (Bevel, Measure, Shell, Extrude: Face or Edge mode; Join,
+        // Cut, Mirror, In a row, In a circle: their handles) gets the normal look while it is open.
+        if (_cleanViewRequested || _cleanViewLook) {
+            const BOOL wanted = _cleanViewRequested && [self cleanViewAllowedNow];
+            if (wanted != _cleanViewLook
+                || (_cleanViewLook && _viewer->V3dViewer()->IsGridActive())) {
+                _cleanViewLook = wanted;
+                try { [self applyCleanViewLook]; } catch (...) {}
+            }
+        }
         // Appearance is optional presentation work. An allocation/OCCT style
         // failure must never suppress the model's normal native frame.
         try { [self updateCommittedBoundaries]; } catch (...) {
@@ -2072,6 +2157,9 @@ static BOOL PlainTapsSelectBehindMoveHandles()
     try {
         for (const auto& item : scene->instances) {
             if (!item.visible) continue;
+            // Clean view: only the selected parts keep their black edge lines (selection changes mark
+            // these lines dirty in checkSelections, so a tap redraws them at once).
+            if (_cleanViewLook && !item.selected) continue;
             const auto& mesh = scene->meshes.at(item.meshIndex);
             if (item.primitiveBindings.size() != mesh.primitives.size()) {
                 throw std::runtime_error("Native boundary primitive bindings");
@@ -2209,12 +2297,17 @@ static BOOL PlainTapsSelectBehindMoveHandles()
             });
     if (sameGeometry && _selectedSurfaceWidthPixels == pixels
         && _selectedContourViewState == camera->WorldViewState()
-        && _selectedContourProjectionState == camera->ProjectionState()
+        && (OutlineKeyedOnProjectionCounter()
+                ? _selectedContourProjectionState == camera->ProjectionState()
+                : _selectedContourProjectionKey == SelectedContourProjectionKey(camera))
         && CGSizeEqualToSize(_selectedContourDrawable,drawable)) {
         context->UnhilightSelected(Standard_False);
         return;
     }
     if (drawable.width <= 0 || drawable.height <= 0) { fallback(); return; }
+#if DEBUG
+    ++gDebugSelectedOutlineRebuilds;
+#endif
     const auto scene = _viewer->captureSceneSnapshot(drawable.width, drawable.height);
     if (!scene) { fallback(); return; }
     struct SelectedFaces { bool object = false; std::unordered_set<std::uint32_t> faces; };
@@ -2381,6 +2474,7 @@ static BOOL PlainTapsSelectBehindMoveHandles()
         _selectedSurfaceWasFace = faceMode;
         _selectedSurfaceAppearanceDirty = NO;
         _selectedContourViewState = camera->WorldViewState();
+        _selectedContourProjectionKey = SelectedContourProjectionKey(camera);
         _selectedContourProjectionState = camera->ProjectionState();
         _selectedContourDrawable = drawable;
         _selectedContourDocument = document->Document().get();
@@ -2698,6 +2792,7 @@ static BOOL PlainTapsSelectBehindMoveHandles()
 	if (didBeginPrimaryInteraction) {
 		_cancelTouches = NO;
 		_rawTouchWasCancelled = NO;
+		_rawCancelResolvedAsLift = NO;
 		_rawTouchRendering = YES;
 		_suppressTapSelectionForManipulatorInteraction = NO;
 		_pendingTapBehindManipulator = NO;
@@ -2822,15 +2917,62 @@ static BOOL PlainTapsSelectBehindMoveHandles()
     return;
 }
 
+/// R14F-5. A raw touch UIKit took away: a second finger that starts the pinch or the
+/// two-finger pan (both cancel the view's touches), the system, a window change.
+/// YES: a held Move/Scale handle was resolved as a lift (every commit check of
+/// finishInteraction still decides: stored as one Undo step, or put back).
+/// NO: cancelled as before (camera drag, Mirror squares, a forwarded cancel).
+- (BOOL)resolveCancelledRawTouchAtDrawablePoint:(CGPoint)point
+{
+    if (_viewer == nullptr) {
+        return NO;
+    }
+    const std::shared_ptr<ObjectInteractor> anInteractor = _viewer->getObjectInteractor();
+    const PrimitiveManipulatorType aType = anInteractor == nullptr
+        ? PrimitiveManipulatorType::PrimitiveGizmoTypeNone : anInteractor->getManipulatorType();
+    // App Store 5.34 stored a handle drag whose touch was cancelled (its
+    // Core3DViewer::CancelInteraction called finishInteraction). Keep that for the
+    // Move and Scale handles only; _cancelTouches is the editor's own forwarded cancel.
+    if (!_cancelTouches && anInteractor != nullptr
+        && anInteractor->isManipulatorGestureActive()
+        && (aType == PrimitiveManipulatorType::PrimitiveGizmoTypeMoveRotate
+            || aType == PrimitiveManipulatorType::PrimitiveGizmoTypeScale)) {
+        _viewer->FinishInteraction((int)point.x, (int)point.y);
+        return YES;
+    }
+    _viewer->CancelInteraction((int)point.x, (int)point.y);
+    return NO;
+}
+
+#ifdef DEBUG
+- (BOOL)debugResolveCancelledRawTouch
+{
+    if (![NSThread isMainThread] || _isPreviewMode) {
+        return NO;
+    }
+    const BOOL storedAsLift = [self resolveCancelledRawTouchAtDrawablePoint:CGPointZero];
+    [self requestRender];
+    return storedAsLift;
+}
+#endif
+
 -(void) touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event{
     [super touchesCancelled:touches withEvent:event];
-	_rawTouchWasCancelled = YES;
 	_pendingTapBehindManipulator = NO;
+	if (_viewer != nullptr && _viewer->getObjectInteractor() != nullptr
+		&& _viewer->getObjectInteractor()->isManipulatorGestureActive()) {
+		// R14F-5 probe: the system or a gesture recognizer took the touch away.
+		NSLog(@"SHAPEYARD_GESTURE_DROPPED site=touches-cancelled forwarded=%d",
+			(int)_cancelTouches);
+		ShapeyardDebugNoteGestureTrace("touchescancelled", 99, (int)_cancelTouches);
+	}
 
     UITouch *aTouch = [touches anyObject];
     if (!_isPreviewMode && aTouch != NULL) {
         const CGPoint point = [self drawablePointForPoint:[aTouch locationInView:self.view]];
-        _viewer->CancelInteraction((int)point.x, (int)point.y);
+        if ([self resolveCancelledRawTouchAtDrawablePoint:point]) {
+            _rawCancelResolvedAsLift = YES;
+        }
 #ifdef DEBUG
         [self debugTraceNativeFaceTap:point stage:@"touch-cancel"];
 #endif
@@ -2842,8 +2984,12 @@ static BOOL PlainTapsSelectBehindMoveHandles()
         }
 #endif
 	}
+	// A drag that was resolved as a lift is reported to the editor as ended, not cancelled.
+	if (!_rawCancelResolvedAsLift) {
+		_rawTouchWasCancelled = YES;
+	}
 	[_rawViewportTouches minusSet:touches];
-	[self endRawPrimaryInteractionIfNeededCancelled:YES];
+	[self endRawPrimaryInteractionIfNeededCancelled:!_rawCancelResolvedAsLift];
 
     return;
 }
@@ -4214,6 +4360,9 @@ static BOOL PlainTapsSelectBehindMoveHandles()
         case BevelFailureKind::SmoothEdge:
             result.kind = Core3DRoundFailureKindSmoothEdge;
             break;
+        case BevelFailureKind::NoSizeFits:
+            result.kind = Core3DRoundFailureKindNoSizeFits;
+            break;
     }
     return result;
 }
@@ -5105,6 +5254,83 @@ static BOOL PlainTapsSelectBehindMoveHandles()
     return _viewer->getShapeInteractor()->getNumberOfDisplayedShapes();
 }
 
+// =======================================================================
+// Clean view (CTO 29 Nov 16:20): no grid, no axis lines (the trihedron), one plain neutral mid-grey
+// background, and no black edge lines on unselected parts (updateCommittedBoundaries). A view state
+// only: nothing here touches the document, Undo or an export. The app sets the switch; each frame
+// (Draw) applies the look only in Object mode with no tool handles open (cleanViewAllowedNow).
+// =======================================================================
+- (void)setCleanViewLook:(BOOL)clean {
+    if (![NSThread isMainThread] || _isPreviewMode) return;
+    if (_cleanViewRequested == clean) return;
+    _cleanViewRequested = clean;
+    // The next frame applies or removes the look (Draw); ask for that frame now.
+    if (_didSetupViewer) [self requestRender];
+}
+
+- (BOOL)isCleanViewLook {
+    return _cleanViewRequested;
+}
+
+- (BOOL)cleanViewAllowedNow {
+    if (_viewer == nullptr || _isPreviewMode) return NO;
+    const auto shapeInteractor = _viewer->getShapeInteractor();
+    if (shapeInteractor && shapeInteractor->getSelectionMode() != ShapeSelectionMode::WholeShape) return NO;
+    switch ([self getGizmoType]) {
+        case PrimitiveGizmoTypeNone:
+        case PrimitiveGizmoTypeMoveRotate:
+        case PrimitiveGizmoTypeScale:
+        case PrimitiveGizmoTypeMaterial:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+- (void)applyCleanViewLook {
+    if (_viewer == nullptr) return;
+    const Handle(V3d_View)& view = _viewer->ActiveView();
+    if (view.IsNull()) return;
+    if (_cleanViewLook) {
+        if (!_cleanViewSavedBackground) {
+            view->GradientBackgroundColors(_cleanViewBackgroundTop, _cleanViewBackgroundBottom);
+            _cleanViewBackgroundMethod = view->GradientBackground().BgGradientFillMethod();
+            _cleanViewSavedBackground = YES;
+        }
+        // Neutral mid-grey shown as 153 of 255 (#999999), the CTO's value (29 Nov 21:50): on 120 the app's
+        // default grey parts sat too close to the background; on 153 dark iron, the default grey, brass and
+        // white enamel all keep their edge against it. This view's framebuffer takes OCCT's colour values as
+        // they are (run editor-20261129-164120-83792: sRGB 0.47 was shown as 48), so the value is plain RGB 0.60.
+        const Quantity_Color grey(0.60, 0.60, 0.60, Quantity_TOC_RGB);
+        view->SetBgGradientColors(grey, grey, Aspect_GradientFillMethod_None, Standard_False);
+        view->SetBackgroundColor(grey);
+        view->TriedronErase();
+        _viewer->showGrid(false);
+    } else {
+        if (_cleanViewSavedBackground) {
+            view->SetBgGradientColors(_cleanViewBackgroundTop, _cleanViewBackgroundBottom,
+                                      _cleanViewBackgroundMethod, Standard_False);
+            _cleanViewSavedBackground = NO;
+        }
+        view->TriedronDisplay(Aspect_TOTP_LEFT_LOWER, Quantity_NOC_WHITE, 0.20, V3d_ZBUFFER);
+        _viewer->applyTriedronLift();
+        _viewer->showGrid(true);
+    }
+    _committedBoundariesDirty = YES;
+    [self requestRender];
+}
+
+#ifdef DEBUG
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState {
+    if (_viewer == nullptr) return @{};
+    const BOOL grid = _viewer->V3dViewer()->IsGridActive() ? YES : NO;
+    return @{@"cleanon": @(_cleanViewLook ? 1 : 0),
+             @"grid": @(grid ? 1 : 0),
+             @"triad": @(_cleanViewLook ? 0 : 1),
+             @"outlines": @(_committedBoundaries.size())};
+}
+#endif
+
 #ifdef DEBUG
 - (void)debugSetDuplicateCommitMode:(NSInteger)mode {
     if (_viewer != nullptr && _viewer->getObjectInteractor() != nullptr) {
@@ -5758,6 +5984,9 @@ static BOOL PlainTapsSelectBehindMoveHandles()
 		foreignEntityIdentifier:foreignEntityIdentifier];
 }
 
+#endif // DEBUG
+
+// The exact-owner edge publication: every build (the lesson uses it; see below).
 - (BOOL)debugSelectEdgeTopologyIndicesWithEntityIdentifier:
 			(NSString *)entityIdentifier
 	edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices
@@ -5962,6 +6191,88 @@ static BOOL PlainTapsSelectBehindMoveHandles()
 	}
 }
 
+
+// LESSON-FORMAT v2.5 "Do it for me" on a Bevel card (CTO 4 Dec 05:23 fault 3): the lesson picks the card's edges
+// itself in the App Store build too, so the exact-owner edge publication above (also used by the DEBUG seams) is
+// compiled in every build, and these two answer for the lesson.
+- (BOOL)lessonSelectEdgeTopologyIndicesWithEntityIdentifier:(NSString *)entityIdentifier
+	edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices {
+	return [self
+		debugSelectEdgeTopologyIndicesWithEntityIdentifier:entityIdentifier
+		edgeTopologyIndices:edgeTopologyIndices
+		reverseFirstEdge:NO
+		foreignEntityIdentifier:nil];
+}
+
+- (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier {
+	if (![NSThread isMainThread] || _viewer == nullptr
+		|| _viewer->AisContext().IsNull()
+		|| _viewer->getDocument().IsNull()
+		|| ![entityIdentifier isKindOfClass:NSString.class]
+		|| entityIdentifier.length == 0
+		|| entityIdentifier.UTF8String == nullptr) {
+		return @[];
+	}
+	try {
+		OCC_CATCH_SIGNALS
+		const std::string requested(entityIdentifier.UTF8String);
+		Handle(AIS_Shape) found;
+		AIS_ListOfInteractive displayedObjects;
+		_viewer->AisContext()->DisplayedObjects(AIS_KOI_Shape, -1, displayedObjects);
+		for (AIS_ListIteratorOfListOfInteractive presentation(displayedObjects);
+			 presentation.More(); presentation.Next()) {
+			const TDF_Label label = _viewer->getDocument()->ShapeLabel(presentation.Value());
+			if (label.IsNull()
+				|| _viewer->getDocument()->EntityIdentifierForLabel(label) != requested) {
+				continue;
+			}
+			const Handle(AIS_Shape) candidate = Handle(AIS_Shape)::DownCast(presentation.Value());
+			if (candidate.IsNull() || candidate->Shape().IsNull()
+				|| !_viewer->getDocument()->IsPresentationEditable(candidate)) {
+				continue;
+			}
+			if (!found.IsNull()) {
+				return @[]; // two presentations claim the part: nothing is guessed
+			}
+			found = candidate;
+		}
+		if (found.IsNull()) {
+			return @[];
+		}
+		// The same numbering the edge publication resolves (TopExp::MapShapes over the presentation's shape).
+		TopTools_IndexedMapOfShape edges;
+		TopExp::MapShapes(found->Shape(), TopAbs_EDGE, edges);
+		if (edges.Extent() > 4096) {
+			return @[];
+		}
+		const gp_Trsf place = found->LocalTransformation();
+		NSMutableArray<NSArray<NSNumber *> *> *segments =
+			[NSMutableArray arrayWithCapacity:static_cast<NSUInteger>(edges.Extent())];
+		for (Standard_Integer index = 1; index <= edges.Extent(); ++index) {
+			const TopoDS_Edge edge = TopoDS::Edge(edges.FindKey(index));
+			if (BRep_Tool::Degenerated(edge)
+				|| BRepAdaptor_Curve(edge).GetType() != GeomAbs_Line) {
+				[segments addObject:@[]];
+				continue;
+			}
+			TopoDS_Vertex first, last;
+			TopExp::Vertices(edge, first, last);
+			if (first.IsNull() || last.IsNull()) {
+				[segments addObject:@[]];
+				continue;
+			}
+			const gp_Pnt a = BRep_Tool::Pnt(first).Transformed(place);
+			const gp_Pnt b = BRep_Tool::Pnt(last).Transformed(place);
+			[segments addObject:@[@(a.X()), @(a.Y()), @(a.Z()), @(b.X()), @(b.Y()), @(b.Z())]];
+		}
+		return segments;
+	} catch (...) {
+		return @[];
+	}
+}
+
+#ifdef DEBUG
+
 - (BOOL)debugSelectRetainedOperationPresentation {
     if (![NSThread isMainThread] || _viewer == nullptr) {
         return NO;
@@ -6156,6 +6467,12 @@ static BOOL PlainTapsSelectBehindMoveHandles()
 			state.customPlaneMinimumOffset),
 		@"customPlaneMaximumOffset": @(
 			state.customPlaneMaximumOffset),
+		@"customPlaneOriginX": @(state.customPlaneOrigin[0]),
+		@"customPlaneOriginY": @(state.customPlaneOrigin[1]),
+		@"customPlaneOriginZ": @(state.customPlaneOrigin[2]),
+		@"customPlaneNormalX": @(state.customPlaneNormal[0]),
+		@"customPlaneNormalY": @(state.customPlaneNormal[1]),
+		@"customPlaneNormalZ": @(state.customPlaneNormal[2]),
     };
 }
 
@@ -6577,6 +6894,7 @@ static BOOL PlainTapsSelectBehindMoveHandles()
         @"candidateSubshapeCount": @(state.candidateSubshapeCount),
         @"candidateSolidCount": @(state.candidateSolidCount),
         @"lastFailureStage": @(state.lastFailureStage),
+        @"lastApplyFailureStage": @(state.lastApplyFailureStage),
         @"lastFeatureStatus": @(state.lastFeatureStatus),
         @"lastCandidateShapeType": @(state.lastCandidateShapeType),
         @"rawDirectChildCount": @(state.rawDirectChildCount),
@@ -6869,6 +7187,33 @@ static BOOL PlainTapsSelectBehindMoveHandles()
 - (BOOL)debugMutateFirstBevelSourcePersistedTransform {
     return _viewer != nullptr
         && _viewer->DebugMutateFirstBevelSourcePersistedTransform();
+}
+
++ (void)debugSetLegacyBoundaryDepthStep:(BOOL)legacy {
+    gDebugLegacyBoundaryDepthStep = legacy;
+}
+
++ (void)debugSetSelectedOutlineKeyedOnProjectionCounter:(BOOL)legacy {
+    gDebugOutlineKeyedOnProjectionCounter = legacy;
+}
+
+// CTO 24 Nov 06:48 (hand-in proofs 1 and 2): draws `count` whole frames back to back, each finished
+// by a one-pixel readback (so the GPU work of the frame is inside the time), and answers how many
+// frames were drawn, their wall time, the time inside RenderFrame and the selected-outline rebuilds.
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugDrawFrames:(NSInteger)count {
+    GLView *view = self.isViewLoaded ? [self viewportView] : nil;
+    if (!NSThread.isMainThread || _viewer == nullptr || view == nil || count <= 0 || count > 1000) return nil;
+    const double calls = _debugHistoryDrawingCosts[0], render = _debugHistoryDrawingCosts[3];
+    const NSUInteger rebuilds = gDebugSelectedOutlineRebuilds;
+    const auto start = std::chrono::steady_clock::now();
+    for (NSInteger index = 0; index < count; ++index) {
+        if ([view debugDrawAndReadCenteredRGBAWithWidth:1 height:1] == nil) return nil;
+    }
+    const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return @{ @"frames": @(_debugHistoryDrawingCosts[0] - calls),
+              @"wallSeconds": @(wall),
+              @"renderSeconds": @(_debugHistoryDrawingCosts[3] - render),
+              @"outlineRebuilds": @(gDebugSelectedOutlineRebuilds - rebuilds) };
 }
 
 - (NSDictionary<NSString *, id> *_Nullable)debugViewportRGBA {
@@ -7235,6 +7580,10 @@ static BOOL PlainTapsSelectBehindMoveHandles()
                 shape->Shape(), rootCustomAspects);
         Standard_Integer customMaterialOverrideCount = 0;
         Standard_Integer customColorOverrideCount = 0;
+        // R16F-2: a face look is DRAWN only while its key is a sub-shape of the shape the
+        // presentation holds now. An in-place SetShape (Scale repair) keeps the old faces'
+        // looks in the map: they count above but are drawn nowhere.
+        Standard_Integer customColorDrawnCount = 0;
         Standard_Integer customTextureMapOnCount = 0;
         Standard_Integer customDataMapShaderCount = 0;
         Standard_Integer customNonDefaultAlphaCount = 0;
@@ -7242,6 +7591,10 @@ static BOOL PlainTapsSelectBehindMoveHandles()
         // Live primitives and reloaded XCAF presentations both support face
         // drawers. Inspect the shared base instead of hiding live overrides.
         const auto coloredShape = Handle(AIS_ColoredShape)::DownCast(shape);
+        TopTools_IndexedMapOfShape drawnSubShapes;
+        if (!coloredShape.IsNull() && !coloredShape->Shape().IsNull()) {
+            TopExp::MapShapes(coloredShape->Shape(), drawnSubShapes);
+        }
         if (!coloredShape.IsNull()) {
             for (AIS_DataMapOfShapeDrawer::Iterator anOverride(
                      coloredShape->CustomAspectsMap());
@@ -7253,6 +7606,9 @@ static BOOL PlainTapsSelectBehindMoveHandles()
                 }
                 if (!drawer.IsNull() && drawer->HasOwnColor()) {
                     ++customColorOverrideCount;
+                    if (drawnSubShapes.Contains(anOverride.Key())) {
+                        ++customColorDrawnCount;
+                    }
                 }
                 if (!drawer.IsNull() && drawer->HasOwnShadingAspect()
                     && !drawer->ShadingAspect().IsNull()
@@ -7408,6 +7764,8 @@ static BOOL PlainTapsSelectBehindMoveHandles()
                 customMaterialOverrideCount),
             @"customColorOverrideCount": @(
                 customColorOverrideCount),
+            @"customColorDrawnCount": @(customColorDrawnCount),
+            @"isDocumentPresentation": @(!cafShape.IsNull()),
             @"customTextureMapOnCount": @(
                 customTextureMapOnCount),
             @"hasAppDataMapShader": @(hasAppDataMapShader),
@@ -7476,10 +7834,12 @@ static BOOL PlainTapsSelectBehindMoveHandles()
                 if (inconclusive != nullptr) *inconclusive = YES;
             } else {
                 cbfFilePath = _viewer->getDocument()->save(fn);
+                if (cbfFilePath.empty()) (void)Core3DDebugSaveRefuse("write-save-empty", __LINE__);
             }
             if (!cbfFilePath.empty()) {
                 const AssetImportResult validation = _viewer->ValidateCbf(cbfFilePath);
                 if (validation != AssetImportResult::Success) {
+                    (void)Core3DDebugSaveRefuse("write-validate", static_cast<int>(validation));
                     NSLog(@"CBF validation failed after save: %d at %@",
                           static_cast<int>(validation),
                           [NSString stringForStdString:cbfFilePath]);
@@ -7521,6 +7881,30 @@ static BOOL PlainTapsSelectBehindMoveHandles()
     }
 #endif
     return written.empty() ? 0 : 1;
+}
+
+- (NSData *)core3d_committedDocumentDataNow
+{
+    if (![NSThread isMainThread] || _viewer == nullptr || _isPreviewMode
+        || _queuedAssetOwner != nil) return nil;
+    NSString *name = [NSString stringWithFormat:@"%@.now.tmp", NSUUID.UUID.UUIDString];
+    NSURL *baseURL = [[NSFileManager.defaultManager temporaryDirectory] URLByAppendingPathComponent:name];
+    const std::string fn = baseURL.path.UTF8String;
+    BOOL inconclusive = NO;
+    const std::string written = [self core3d_writeCheckedDocumentAt:fn inconclusive:&inconclusive];
+    NSData *data = nil;
+    if (!written.empty()) {
+        data = [NSData dataWithContentsOfFile:[NSString stringForStdString:written]
+                                      options:kNilOptions error:nil];
+    }
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    [fileManager removeItemAtURL:baseURL error:nil];
+    [fileManager removeItemAtPath:[baseURL.path stringByAppendingString:@".cbf"] error:nil];
+    [fileManager removeItemAtPath:[baseURL.path stringByAppendingString:@".xbf"] error:nil];
+    if (!written.empty()) {
+        [fileManager removeItemAtPath:[NSString stringForStdString:written] error:nil];
+    }
+    return HasCbfMagic(data) ? data : nil;
 }
 
 + (void)debugSetForcedSaveProbeFailures:(NSInteger)count

@@ -106,6 +106,7 @@ namespace core3d {
         Standard_Size candidateSubshapeCount = 0;
         Standard_Size candidateSolidCount = 0;
         Standard_Integer lastFailureStage = 0;
+        Standard_Integer lastApplyFailureStage = 0;
         Standard_Integer lastFeatureStatus = 0;
         Standard_Integer lastCandidateShapeType = -1;
         Standard_Size rawDirectChildCount = 0;
@@ -175,6 +176,8 @@ namespace core3d {
         Standard_Size _lastExtrusionResultSubshapeCount = 0;
         Standard_Size _lastExtrusionResultSolidCount = 0;
         Standard_Integer _lastExtrusionFailureStage = 0;
+        // Which step of applyExtrusion refused last (0 none; see applyExtrusion).
+        Standard_Integer _lastExtrusionApplyFailureStage = 0;
         Standard_Integer _lastExtrusionFeatureStatus = 0;
         Standard_Integer _lastExtrusionCandidateShapeType = -1;
         Standard_Size _lastExtrusionRawDirectChildCount = 0;
@@ -245,10 +248,17 @@ namespace core3d {
 			//! Pure, fail-closed admission for the current Shape/Face/Edge
 			//! selection. Availability and begin share the same fresh capture.
 			Standard_Boolean canBeginBevelSelection() const noexcept;
-			//! R9-C3 (CTO 22 Nov 18:47): the selected part(s) are refused only
-			//! because more sharp edges than Bevel takes at once (64) would be
-			//! picked. Bevel stays offered then, dimmed with its reason.
+			//! R9-C3 (CTO 22 Nov 18:47, 23 Nov 00:55): the selected solid part(s)
+			//! are refused only because more sharp edges than Bevel takes at once
+			//! (128) would be picked, or because a part is past Bevel's piece budget
+			//! (1,024). Bevel stays offered then, dimmed with its reason.
 			Standard_Boolean bevelSelectionOverEdgeLimit() const noexcept;
+			//! CTO 23 Nov 03:55 (1): the refusal above is the piece budget (the
+			//! part is too detailed), not the edge limit; its own sentence.
+			Standard_Boolean bevelSelectionTooDetailed() const noexcept;
+			//! Round 10 R10P-S1: the refusal above is that every edge of the part is
+			//! already round (no sharp edge left for a whole-part Bevel); its own sentence.
+			Standard_Boolean bevelSelectionAllRound() const noexcept;
 			Standard_Boolean canBeginRoundSelection() const noexcept;
 			Standard_Boolean beginRoundSelectionFromCurrentSelection() noexcept;
 			Standard_Boolean setRoundRadiusForSelection(Standard_Real radius) noexcept;
@@ -451,7 +461,9 @@ namespace core3d {
             TopAbs_ShapeEnum topAbsMode) const noexcept;
 			Standard_Boolean tryCaptureBevelSelection(
 				std::vector<BevelSourceSelection>& selection,
-				Standard_Boolean* overEdgeLimit = nullptr) const noexcept;
+				Standard_Boolean* overEdgeLimit = nullptr,
+				Standard_Boolean* tooDetailed = nullptr,
+				Standard_Boolean* allRound = nullptr) const noexcept;
 			Standard_Boolean captureRetainedBevelSource(
 				BevelSourceSelection& selection) const noexcept;
 			Standard_Boolean beginBevelSelectionFromCurrentSelection() noexcept;

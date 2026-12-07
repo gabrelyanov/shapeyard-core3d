@@ -192,6 +192,34 @@ __attribute__((objc_subclassing_restricted))
 
 @end
 
+//! Spin (lathe) outline, N/SPIN-TOOL-SPEC-DRAFT-20261130.md section 4. Detached
+//! values: no document, history or display authority. statusName is one of
+//! Accepted, TooFewPoints, TooManyPoints, BadNumber, LeftOfCentre, SamePlace,
+//! SameEndHeight, TouchesCentreInside, CurveCrossesCentre, SharpCurve, TooThin,
+//! CrossesItself; where is the 1-based point number a refusal is about (0: none).
+__attribute__((objc_subclassing_restricted))
+@interface Core3DSpinOutlineResult : NSObject
+@property(nonatomic,copy,readonly) NSString *statusName;
+@property(nonatomic,readonly) NSInteger where;
+//! The closed line-and-arc loop to draw (nil when the points could not be expanded).
+@property(nonatomic,strong,readonly,nullable) Core3DProfileCurveLoop *loop;
+//! The revolve definition to create (nil unless statusName is Accepted).
+@property(nonatomic,strong,readonly,nullable) Core3DProfileDefinition *definition;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+@end
+
+//! A saved part read back as the user's Spin points (out, up), corner switches
+//! and pieces (0 Line, 1 Curve; one fewer than points).
+__attribute__((objc_subclassing_restricted))
+@interface Core3DSpinOutline : NSObject
+@property(nonatomic,copy,readonly) NSArray<NSValue *> *points;
+@property(nonatomic,copy,readonly) NSArray<NSNumber *> *corners;
+@property(nonatomic,copy,readonly) NSArray<NSNumber *> *curves;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+@end
+
 @interface Core3DViewController : UIViewController {
     UIStateChanging _currentStateChanging;
     PrimitiveSelectionType _currentSelectionType;
@@ -225,6 +253,13 @@ __attribute__((objc_subclassing_restricted))
 
 @property (nonatomic, assign, readonly) BOOL isEmptyOfDisplayedObjects;
 @property (nonatomic, assign, readonly) NSInteger numberOfDisplayedShapes;
+/// Clean view (CTO 29 Nov 16:20): YES hides the grid, the axis lines and the edge lines of unselected
+/// parts on one plain mid-grey background. A view state only: never saved, exported or undone.
+@property (nonatomic, assign) BOOL cleanViewLook;
+#ifdef DEBUG
+/// cleanon, grid, triad, outlines of the OpenGL view (empty when it is not set up).
+- (NSDictionary<NSString *, NSNumber *> *)debugCleanViewState;
+#endif
 @property (nonatomic, assign, readonly) NSUInteger viewportRenderedFrameCount;
 @property (nonatomic, assign, readonly) CGSize viewportDrawableSize;
 @property (nonatomic, assign, readonly, getter=isViewportRenderLoopRunning) BOOL viewportRenderLoopRunning;
@@ -248,6 +283,10 @@ __attribute__((objc_subclassing_restricted))
 /// written to a temporary file and read back through the checks opening a project runs,
 /// exactly as assetData does (one shared helper). Nothing in the document changes.
 - (NSInteger)documentWouldSaveProbe NS_SWIFT_NAME(documentWouldSaveProbe());
+/// The committed document as file bytes, now, on the main thread (M16-2: what is applied before a
+/// tool's preview opens). nil while loading, while a tool or a preview holds the document, or when
+/// the document would not save.
+- (NSData *_Nullable)committedDocumentDataNow NS_SWIFT_NAME(committedDocumentDataNow());
 /// Check seam (Debug builds; no effect otherwise): the next `count` probes of a document that
 /// does save answer 0, so a check can walk the route a refused save takes. Home's save itself
 /// is not affected.
@@ -1238,6 +1277,11 @@ __attribute__((objc_subclassing_restricted))
 //! main thread, any selection mode. The Objects list names such an unnamed part "Case N".
 - (BOOL)partHoldsCaseRecordWithEntityIdentifier:(NSString *)entityIdentifier
     NS_SWIFT_NAME(partHoldsCaseRecord(entityIdentifier:));
+//! Spin walk W-e (CTO 1 Dec 10:20 item 4): YES when the part's stored outline reads back as a Spin (the same
+//! test as spinOutlineOfProfile:). Read-only, main thread, any selection mode, nothing picked or changed.
+//! The Objects list names such an unnamed part "Spin N" after save and reopen too.
+- (BOOL)partHoldsSpinOutlineWithEntityIdentifier:(NSString *)entityIdentifier
+    NS_SWIFT_NAME(partHoldsSpinOutline(entityIdentifier:));
 - (void)rebuildStoredEnclosure:(Core3DStoredEnclosureSnapshot *)original
     definition:(Core3DEnclosureDefinition *)definition expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion
@@ -1408,6 +1452,16 @@ __attribute__((objc_subclassing_restricted))
 //! Result order: trimA x/y, trimB x/y, center x/y, radius, start/sweep degrees.
 + (nullable NSArray<NSNumber *> *)sweepTangentArcFrom:(CGPoint)a corner:(CGPoint)corner
     to:(CGPoint)b radius:(double)radius NS_SWIFT_NAME(sweepTangentArc(from:corner:to:radius:));
+//! Spin: the outline's status, its drawable loop and (when Accepted) the
+//! revolve definition. points are CGPoint(out, up) in document units; corners
+//! one BOOL per point; curves one BOOL per piece (points.count - 1).
++ (Core3DSpinOutlineResult *)spinOutlineWithPoints:(NSArray<NSValue *> *)points
+    corners:(NSArray<NSNumber *> *)corners curves:(NSArray<NSNumber *> *)curves
+    metersPerUnit:(double)metersPerUnit NS_SWIFT_NAME(spinOutline(points:corners:curves:metersPerUnit:));
+//! Spin: a saved profile read back as points; nil when it is not a Spin part
+//! (re-expanding the read-back points must give the saved loop bit for bit).
++ (nullable Core3DSpinOutline *)spinOutlineOfProfile:(Core3DProfileDefinition *)definition
+    NS_SWIFT_NAME(spinOutline(ofProfile:));
 //! Returns the native admission name for the complete candidate, including invalid paths.
 + (NSString *)sweepAdmissionWithPathIdentifier:(uint32_t)identifier
     vertices:(NSArray<Core3DProfileCurveVertex *> *)vertices
@@ -1575,6 +1629,9 @@ __attribute__((objc_subclassing_restricted))
 //! stored recipe records; it never checks recipe currency, so a stale recipe
 //! (e.g. a filleted seat) stays observable. Refuses off-main, busy, open or
 //! unresolved edit, invalid unit, non-BRep or excessive topology with nil.
+//! DEBUG builds only (-1 otherwise): how many edges of the part lie between two faces that look
+//! different (LookBorderEdgesOfPart, the user's colour lines Hole size must keep).
+- (NSInteger)debugLookBorderEdgeCount:(NSString *)entity NS_SWIFT_NAME(debugLookBorderEdgeCount(_:));
 - (nullable NSDictionary<NSString *,id> *)debugNativeSolidEvidence:(NSString *)entity
     NS_SWIFT_NAME(debugNativeSolidEvidence(_:));
 //! DEBUG probe (base lane, lamp Width Undo 10->14): remembers the face TShapes of every
@@ -2141,6 +2198,11 @@ __attribute__((objc_subclassing_restricted))
 //! Read-only detached observer/whole-result native probes.
 //! Last cut create/edit refusal gate; empty after a successful operation.
 - (NSString *)debugLastCylindricalCutRefusalReason NS_SWIFT_NAME(debugLastCylindricalCutRefusalReason());
+//! Fix list A9: the check the last Groups edit (create, rename, ungroup, hide, show, origin) refused on; empty after a commit.
+- (NSString *)debugLastSavedGroupRefusalReason NS_SWIFT_NAME(debugLastSavedGroupRefusalReason());
+//! Fix list C2 (Astra C6-4): the check the last frameModel refused on, with the scene instances it saw
+//! and framed ("busy-open-command n=1 used=0"); empty after a framing.
+- (NSString *)debugLastFrameRefusalReason NS_SWIFT_NAME(debugLastFrameRefusalReason());
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe NS_SWIFT_NAME(debugLoftCutProofProbe());
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity
     NS_SWIFT_NAME(debugSavedBooleanWedgeGeometry(_:));
@@ -2479,6 +2541,14 @@ __attribute__((objc_subclassing_restricted))
     debugReplayGesture:(NSInteger)mode axis:(NSInteger)axis
     values:(NSArray<NSNumber *> *)values cancel:(BOOL)cancel physicalScale:(BOOL)physicalScale
     NS_SWIFT_NAME(debugReplayGesture(mode:axis:values:cancel:physicalScale:));
+//! R14F-5 check: the same projected samples, but the finger stays down (no lift, no cancel).
+- (NSArray<NSDictionary<NSString *, NSNumber *> *> *_Nullable)
+    debugReplayGestureHeld:(NSInteger)mode axis:(NSInteger)axis
+    values:(NSArray<NSNumber *> *)values
+    NS_SWIFT_NAME(debugReplayGestureHeld(mode:axis:values:));
+//! R14F-5 check: UIKit cancels the touch of the held drag (GLViewController touchesCancelled's
+//! own route). YES when the drag was resolved as a lift, NO when it was cancelled.
+- (BOOL)debugCancelRawTouchOfHeldGesture;
 //! Current XCAF visual-material table size for ownership/GC regressions.
 - (NSInteger)debugVisualMaterialDefinitionCount;
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity;
@@ -2486,6 +2556,8 @@ __attribute__((objc_subclassing_restricted))
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity
     allowUnboundMaterial:(BOOL)allowUnboundMaterial
     NS_SWIFT_NAME(debugScalarPBREvidence(_:allowUnboundMaterial:));
+/// DEBUG: the engine's last colour refusal line (empty when none), without reading any part.
+- (NSString *_Nullable)debugColourFailureText NS_SWIFT_NAME(debugColourFailureText());
 - (BOOL)debugSeedScalarPBRCommonMismatch;
 //! Lower the selected-object admission cap for aggregate texture-authoring
 //! budget tests. Values above the production cap reset to that cap.
@@ -2640,6 +2712,22 @@ __attribute__((objc_subclassing_restricted))
     debugDisplayedShapePresentationStates;
 //! Bounded color evidence from the current OpenGL view after an actual redraw.
 - (NSDictionary<NSString *, id> *_Nullable)debugViewportRGBA;
+//! Round 10 (R10P-S11), picture checks only: YES draws committed boundaries built from now on
+//! with the old fixed depth step; NO (default) with the perspective pull toward the eye.
++ (void)debugSetLegacyBoundaryDepthStep:(BOOL)legacy;
+//! Fable review 22 P1, checks only: YES keys the selected outline's cache on the camera's
+//! ProjectionState() counter (before the repair); NO (default) on the projection's values.
++ (void)debugSetSelectedOutlineKeyedOnProjectionCounter:(BOOL)legacy;
+//! CTO 24 Nov 06:48, checks only: draw `count` whole frames back to back, each finished by a
+//! one-pixel readback. Answers frames, wallSeconds, renderSeconds (inside RenderFrame) and
+//! outlineRebuilds (selected-outline rebuilds in those frames); nil when nothing could be drawn.
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugDrawViewportFrames:(NSInteger)count
+    NS_SWIFT_NAME(debugDrawViewportFrames(_:));
+//! Round 10 (founder a, d), picture checks only: YES draws with OCCT's own fitted near plane
+//! (before the repair); NO (default) with the near plane lifted toward the model for each frame.
++ (void)debugSetLegacyNearPlane:(BOOL)legacy;
+//! Fable review 22 P2, checks only: YES lifts the near plane from the model alone, ignoring the floor grid.
++ (void)debugSetNearPlaneIgnoresFloor:(BOOL)legacy;
 - (NSDictionary<NSString *, NSNumber *> *)debugFramebufferStatistics;
 //! Read-only last native tangent-preparation failure and render counters.
 - (NSDictionary<NSString *, NSNumber *> *)debugNativeFramePreparationState;
@@ -2664,9 +2752,27 @@ __attribute__((objc_subclassing_restricted))
 - (NSString *)debugLastFacePBRRefusal;
 - (NSDictionary<NSString *, id> *)debugTapAtWorldPointX:(double)x y:(double)y z:(double)z
     NS_SWIFT_NAME(debugTapAtWorldPoint(x:y:z:));
+//! Fable review 20, check j: the same tap through the Move arrows' "select
+//! behind" walk, as when a tap began on the selected part's arrows.
+- (NSDictionary<NSString *, id> *)debugTapBehindMoveArrowsAtWorldPointX:(double)x y:(double)y z:(double)z
+    NS_SWIFT_NAME(debugTapBehindMoveArrowsAtWorldPoint(x:y:z:));
+//! Detection only, at UIKit's rounded projected pixel: the viewer's own hit
+//! test (the MoveTo the Shell and Cut/Join/Overlap taps read), nothing selected.
+//! Answers the detected part ("entity"), its face index and the face the exact
+//! ray meets first on that part ("rayFace").
+- (NSDictionary<NSString *, id> *)debugDetectAtWorldPointX:(double)x y:(double)y z:(double)z
+    NS_SWIFT_NAME(debugDetectAtWorldPoint(x:y:z:));
+//! Fable review 17, finding 4 (DEBUG): milliseconds the edge-on rule's exact
+//! ray takes on one part of about faceCount faces; -1 when it could not run.
++ (double)debugEdgeOnRayMillisecondsWithFaceCount:(NSInteger)faceCount
+    NS_SWIFT_NAME(debugEdgeOnRayMilliseconds(faceCount:));
 //! Replay a reported camera eye without changing its direction or any model/selection state.
 - (BOOL)debugMoveCameraEyeX:(double)x y:(double)y z:(double)z
     NS_SWIFT_NAME(debugMoveCameraEye(x:y:z:));
+//! Turn the camera about its own up axis through its centre by degrees (Fable
+//! review 17, finding 2: a view turned slightly off an exact top view).
+- (BOOL)debugTurnCameraDegrees:(double)degrees
+    NS_SWIFT_NAME(debugTurnCamera(degrees:));
 //! Valid imported BRep fixture: Shell-3 cup with an upright R22/r4.5 half-ring.
 - (nullable NSData *)debugJoinedHalfRingCupFixtureData;
 - (nullable NSData *)debugHalfRingHandleFixtureData;
@@ -2815,6 +2921,15 @@ __attribute__((objc_subclassing_restricted))
 #endif
 
 - (void)addTestPrimitives;
+//! Lesson "Do it for me" on a Bevel card (every build): picks the part's edges by topology number in Edge mode, as
+//! taps would; NO (nothing picked) when the part, the mode or a number does not fit.
+- (BOOL)lessonSelectEdgeTopologyIndicesWithEntityIdentifier:(NSString *)entityIdentifier
+    edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices
+    NS_SWIFT_NAME(lessonSelectEdges(entityIdentifier:edgeTopologyIndices:));
+//! The part's edges in topology order: a straight edge's ends [x0,y0,z0,x1,y1,z1] (placed, document units), an
+//! empty array for any other edge.
+- (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier
+    NS_SWIFT_NAME(lessonEdgeSegments(entityIdentifier:));
 
 - (Core3DEdgeTreatmentCapture *)captureEdgeTreatment:(NSString *)entityIdentifier
     expected:(Core3DSceneSnapshot *)expected NS_SWIFT_NAME(captureEdgeTreatment(entityIdentifier:expected:));

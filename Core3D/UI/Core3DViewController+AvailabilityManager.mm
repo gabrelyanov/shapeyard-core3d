@@ -12,6 +12,9 @@
 #include "GLViewController+Trick.h"
 
 #include <TDF_LabelMap.hxx>
+#include <AIS_Shape.hxx>
+#include <SelectMgr_EntityOwner.hxx>
+#include <Standard_ErrorHandler.hxx>
 
 namespace {
 
@@ -170,6 +173,16 @@ Core3DModelCapability DocumentExportCapabilities(
     addIfSupported(
         OcctGeometryExportFormat::Step,
         Core3DModelCapabilityExportSTEP);
+    // Fix list A8: STEP holds solid parts only. When the parts the user has
+    // not hidden are all mesh parts there is nothing for STEP to hold.
+    if ((capabilities & Core3DModelCapabilityExportSTEP) != 0) {
+        const Standard_Integer shown = document->ShownRootGeometryKinds();
+        if ((shown & OcctRootHoldsMesh) != 0
+            && (shown & OcctRootHoldsSolid) == 0) {
+            capabilities = static_cast<Core3DModelCapability>(
+                capabilities & ~Core3DModelCapabilityExportSTEP);
+        }
+    }
     return static_cast<Core3DModelCapability>(
         capabilities & kAllExportCapabilities);
 }
@@ -530,6 +543,104 @@ Core3DModelCapability DocumentExportCapabilities(
     }
 }
 
+- (BOOL)bevelTooDetailed {
+    if (![NSThread isMainThread] || GLController == nil) {
+        return NO;
+    }
+    try {
+        const std::shared_ptr<core3d::Core3DViewer> viewer =
+            GLController.viewer;
+        const std::shared_ptr<core3d::ShapeInteractor> shapeInteractor =
+            viewer == nullptr ? nullptr : viewer->getShapeInteractor();
+        return shapeInteractor != nullptr
+            && CapabilitiesAllowGizmo(self.selectedModelCapabilities,
+                                      PrimitiveGizmoTypeChamfer)
+            && shapeInteractor->bevelSelectionTooDetailed();
+    } catch (...) {
+        return NO;
+    }
+}
+
+- (BOOL)bevelAllRound {
+    if (![NSThread isMainThread] || GLController == nil) {
+        return NO;
+    }
+    try {
+        const std::shared_ptr<core3d::Core3DViewer> viewer =
+            GLController.viewer;
+        const std::shared_ptr<core3d::ShapeInteractor> shapeInteractor =
+            viewer == nullptr ? nullptr : viewer->getShapeInteractor();
+        return shapeInteractor != nullptr
+            && CapabilitiesAllowGizmo(self.selectedModelCapabilities,
+                                      PrimitiveGizmoTypeChamfer)
+            && shapeInteractor->bevelSelectionAllRound();
+    } catch (...) {
+        return NO;
+    }
+}
+
+- (BOOL)singleSelectedPartIsMesh {
+    // Store-build twin of what debugTopologySelectionState reports as
+    // selectedCount 1, selectedKind Object, presentationRepresentation
+    // TriangleMesh (R10-F4: the column keeps a mesh part's other cells dimmed
+    // with a reason). Read-only; fails closed (NO) off-main or on any doubt.
+    if (![NSThread isMainThread] || GLController == nil) {
+        return NO;
+    }
+    try {
+        OCC_CATCH_SIGNALS
+        const std::shared_ptr<core3d::Core3DViewer> viewer =
+            GLController.viewer;
+        if (viewer == nullptr) {
+            return NO;
+        }
+        const std::shared_ptr<core3d::ShapeInteractor> shapeInteractor =
+            viewer->getShapeInteractor();
+        const Handle(OcctDocument) document = viewer->getDocument();
+        const Handle(AIS_InteractiveContext)& context =
+            viewer->AisContext();
+        if (shapeInteractor == nullptr || document.IsNull()
+            || document->Document().IsNull() || context.IsNull()
+            || shapeInteractor->getSelectionMode()
+                != core3d::ShapeSelectionMode::WholeShape
+            || !shapeInteractor->selectionModeAuthorityIsExact()) {
+            return NO;
+        }
+        Standard_Size selectedCount = 0;
+        OcctGeometryRepresentation representation =
+            OcctGeometryRepresentation::Invalid;
+        for (context->InitSelected(); context->MoreSelected();
+             context->NextSelected()) {
+            const Handle(SelectMgr_EntityOwner) owner =
+                context->SelectedOwner();
+            const Handle(AIS_Shape) presentation =
+                Handle(AIS_Shape)::DownCast(context->SelectedInteractive());
+            if (owner.IsNull() || !owner->HasSelectable()
+                || presentation.IsNull() || presentation->Shape().IsNull()
+                || owner->Selectable() != presentation) {
+                continue;
+            }
+            const TDF_Label label = document->ShapeLabel(presentation);
+            if (label.IsNull()) {
+                continue;
+            }
+            const OcctGeometryRepresentation labelRepresentation =
+                document->GeometryRepresentationForLabel(label);
+            if (labelRepresentation == OcctGeometryRepresentation::Invalid
+                || document->EntityIdentifierForLabel(label).empty()) {
+                continue;
+            }
+            if (++selectedCount == 1) {
+                representation = labelRepresentation;
+            }
+        }
+        return selectedCount == 1
+            && representation == OcctGeometryRepresentation::TriangleMesh;
+    } catch (...) {
+        return NO;
+    }
+}
+
 - (BOOL)canExportType:(ExportType)exportType {
     if (![NSThread isMainThread] || GLController == nil) {
         return NO;
@@ -550,6 +661,28 @@ Core3DModelCapability DocumentExportCapabilities(
         return (capabilities & required) == required;
     } catch (...) {
         return NO;
+    }
+}
+
+- (NSInteger)stepLeftOutMeshPartCount {
+    if (![NSThread isMainThread] || GLController == nil) {
+        return 0;
+    }
+    try {
+        const std::shared_ptr<core3d::Core3DViewer> viewer =
+            GLController.viewer;
+        if (viewer == nullptr || viewer->hasUnresolvedEdit()) {
+            return 0;
+        }
+        const Handle(OcctDocument) document = viewer->getDocument();
+        if (document.IsNull()) {
+            return 0;
+        }
+        Standard_Integer meshOnly = 0;
+        document->ShownRootGeometryKinds(&meshOnly);
+        return static_cast<NSInteger>(meshOnly);
+    } catch (...) {
+        return 0;
     }
 }
 

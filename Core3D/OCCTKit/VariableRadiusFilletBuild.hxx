@@ -34,6 +34,7 @@
 #include <gp_Lin.hxx>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <locale>
 #include <set>
@@ -471,7 +472,8 @@ inline bool measuredSection(const TopoDS_Shape& shape, const OrientedEdgeAnchor&
     section.Approximation(Standard_False); section.Build();
     if (!section.IsDone()) return false;
     TopTools_IndexedMapOfShape edges; TopExp::MapShapes(section.Shape(), TopAbs_EDGE, edges);
-    unsigned matchesFound = 0;
+    unsigned matchesFound = 0, nearestCount = 0;
+    double nearestDistance = std::numeric_limits<double>::infinity();
     for (int index = 1; index <= edges.Extent(); ++index) {
         BRepAdaptor_Curve curve(TopoDS::Edge(edges(index)));
         double radius = 0;
@@ -504,9 +506,22 @@ inline bool measuredSection(const TopoDS_Shape& shape, const OrientedEdgeAnchor&
         // independently measured section as evidence and bound it against the
         // authored value; the kernel law itself is checked separately below.
         if (radius < expectedRadius * .5 || radius > expectedRadius * 2) continue;
-        measured = radius; ++matchesFound;
+        // Round 17 model 11, M11-2: the plane can also cut another round of
+        // the same part (a Ramp on the opposite edge of a narrow cap). The
+        // new round is the one whose arc lies nearest the edge it replaces.
+        const double first = curve.FirstParameter(), last = curve.LastParameter();
+        if (!std::isfinite(first) || !std::isfinite(last)) continue;
+        const double distance = curve.Value(0.5 * (first + last)).Distance(pin);
+        if (!std::isfinite(distance) || distance > expectedRadius * 2 + tolerance) continue;
+        ++matchesFound;
+        if (distance < nearestDistance - tolerance) {
+            nearestDistance = distance; measured = radius; nearestCount = 1;
+        } else if (std::abs(distance - nearestDistance) <= tolerance) {
+            ++nearestCount;
+        }
     }
-    return matchesFound == 1;
+    if (nearestCount != 1) measured = 0;
+    return matchesFound >= 1 && nearestCount == 1;
 }
 
 inline bool selfIntersectionFree(const TopoDS_Shape& shape) {

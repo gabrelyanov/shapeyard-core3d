@@ -6,6 +6,7 @@
 //
 
 #include "ObjectInteractor.hpp"
+#include <os/log.h>
 #include "OrdinaryEditController.hpp"
 #include "../OCCTKit/ReceiptRecord.hxx"
 #include "../OCCTKit/RetainedEdgeTreatmentBuild.hxx"
@@ -51,6 +52,7 @@
 #include <TDF_Attribute.hxx>
 #include <TDF_ChildIterator.hxx>
 #include <TDF_LabelSequence.hxx>
+#include <TDF_TagSource.hxx>
 #include <TDataStd_Integer.hxx>
 #include <TDataStd_Real.hxx>
 #include <TDataStd_Name.hxx>
@@ -788,6 +790,49 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 				return Standard_False;
 			} catch (...) {
 				return Standard_True;
+			}
+		}
+
+		// R13F-1 (25 Nov): Mirror carries plain face looks onto its copy. A part
+		// with no styled sub-shape is admitted as before, with no looks. A styled
+		// part is admitted only when every styled sub-shape is a face in the one
+		// scalar look form that Duplicate and Repeat copy; a colour, a layer, a
+		// hidden sub-shape, an edge look or a picture on a face still refuses.
+		Standard_Boolean CaptureMirrorFaceFinishes(
+			const Handle(OcctDocument)& theOwner,
+			const TDF_Label& theDefinition,
+			const Standard_Size theMaximumLabels,
+			std::vector<LinearArrayFaceFinish>& theFinishes) noexcept {
+			theFinishes.clear();
+			try {
+				const Handle(TDocStd_Document) aDocument = theOwner.IsNull()
+					? Handle(TDocStd_Document)() : theOwner->Document();
+				if (!HasStyledMirrorSubshape(
+						aDocument, theDefinition, theMaximumLabels)) {
+					return Standard_True;
+				}
+				return CaptureDuplicateFaceFinishes(
+						theOwner, theDefinition, theMaximumLabels, theFinishes)
+					&& !theFinishes.empty();
+			} catch (...) {
+				theFinishes.clear();
+				return Standard_False;
+			}
+		}
+
+		// The source's face looks are still exactly the ones the preview read.
+		Standard_Boolean MirrorFaceFinishesAreCurrent(
+			const Handle(OcctDocument)& theOwner,
+			const TDF_Label& theDefinition,
+			const Standard_Size theMaximumLabels,
+			const std::vector<LinearArrayFaceFinish>& theExpected) noexcept {
+			try {
+				std::vector<LinearArrayFaceFinish> aCurrent;
+				return CaptureMirrorFaceFinishes(
+						theOwner, theDefinition, theMaximumLabels, aCurrent)
+					&& DuplicateFaceFinishesMatch(theExpected, aCurrent);
+			} catch (...) {
+				return Standard_False;
 			}
 		}
 
@@ -1705,7 +1750,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                     || actualEnclosure.IsCurrent(document, duplicate.resultLabel) != duplicate.originalEnclosureCurrent
                     || !myDoc->CaptureObjectNameStateForLabel(duplicate.resultLabel, actualName)
                     || actualName.namePresent != duplicate.originalName.namePresent
-                    || (actualName.namePresent && !actualName.name.IsEqual(duplicate.originalName.name))
+                    || (actualName.namePresent && !actualName.name.IsEqual(duplicate.copyName))
                     || !actualProfile.IsEqual(duplicate.candidateProfile)
                     || actualProfile.IsCurrent(document, duplicate.resultLabel) != duplicate.originalProfileCurrent
                     || duplicate.expectedShape.IsNull()
@@ -1999,10 +2044,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 // Route B1 (CTO 15 Nov 10:39): a standalone saved Hole is
                 // copied as a plain solid; the source keeps its record.
                 // R2-N02 (CTO 20 Nov 01:10): so is an ordinary joined part.
+                // R14F-3 (25 Nov): so is a Tube made along a Path.
                 const bool savedCutCopiedPlain = (retained_solid::HasRecord(label)
                         && myDoc->CanBakeSavedCutForFaceEdit(label))
                     || (composite_recipe::HasRecord(label)
-                        && myDoc->CanBakeBooleanResultForFaceEdit(label));
+                        && (myDoc->CanBakeBooleanResultForFaceEdit(label)
+                            || myDoc->CanCopySpatialSweepAsPlainSolid(label)));
 #if DEBUG
                 g_duplicatePlainBits = (retained_solid::HasRecord(label) ? 1 : 0)
                     | (myDoc->CanBakeSavedCutForFaceEdit(label) ? 2 : 0)
@@ -2101,7 +2148,11 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         double metersPerUnit = 0;
         bool hasLengthUnit = false;
         if (!ReadMirrorDocumentUnits(doc, metersPerUnit, hasLengthUnit)) { return; }
-        const double nudge = std::max(w, 0.001 / metersPerUnit);
+        // Round 10 F11: the step is that width rounded UP to 0.1 mm, so a copy
+        // of a 5.998 mm part lands 6 mm along, not at 180,998 mm.
+        const double widthMillimetres = w * metersPerUnit * 1000.0;
+        const double stepMillimetres = std::max(1.0, std::ceil(widthMillimetres * 10.0 - 1e-6) / 10.0);
+        const double nudge = stepMillimetres / (1000.0 * metersPerUnit);
         if (!std::isfinite(nudge) || nudge <= 0.0
             || nudge > limits::kMaximumModelCoordinateMagnitude) { return; }
         const gp_Vec aDisplacement(nudge, 0.0, 0.0);
@@ -2110,6 +2161,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         
         CORE3D_DUPLICATE_STEP(50);
 		std::vector<DuplicatePendingResult> duplicates;
+        std::vector<TCollection_ExtendedString> reservedCopyNames;
         core3d::retained_edge_treatment::ReplayBudget treatmentBudget;
 		try {
 			for (const DuplicateSource& source : sources) {
@@ -2220,6 +2272,10 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 duplicate.expectedReferenceAxis = source.referenceAxis;
                 duplicate.originalProfile = source.savedProfile;
                 duplicate.originalName = source.name;
+                if (source.name.namePresent) {
+                    duplicate.copyName = myDoc->NextFreeCopyName(source.name.name, reservedCopyNames);
+                    reservedCopyNames.push_back(duplicate.copyName);
+                }
                 duplicate.originalOwnerShape = source.ownerShape;
                 duplicate.originalProfileCurrent = source.profileCurrent;
                 duplicate.originalSweepLoft = source.sweepLoft;
@@ -2570,10 +2626,11 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                     retainRetryableOrUnknown(); return;
                 }
                 duplicate.sweepLoftCandidateSealed = true;
-                // Preserve authored names and their absence on each independent
-                // part. Closed-commit recovery compares this exact source state.
+                // A named part's copy takes the next free number ("Sight" ->
+                // "Sight 2", Round 10 F11); an unnamed part's copy stays unnamed.
+                // Closed-commit recovery compares this exact staged name.
                 if (duplicate.originalName.namePresent) {
-                    TDataStd_Name::Set(label, duplicate.originalName.name);
+                    TDataStd_Name::Set(label, duplicate.copyName);
                 } else {
                     label.ForgetAttribute(TDataStd_Name::GetID());
                 }
@@ -3610,6 +3667,11 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 samples.push_back(sample);
                 _debugGestureTrace.push_back(std::move(trace));
             }
+            if (_debugReplayLeavesGestureHeld) {
+                // R14F-5 check: no lift here; the caller ends the held drag.
+                _debugReplayLeavesGestureHeld = false;
+                return true;
+            }
             if (cancel) cancelInteraction(); else finishInteraction();
             // Read authority after reconciliation, even if it aborted the batch.
             for (std::size_t index = 0; index < traceLabels.size(); ++index) {
@@ -3629,17 +3691,59 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     }
 #endif
 
+    // R14F-5 probe (25 Nov 2026): one log line whenever a handle drag is thrown
+    // away, naming the exit. Main thread only. No behaviour change.
+    // mode: 1 arrow, 2 turn ring, 3 side square, 4 Scale ball
+    // (AIS_ManipulatorMode). stage: 0 = cancelled from outside the touch-up,
+    // 1 = before the change check, 2 = before the per-part checks,
+    // 3 = before the request is built, 4 = handed to the edit controller.
+    static int sGestureFinishStage = 0;
+    // The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by
+    // "+", read by the app's UI-test telemetry (no "-" in it). Main thread only.
+    static char sGestureDropTrace[320] = "";
+    static void NoteGestureTrace(const char* site, int mode, int detail) noexcept {
+        char entry[48];
+        snprintf(entry, sizeof entry, "%s:m%d:s%d:d%d", site, mode < 0 ? 99 : mode,
+                 sGestureFinishStage, detail < 0 ? 99 : detail);
+        while (strlen(sGestureDropTrace) + strlen(entry) + 2 > sizeof sGestureDropTrace) {
+            char* next = strchr(sGestureDropTrace, '+');
+            if (next == nullptr) { sGestureDropTrace[0] = 0; break; }
+            memmove(sGestureDropTrace, next + 1, strlen(next + 1) + 1);
+        }
+        if (sGestureDropTrace[0] != 0) { strcat(sGestureDropTrace, "+"); }
+        strcat(sGestureDropTrace, entry);
+    }
+    static void NoteGestureDropped(const char* site, int mode, int detail) noexcept {
+        os_log(OS_LOG_DEFAULT,
+               "SHAPEYARD_GESTURE_DROPPED site=%{public}s mode=%d stage=%d detail=%d",
+               site, mode, sGestureFinishStage, detail);
+        NoteGestureTrace(site, mode, detail);
+    }
+    extern "C" __attribute__((visibility("default"), used))
+    void ShapeyardDebugNoteGestureTrace(const char* site, int mode, int detail) {
+        NoteGestureTrace(site, mode, detail);
+    }
+    extern "C" __attribute__((visibility("default"), used))
+    const char* ShapeyardDebugGestureDropTrace(void) {
+        return sGestureDropTrace[0] != 0 ? sGestureDropTrace : "none";
+    }
+
     void ObjectInteractor::finishInteraction() {
         // Declared before GestureStateReset: notification follows both the
         // history reconciliation and the active-gesture flag reset on exit.
         GeometrySnapTerminalNotification notification{*this};
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
+        sGestureFinishStage = 1;
+        struct StageReset final { ~StageReset() noexcept { sGestureFinishStage = 0; } } aStageReset;
+        NoteGestureTrace("fin", _manipulator.IsNull() ? 99 : int(_manipulator->ActiveMode()),
+                         _manipulatorGestureActive ? 1 : 0);
         if (!_manipulatorRotationAllowed && !_manipulator.IsNull()
             && _manipulator->ActiveMode() == AIS_MM_Rotation) {
             cancelInteraction();
             return;
         }
 		if (hasUnresolvedEdit()) {
+			NoteGestureTrace("unresolved", 99, 0);
 			_manipulatorGestureActive = false;
 			return;
 		}
@@ -3717,6 +3821,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 				return;
 			}
 
+            sGestureFinishStage = 2;
             auto doc = myDoc->ChangeDocument();
 			if (doc.IsNull() || doc->HasOpenCommand()) {
 				cancelInteraction();
@@ -3778,6 +3883,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 
             // The viewer-owned typed controller owns staging, reconciliation,
             // selection/gizmo repair and exactly-once publication.
+            sGestureFinishStage = 3;
             const auto controller = _ordinaryEditController.lock();
             if (!controller) { cancelInteraction(); return; }
             OrdinaryTransformOperation operation;
@@ -3829,6 +3935,17 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                         rotation.delta = _manipulator->GestureTransformation();
                         request.rotationAroundPivot = rotation;
                         request.transform = rotation.delta * before.transform;
+                    } else if (activeMode == AIS_MM_Scaling) {
+                        // M14-1 (build 12 matrix): a one-axis Scale handle rebuilds the solid,
+                        // as a size typed in By numbers does, but sent no map of old geometry
+                        // onto new. The commit then kept a face's own colour only on faces
+                        // that did not move: the orange cylinder of a joined part turned
+                        // blue, a red top turned grey. Send the map the preview was built
+                        // with. No map (nothing rebuilt): exactly as before.
+                        const auto& maps = _manipulator->axisScaleMaps();
+                        const auto map = maps.find(Handle(AIS_InteractiveObject)(change.first));
+                        if (map != maps.end() && !request.shape.IsEqual(before.shape))
+                            request.faceColourMap = map->second;
                     }
 #ifdef DEBUG
                     if (_debugGestureTraceActive && !_debugGestureTrace.empty()) {
@@ -3841,18 +3958,26 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 #endif
                     requests.push_back(std::move(request));
                 }
+                sGestureFinishStage = 4;
                 OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
                 auto lease = controller->beginTransform(requests, &failure);
                 if (!lease) {
+                    NoteGestureDropped("controller-begin", int(activeMode), int(failure));
                     // An uncertain begin retains authority; only a definitive
                     // rejection/no-op permits cancelling the transient preview.
                     if (!controller->blocksNormalWork()) { cancelInteraction(); }
                     return;
                 }
-                (void)lease.stageAndCommit();
+                const OrdinaryEditResult aCommitted = lease.stageAndCommit();
+                if (aCommitted != OrdinaryEditResult::Committed) {
+                    NoteGestureDropped("controller-commit", int(activeMode), int(aCommitted));
+                } else {
+                    NoteGestureTrace("stored", int(activeMode), 1);
+                }
                 // Do not roll back from a commit Boolean/exception or publish
                 // here. The retained controller resolves the durable outcome.
             } catch (...) {
+                NoteGestureDropped("exception", int(activeMode), -1);
                 if (!controller->blocksNormalWork()) { cancelInteraction(); }
             }
         }
@@ -3861,6 +3986,10 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     void ObjectInteractor::cancelInteraction() {
         GeometrySnapTerminalNotification notification{*this};
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
+        if (_manipulatorGestureActive && !_manipulator.IsNull()) {
+            NoteGestureDropped("cancel", int(_manipulator->ActiveMode()),
+                               _manipulator->HasActiveTransformation() ? 1 : 0);
+        }
 		if (hasUnresolvedEdit()) {
 			_manipulatorGestureActive = false;
 			return;
@@ -4358,44 +4487,66 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 }
 
     bool ObjectInteractor::captureOrdinaryVisibilityAuthority(OrdinaryVisibilityLedger& ledger) const noexcept {
+#ifdef DEBUG
+        // Fix list A9 ("Group unavailable" at host-admit): which check refused. Debug builds only.
+        _debugLastVisibilityAuthorityRefusal = "";
+        _debugLastVisibilityAuthorityRecord = -1;
+        const auto why = [&](const char* reason, int record) {
+            _debugLastVisibilityAuthorityRefusal = reason; _debugLastVisibilityAuthorityRecord = record;
+        };
+#else
+        const auto why = [](const char*, int) {};
+#endif
         try {
-            if (ledger.records.empty() || ledger.records.size() > 1024
-                || !captureOrdinaryNameAuthority(ledger.authority)) { return false; }
+            if (ledger.records.empty() || ledger.records.size() > 1024) { why("records-count", -1); return false; }
+            if (!captureOrdinaryNameAuthority(ledger.authority)) { why("name-authority", -1); return false; }
             ledger.selectedObjects.clear();
+            int selectedIndex = 0;
             for (const auto& selected : ledger.authority.selectedPresentations) {
                 OcctObjectNameState state;
-                if (!myDoc->CaptureObjectNameStateForLabel(myDoc->ShapeLabel(selected.presentation), state)
-                    || !myDoc->IsPresentationEditable(selected.presentation)
-                    || !selected.shape.IsEqual(state.object.shape)) { return false; }
-                for (int row = 1; row <= 3; ++row) {
-                    for (int column = 1; column <= 4; ++column) {
-                        if (selected.transform.Value(row, column) != state.object.transform.Value(row, column)) { return false; }
-                    }
+                if (!myDoc->CaptureObjectNameStateForLabel(myDoc->ShapeLabel(selected.presentation), state)) {
+                    why("selected-name-capture", selectedIndex); return false;
+                }
+                if (!myDoc->IsPresentationEditable(selected.presentation)) { why("selected-not-editable", selectedIndex); return false; }
+                if (!selected.shape.IsEqual(state.object.shape)) { why("selected-shape-differs", selectedIndex); return false; }
+                // Fix list A9: same tolerance as the member check below. After In a circle (rotated copies), Undo and
+                // Redo, a selected copy's drawn placement and its saved placement differ by rounding only, and the
+                // exact comparison refused Hide group with "Group unavailable".
+                if (TransformDiffers(selected.transform, state.object.transform)) {
+                    why("selected-transform-differs", selectedIndex); return false;
                 }
                 ledger.selectedObjects.push_back(state);
+                ++selectedIndex;
             }
             AIS_ListOfInteractive displayed;
             myContext->DisplayedObjects(AIS_KOI_Shape, -1, displayed);
-            if (displayed.Extent() > 50000) { return false; }
+            if (displayed.Extent() > 50000) { why("too-many-displayed", -1); return false; }
             ledger.targetPresentations.clear();
+            int recordIndex = 0;
             for (const auto& record : ledger.records) {
                 Handle(AIS_Shape) found;
                 for (AIS_ListIteratorOfListOfInteractive it(displayed); it.More(); it.Next()) {
                     const auto presentation = Handle(AIS_Shape)::DownCast(it.Value());
                     if (presentation.IsNull()
                         || !myDoc->ShapeLabel(presentation).IsEqual(record.previous.object.object.label)) { continue; }
-                    if (!found.IsNull() || !myDoc->IsPresentationEditable(presentation)
-                        || !presentation->Shape().IsEqual(record.previous.object.object.shape)
-                        || TransformDiffers(presentation->LocalTransformation(), record.previous.object.object.transform)) {
-                        return false;
+                    if (!found.IsNull()) { why("target-drawn-twice", recordIndex); return false; }
+                    if (!myDoc->IsPresentationEditable(presentation)) { why("target-not-editable", recordIndex); return false; }
+                    if (!presentation->Shape().IsEqual(record.previous.object.object.shape)) {
+                        why("target-shape-differs", recordIndex); return false;
+                    }
+                    if (TransformDiffers(presentation->LocalTransformation(), record.previous.object.object.transform)) {
+                        why("target-transform-differs", recordIndex); return false;
                     }
                     found = presentation;
                 }
-                if (record.previous.IsEffectivelyVisible() != !found.IsNull()) { return false; }
+                if (record.previous.IsEffectivelyVisible() != !found.IsNull()) {
+                    why(found.IsNull() ? "target-visible-not-drawn" : "target-hidden-but-drawn", recordIndex); return false;
+                }
                 ledger.targetPresentations.push_back(found);
+                ++recordIndex;
             }
             return true;
-        } catch (...) { return false; }
+        } catch (...) { why("exception", -1); return false; }
     }
 
     bool ObjectInteractor::repairOrdinaryVisibilityPresentation(
@@ -5868,8 +6019,14 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
             }
             // Route B1 (CTO 15 Nov 10:39): a standalone saved Hole is mirrored
             // as a plain solid; the source keeps its record.
-            const bool savedCutCopiedPlain = retained_solid::HasRecord(source->second)
-                && myDoc->CanBakeSavedCutForFaceEdit(source->second);
+            // R13F-1 (25 Nov): so is an ordinary joined part (a Join that keeps
+            // its two parts), by the rule Duplicate has used since R2-N02.
+            const bool savedCutCopiedPlain = (retained_solid::HasRecord(source->second)
+                    && myDoc->CanBakeSavedCutForFaceEdit(source->second))
+                || (composite_recipe::HasRecord(source->second)
+                    && (myDoc->CanBakeBooleanResultForFaceEdit(source->second)
+                        // R14F-3 (25 Nov): and a Tube made along a Path.
+                        || myDoc->CanCopySpatialSweepAsPlainSolid(source->second)));
             profileRequests.push_back({source->second, 1, !profile.label.IsNull(),
                                        !enclosure.label.IsNull(), !enclosure.label.IsNull(),
                                        true, true, false, false, savedCutCopiedPlain});
@@ -5912,6 +6069,9 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 				myDoc->ReadReferenceAxisForLabel(
 					sourceLabel, aSourceReferenceAxis);
 			Standard_Size sourceNodeCount = 0;
+			// R13F-1: face looks of the source (empty for an unpainted part).
+			std::vector<LinearArrayFaceFinish> sourceFaceFinishes;
+			std::vector<LinearArrayFaceFinish> resultFaceFinishes;
 			if (sourceStoredShape.IsNull()
 				|| !sourceStoredShape.IsEqual(shape->Shape())
 				|| sourceEntityIdentifier.empty()
@@ -5921,10 +6081,11 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 				|| TransformDiffers(
 					myDoc->ObjectTransformForLabel(sourceLabel),
 					aTrsfSelected)
-				|| HasStyledMirrorSubshape(
-					aSourceDocument,
+				|| !CaptureMirrorFaceFinishes(
+					myDoc,
 					sourceLabel,
-					kMaxMirrorSourceTopologyNodes)
+					kMaxMirrorSourceTopologyNodes,
+					sourceFaceFinishes)
 				|| !CountBoundedMirrorTopology(
 					sourceStoredShape,
 					aPerSourceLimit,
@@ -5937,8 +6098,11 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 			anAggregateTopologyNodes += sourceNodeCount;
             OcctObjectNameState profileOwner;
             pattern_recipe_clone::Source sweepLoft;
-            const bool savedCutCopiedPlain = retained_solid::HasRecord(sourceLabel)
-                && myDoc->CanBakeSavedCutForFaceEdit(sourceLabel);
+            const bool savedCutCopiedPlain = (retained_solid::HasRecord(sourceLabel)
+                    && myDoc->CanBakeSavedCutForFaceEdit(sourceLabel))
+                || (composite_recipe::HasRecord(sourceLabel)
+                    && (myDoc->CanBakeBooleanResultForFaceEdit(sourceLabel)
+                        || myDoc->CanCopySpatialSweepAsPlainSolid(sourceLabel)));
             if (!myDoc->CaptureObjectNameStateForLabel(sourceLabel, profileOwner)
                 || !pattern_recipe_clone::Capture(aSourceDocument, sourceLabel, sweepLoft,
                     savedCutCopiedPlain))
@@ -5948,6 +6112,13 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
             const bool sourceHasTreatment = !originalProfile.label.IsNull()
                 && originalProfile.label.IsAttribute(
                     retained_edge_treatment::AttributeID());
+            // R13F-1: face looks are carried only onto the copy of a plain body,
+            // whose faces map one to one through the reflection. A painted part
+            // with a recipe of its own stays refused, as before.
+            if (!sourceFaceFinishes.empty()
+                && (!originalProfile.label.IsNull() || !originalEnclosure.label.IsNull()
+                    || sweepLoft.family != pattern_recipe_clone::Family::None))
+                return Standard_False;
             double documentMetersPerUnit = 0;
             bool documentLengthUnitPresent = false;
             if (!ReadMirrorDocumentUnits(aSourceDocument, documentMetersPerUnit,
@@ -6023,6 +6194,22 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                         ? Standard_False : Standard_True,
 				    Standard_False);
                 TopoDS_Shape mirrored = aBRepTrsf.Shape();
+                // R13F-1: where each painted face lands in the reflected solid,
+                // by its place in the face order (the probe below may rebuild
+                // the solid from bytes; that keeps the order, as Duplicate's
+                // own round trip relies on).
+                TopTools_IndexedMapOfShape reflectedFaces;
+                std::vector<Standard_Integer> finishFaceIndices;
+                if (!sourceFaceFinishes.empty()) {
+                    if (!aBRepTrsf.IsDone() || mirrored.IsNull()) return Standard_False;
+                    TopExp::MapShapes(mirrored, TopAbs_FACE, reflectedFaces);
+                    for (const auto& finish : sourceFaceFinishes) {
+                        const Standard_Integer index = reflectedFaces.FindIndex(
+                            aBRepTrsf.ModifiedShape(finish.face));
+                        if (index <= 0) return Standard_False;
+                        finishFaceIndices.push_back(index);
+                    }
+                }
                 if (originalProfile.label.IsNull() && originalEnclosure.label.IsNull()
                     && sweepLoft.family == pattern_recipe_clone::Family::None) {
                     // Retain existing rotated Mirror behavior if the bounded
@@ -6031,8 +6218,26 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                     (void)StabilizeOrdinaryMirrorResult(mirrored,
                         anAggregateLimit - anAggregateTopologyNodes);
                 }
-                aShapePrs = new AIS_Shape(mirrored);
+                if (sourceFaceFinishes.empty()) {
+                    aShapePrs = new AIS_Shape(mirrored);
+                } else {
+                    TopTools_IndexedMapOfShape finalFaces;
+                    TopExp::MapShapes(mirrored, TopAbs_FACE, finalFaces);
+                    if (finalFaces.Extent() != reflectedFaces.Extent()) return Standard_False;
+                    for (std::size_t index = 0; index < sourceFaceFinishes.size(); ++index) {
+                        const TopoDS_Shape& face = finalFaces(finishFaceIndices[index]);
+                        if (face.IsNull() || face.ShapeType() != TopAbs_FACE
+                            || face.IsPartner(sourceFaceFinishes[index].face)) return Standard_False;
+                        for (const auto& previous : resultFaceFinishes)
+                            if (previous.face.IsSame(face)) return Standard_False;
+                        resultFaceFinishes.push_back({face, sourceFaceFinishes[index].material});
+                    }
+                    // Faces are drawn in their own look only on a coloured shape.
+                    aShapePrs = new AIS_ColoredShape(mirrored);
+                }
             }
+            // A painted part reaches this point only as a plain body (no treatment).
+            if (resultFaceFinishes.size() != sourceFaceFinishes.size()) return Standard_False;
             TopoDS_Shape preparedProfileBinding;
             std::string profileIdentifier;
             std::shared_ptr<const retained_edge_treatment::Payload>
@@ -6172,6 +6377,16 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                     && preparedSweepLoft.featureIdentifier
                         == previous.preparedSweepLoft.featureIdentifier) return Standard_False;
 			myDoc->LoadObjectMeterial(sourceLabel, aShapePrs);
+            if (!resultFaceFinishes.empty()) {
+                // The source's face looks name the source's faces. Show each
+                // colour on its reflected face; the tick writes the full look.
+                const Handle(AIS_ColoredShape) colored =
+                    Handle(AIS_ColoredShape)::DownCast(aShapePrs);
+                if (colored.IsNull()) return Standard_False;
+                colored->ClearCustomAspects();
+                for (const auto& finish : resultFaceFinishes)
+                    colored->SetCustomColor(finish.face, finish.material.BaseColor.GetRGB());
+            }
 			replacementObjects.push_back(aShapePrs);
 			replacementSources.push_back({
 				shape,
@@ -6199,6 +6414,8 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                 sweepLoft,
                 preparedSweepLoft,
 			});
+            replacementSources.back().sourceFaceFinishes = std::move(sourceFaceFinishes);
+            replacementSources.back().resultFaceFinishes = std::move(resultFaceFinishes);
 		}
 		std::vector<OcctGeometryDuplicationRequest> aSourceLabels;
 		aSourceLabels.reserve(replacementSources.size());
@@ -6206,7 +6423,8 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 			aSourceLabels.push_back({aSource.label, 1, !aSource.profileOwner.object.profile.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
-                                        true, true, false, false, aSource.sweepLoft.plainSavedCutCopy});
+                                        true, true, false, !aSource.sourceFaceFinishes.empty(),
+                                        aSource.sweepLoft.plainSavedCutCopy});
 		}
 		if (!myDoc->CanDuplicateGeometryDefinitions(aSourceLabels)) {
 			return Standard_False;
@@ -7216,11 +7434,20 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 				== AIS_SOD_Nothing) {
 				return Standard_False;
 			}
-			myContext->InitDetected();
-			for (; myContext->MoreDetected(); myContext->NextDetected()) {
+			// The detected owner first: Core3DContext::MoveTo may have passed a
+			// face seen edge-on (or a hidden trimmed cylinder wall) on to the
+			// face the ray really meets; then the rest in OCCT's order.
+			std::vector<Handle(SelectMgr_EntityOwner)> aCandidates{
+				myContext->DetectedOwner()};
+			for (myContext->InitDetected(); myContext->MoreDetected();
+				 myContext->NextDetected()) {
+				if (myContext->DetectedCurrentOwner() != aCandidates.front()) {
+					aCandidates.push_back(myContext->DetectedCurrentOwner());
+				}
+			}
+			for (const Handle(SelectMgr_EntityOwner)& aCandidate : aCandidates) {
 				const Handle(StdSelect_BRepOwner) anOwner =
-					Handle(StdSelect_BRepOwner)::DownCast(
-						myContext->DetectedCurrentOwner());
+					Handle(StdSelect_BRepOwner)::DownCast(aCandidate);
 				if (anOwner.IsNull() || !anOwner->HasShape()
 					|| anOwner->Shape().ShapeType() != TopAbs_FACE) {
 					continue;
@@ -7534,10 +7761,11 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 					|| TransformDiffers(
 						myDoc->ObjectTransformForLabel(aSource.label),
 						aSource.transform)
-					|| HasStyledMirrorSubshape(
-						aDocument,
+					|| !MirrorFaceFinishesAreCurrent(
+						myDoc,
 						aSource.label,
-						kMaxMirrorSourceTopologyNodes)
+						kMaxMirrorSourceTopologyNodes,
+						aSource.sourceFaceFinishes)
 					|| !myDoc->ShapeLabel(aSource.presentation).IsEqual(
 						aSource.label)
 					|| !myDoc->IsPresentationEditable(aSource.presentation)
@@ -7887,7 +8115,8 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 				aSourceLabels.push_back({aSource.label, 1, !aSource.profileOwner.object.profile.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
-                                        true, true, false, false, aSource.sweepLoft.plainSavedCutCopy});
+                                        true, true, false, !aSource.sourceFaceFinishes.empty(),
+                                        aSource.sweepLoft.plainSavedCutCopy});
 			}
 		} catch (...) {
 			return MirrorApplyResult::NoChange;
@@ -7933,6 +8162,8 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 			}
 #endif
 			_pendingMirrorResults.reserve(_trialMirrorObjects.size());
+			// Round 12 row 5: names already given to copies in this Mirror.
+			std::vector<TCollection_ExtendedString> aReservedCopyNames;
 			for (std::size_t anIndex = 0;
 				 anIndex < _trialMirrorObjects.size(); ++anIndex) {
 				const Handle(AIS_Shape)& aShape =
@@ -7997,6 +8228,34 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 						aPending.expectedReferenceAxis)) {
 					return retainRetryableOrUnknown();
                 }
+                // R13F-1: the copy's faces take the source's face looks inside
+                // this same command, so one Undo removes the copy with them.
+                if (!aSource.resultFaceFinishes.empty()) {
+                    const auto shapeTool = XCAFDoc_DocumentTool::ShapeTool(aDocument->Main());
+                    if (shapeTool.IsNull()) return retainRetryableOrUnknown();
+                    // Never let AddSubShape reuse the placement children (1...8)
+                    // or a record tag: the same reservation CarryFaceColours makes.
+                    const Handle(TDF_TagSource) tags = TDF_TagSource::Set(aLabel);
+                    if (tags.IsNull()) return retainRetryableOrUnknown();
+                    Standard_Integer highWater = std::max<Standard_Integer>(12, tags->Get());
+                    for (TDF_ChildIterator child(aLabel, Standard_False); child.More(); child.Next())
+                        highWater = std::max<Standard_Integer>(highWater, child.Value().Tag());
+                    tags->Set(highWater);
+                    std::vector<OcctPBRMaterialUpdate> faceUpdates;
+                    for (const auto& finish : aSource.resultFaceFinishes) {
+                        const TDF_Label faceLabel = shapeTool->AddSubShape(aLabel, finish.face);
+                        if (faceLabel.IsNull()
+                            || !XCAFDoc_ShapeTool::GetShape(faceLabel).IsEqual(finish.face))
+                            return retainRetryableOrUnknown();
+                        faceUpdates.push_back({faceLabel, finish.material});
+                    }
+                    std::vector<LinearArrayFaceFinish> storedFinishes;
+                    if (!myDoc->SaveObjectPBRMaterials(faceUpdates)
+                        || !CaptureDuplicateFaceFinishes(myDoc, aLabel,
+                            kMaxMirrorSourceTopologyNodes, storedFinishes)
+                        || !DuplicateFaceFinishesMatch(aSource.resultFaceFinishes, storedFinishes))
+                        return retainRetryableOrUnknown();
+                }
                 profile::Record candidateProfile;
                 auto stageAuthority = aSource.profileOwner.object.profile;
 #ifdef DEBUG
@@ -8049,7 +8308,14 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                     throw Standard_Failure("Injected invalid mirror enclosure unexpectedly read back");
                 }
 #endif
-                if (aSource.profileOwner.namePresent) TDataStd_Name::Set(aLabel, aSource.profileOwner.name);
+                // Round 12 row 5: a mirrored copy of a named part takes the next free
+                // number, as Duplicate and the arrays do (F11): "Box 1" -> "Box 2".
+                TCollection_ExtendedString aCopyName;
+                if (aSource.profileOwner.namePresent) {
+                    aCopyName = myDoc->NextFreeCopyName(aSource.profileOwner.name, aReservedCopyNames);
+                    aReservedCopyNames.push_back(aCopyName);
+                    TDataStd_Name::Set(aLabel, aCopyName);
+                }
                 else aLabel.ForgetAttribute(TDataStd_Name::GetID());
                 if (!pattern_recipe_clone::Stage(aDocument, aSource.sweepLoft,
                         aLabel, aSource.entityIdentifier,
@@ -8062,7 +8328,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                     || !aPending.expectedProfileOwner.object.enclosure.IsEqual(candidateEnclosure)
                     || aPending.expectedProfileOwner.namePresent != aSource.profileOwner.namePresent
                     || (aSource.profileOwner.namePresent
-                        && !aPending.expectedProfileOwner.name.IsEqual(aSource.profileOwner.name))) return retainRetryableOrUnknown();
+                        && !aPending.expectedProfileOwner.name.IsEqual(aCopyName))) return retainRetryableOrUnknown();
                 aPending.expectedProfileCurrent = candidateProfile.IsCurrent(aDocument, aLabel);
                 if (aPending.expectedProfileCurrent != aSource.profileCurrent) return retainRetryableOrUnknown();
                 aPending.expectedEnclosureCurrent = candidateEnclosure.IsCurrent(aDocument, aLabel);
@@ -8223,6 +8489,16 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 		const auto anOffsetRange = mirrorPlaneOffsetRange();
 		aState.customPlaneMinimumOffset = anOffsetRange.first;
 		aState.customPlaneMaximumOffset = anOffsetRange.second;
+		if (_customMirrorPlane.has_value()) {
+			const gp_Pnt& anOrigin = _customMirrorPlane->worldOrigin;
+			const gp_Dir& aNormal = _customMirrorPlane->worldNormal;
+			aState.customPlaneOrigin[0] = anOrigin.X();
+			aState.customPlaneOrigin[1] = anOrigin.Y();
+			aState.customPlaneOrigin[2] = anOrigin.Z();
+			aState.customPlaneNormal[0] = aNormal.X();
+			aState.customPlaneNormal[1] = aNormal.Y();
+			aState.customPlaneNormal[2] = aNormal.Z();
+		}
 		try {
 			const Handle(TDocStd_Document) aDocument = myDoc.IsNull()
 				? Handle(TDocStd_Document)()

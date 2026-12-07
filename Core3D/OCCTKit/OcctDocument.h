@@ -224,6 +224,10 @@ struct Companion {
     //! recipe records, so the measured side state is the subtree naming plus
     //! the exact named-owner bytes instead of the treatment carriers.
     bool namedOwnerCarrier = false;
+    //! Fix list A4 (CTO 29 Nov 16:20, choice a): this Ramp made the part's
+    //! saved hole a fixed size in its own command, so the side before it (and
+    //! the part after one Undo) carries that saved hole's record by design.
+    bool bakedSavedCut = false;
     //! D1028 E5-only multi-root removal arm: the removal side spans the
     //! ordered removed free-label roots (the relief owner, then every curve
     //! owner in capture order), each with its SELECTED children. When
@@ -735,6 +739,12 @@ Standard_EXPORT Standard_Boolean OcctObjectNameIsValid(
 
 //! Export formats supported directly by the persisted geometry contract.
 //! Values are bit flags returned by SupportedGeometryExportFormats().
+enum : Standard_Integer
+{
+    OcctRootHoldsSolid = 1 << 0,
+    OcctRootHoldsMesh = 1 << 1,
+};
+
 enum class OcctGeometryExportFormat : Standard_Integer
 {
     Obj = 1 << 0,
@@ -1073,8 +1083,8 @@ struct OcctGeometryDuplicationRequest
     // Repeat copies supported authored face finishes onto new subshape labels.
     // Charge those labels as well as the whole-part appearance before copying.
     bool preservesAuthoredFaceMaterials = false;
-    // Duplicate only: a part whose standalone saved Hole could be baked is
-    // copied as a plain solid; the source keeps its resizable Hole record.
+    // Duplicate, Mirror, In a row, In a circle: a part whose standalone saved
+    // Hole could be baked is copied as a plain solid; the source keeps its resizable Hole record.
     // Also an ordinary saved Join/Cut/Overlap (CanBakeBooleanResultForFaceEdit):
     // the copy is a plain solid of the same shape, the source keeps its recipe.
     bool copiesSavedCutAsPlainSolid = false;
@@ -1219,6 +1229,12 @@ public:
     //! Private export copies only: a joined / cut / overlap part becomes a plain part
     //! (its Join record is dropped) so a baked scale needs no record replay.
   Standard_EXPORT Standard_Boolean ForgetBooleanResultRecordForExport(const TDF_Label& label) noexcept;
+    //! Private export copies only, before a baked object scale: a part whose recipe record binds
+    //! its unscaled solid (Join/Cut/Overlap, Sweep and Tube, planar Sweep) becomes a plain part.
+    //! True when no such record is left (also when there was none). R16F-51: rewriting that
+    //! binding with ShapeTool::SetShape added an attribute its reader refuses, so a Sweep
+    //! resized by Uniform scale stopped every export ("Export isn't ready").
+  Standard_EXPORT Standard_Boolean ForgetRecipeRecordForScaledExport(const TDF_Label& label) noexcept;
   Standard_EXPORT OcctRetainedRecipeCoverage RetainedRecipeCoverageForLabel(
       const TDF_Label& label) const noexcept;
   //! Read-only eligibility and capture for the plain-profile compatibility
@@ -1372,8 +1388,17 @@ public:
   Standard_EXPORT Standard_Boolean CanDuplicateGeometryDefinitions(
       const std::vector<OcctGeometryDuplicationRequest>& requests) const;
   //! Return the document-wide intersection of safe export formats. Invalid or
-  //! empty documents return zero; any TriangleMesh definition removes STEP.
+  //! empty documents return zero; STEP needs at least one solid (BRep or
+  //! legacy) definition: its export leaves TriangleMesh parts out (A8).
   Standard_EXPORT Standard_Integer SupportedGeometryExportFormats() const;
+  //! OcctRootHoldsSolid / OcctRootHoldsMesh bits for one root (a part, or a
+  //! group through its components); 0 when unreadable.
+  Standard_EXPORT Standard_Integer GeometryKindsForRoot(const TDF_Label& root) const;
+  //! The same bits over every root part the user has not hidden (own
+  //! visibility, hidden layer, suppressed Repeat copy), as the export reads it.
+  //! The optional count is the number of those roots that hold only mesh.
+  Standard_EXPORT Standard_Integer ShownRootGeometryKinds(
+      Standard_Integer* meshOnlyRootCount = nullptr) const;
   Standard_EXPORT Standard_Boolean CanExportGeometry(
       OcctGeometryExportFormat format) const;
   //! Distinguish a valid committed empty document from an invalid document.
@@ -1557,6 +1582,13 @@ public:
     Standard_EXPORT Standard_Boolean StageSavedGroups(const std::vector<OcctSavedGroup>& groups) noexcept;
     Standard_EXPORT Standard_Boolean CaptureObjectNameStateForLabel(
         const TDF_Label& label, OcctObjectNameState& state) const noexcept;
+    //! Round 10 F11: the name a copy of a named part takes. The source's name
+    //! without a trailing " <number>", plus the lowest free number from 2 among
+    //! the parts' names and `reserved` ("Sight" -> "Sight 2", "Sight 2" -> "Sight 3").
+    //! Read-only. A result that would not be a valid name gives `sourceName` back.
+    Standard_EXPORT TCollection_ExtendedString NextFreeCopyName(
+        const TCollection_ExtendedString& sourceName,
+        const std::vector<TCollection_ExtendedString>& reserved) const noexcept;
     Standard_EXPORT Standard_Boolean CaptureExactFreeLabel(
         const TDF_Label& label, OcctExactLabelReceipt& receipt) const noexcept;
     Standard_EXPORT Standard_Boolean ReadExactFreeLabel(
@@ -1977,6 +2009,15 @@ public:
     //! command (Undo brings the editable result back). False for every other part.
     Standard_EXPORT Standard_Boolean BooleanResultRecordForBake(
         const TDF_Label& label, TDF_Label& record) const noexcept;
+    //! R9-C3 Ramp (A) (CTO 23 Nov 00:55): true when the part carries an editable Ramp (its
+    //! variable-radius fillet carrier, one named-data array on the label). Bevel bakes it.
+    Standard_EXPORT Standard_Boolean HasVariableRadiusFilletOwner(
+        const TDF_Label& label) const noexcept;
+    //! Drops that carrier inside the open command, so the Ramp is baked into the solid by the
+    //! command that replaces the shape; Undo brings the editable Ramp back. False (nothing
+    //! dropped) unless the label holds exactly that one carrier.
+    Standard_EXPORT Standard_Boolean ForgetVariableRadiusFilletOwner(
+        const TDF_Label& label) noexcept;
     //! The same for several parts in ONE undoable command. Cut (1): every part in
     //! `targets` loses every part in `tools`; Join (0) and Overlap (2): one target
     //! (Overlap: one tool). Every tool is removed. Main thread.
@@ -2033,9 +2074,11 @@ public:
     Standard_Boolean HoleEditSource(const TDF_Label& label, TopoDS_Shape& source,
         std::string& refusal, Standard_Boolean verified) const noexcept;
     //! Shared: writes a drilled solid as one command, as ApplyThroughHole does.
+    //! `decidedLooks` (Hole size only): faces of `result` whose look is already known; matched first.
     Standard_Boolean CommitDrilledShape(const TDF_Label& label,
         const Handle(AIS_Shape)& presentation, const TopoDS_Shape& result,
-        std::string& refusal) noexcept;
+        std::string& refusal,
+        const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>* decidedLooks = nullptr) noexcept;
     //! The prepared result (in the target's own frame) and the two entity
     //! identifiers, for an on-model preview before Apply. Read-only.
     Standard_EXPORT Standard_Boolean BooleanPairPreparedPreview(
@@ -2154,7 +2197,8 @@ public:
 #if DEBUG
     std::array<std::size_t, 3> DebugOrdinaryNamingHistoryStorage() const noexcept;
 #endif
-    enum class OrdinaryNamingFamily { Profile, UnretainedShell, SavedCutShell, BoundedCurveCreation, Removal };
+    enum class OrdinaryNamingFamily { Profile, UnretainedShell, SavedCutShell, BoundedCurveCreation, Removal,
+        BooleanResultShell };
     // Only the ordinary Delete route issues these tokens. Its command stamp
     // retains the token through exact prior/candidate settlement.
     std::shared_ptr<core3d::ordinary_naming::Record> PrepareOrdinaryRemovalNamingHistory(
@@ -2610,10 +2654,52 @@ public:
         return CanBakeSavedCutForFaceEdit(label) || CanBakeBooleanResultForFaceEdit(label);
     }
 
+    //! R14F-3 (25 Nov): a Tube made along a Path (its one current spatial-sweep
+    //! record, nothing else) may be copied as a plain solid by Duplicate,
+    //! Mirror, In a row and In a circle; the source keeps its record. Never a bake: no face tool may use
+    //! this to remove the record. Read-only.
+    Standard_Boolean CanCopySpatialSweepAsPlainSolid(const TDF_Label& label) const noexcept;
+
     //! Bake a saved Join/Cut/Overlap or standalone older cut before a face edit.
     //! Requires the face edit's open command: abort/undo restores the record.
     //! Other saved feature families are never removed by this operation.
     Standard_Boolean PrepareBooleanResultForFaceEdit(const TDF_Label& label) noexcept;
+
+    //! M15-1 (CTO 1 Dec 01:00, choice a): a Case or Profile part that keeps its
+    //! Bevel as a record (the B1 carrier on its Case or Profile record) loses
+    //! that record when Split or Push-pull replaces its shape, in the same Apply
+    //! command and before ReplaceShape: the record only rebuilds the shape it
+    //! made, so keeping it made the Apply refuse ("Could not apply"). The Bevel
+    //! stays in the shape; Undo restores the record with the old shape. No B1
+    //! record: nothing changes. An R2 record is left as it is. Requires the
+    //! face edit's open command.
+    Standard_Boolean DropKeptEdgeTreatmentForFaceEdit(const TDF_Label& label) noexcept;
+
+    //! Spin Bevel (CTO 1 Dec 07:00): a part made with Spin (a Profile record
+    //! whose outline is turned about the centre line) with no kept Bevel yet. Bevel
+    //! cannot keep its edges as a record over a turned outline (that preparation
+    //! refused every edge), so such a part is bevelled as the solid it is: the Bevel
+    //! command replaces its shape and the Spin record stays, not current (Edit spin
+    //! then says the part was changed after it was spun); Undo restores both.
+    //! CTO 1 Dec 10:50 (second Bevel): the same route also takes a part whose ONLY
+    //! record is a revolve Profile record that is no longer current (after an earlier
+    //! Bevel, or a stretch) with no kept Bevel. `current` says which state it is in,
+    //! so the Apply can check that the part is still in the state it began in.
+    Standard_Boolean IsSpunProfileForPlainBevel(const TDF_Label& label,
+                                                Standard_Boolean& current) const noexcept;
+
+    //! Shell on a Join/Cut/Overlap that keeps its parts (CanBakeBooleanResultForFaceEdit; round 11
+    //! R11I-8 and control C1a, 25 Nov): the solid Shell hollows. Such a result keeps the flat sides
+    //! its parts share in pieces (only the plain Join tidies them), so `tidied` is `solid` with
+    //! those pieces made one face each, by the plain Join's own tidy and with its guards, and
+    //! `openings` (with their face indices in `tidied`, ascending) are the faces of it that the
+    //! `picked` faces of `solid` lie on. Read-only: nothing in the document changes.
+    //! False, with empty outputs, when the part has no such record, carries a picture on a face,
+    //! has nothing to tidy, or a picked face cannot be placed for certain: Shell then works on the
+    //! stored solid, as before.
+    Standard_Boolean TidiedBooleanResultForShell(const TDF_Label& label, const TopoDS_Shape& solid,
+        const std::vector<TopoDS_Face>& picked, TopoDS_Shape& tidied,
+        std::vector<TopoDS_Face>& openings, std::vector<Standard_Size>& openingIndices) const noexcept;
 
     Standard_Boolean ReplaceShape(
         const TDF_Label& label,
