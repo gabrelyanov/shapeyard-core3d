@@ -8559,23 +8559,6 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     return @[@(position.X()), @(position.Y()), @(position.Z())];
 }
 
-- (NSArray<NSNumber *> *_Nullable)debugToolPreviewBounds {
-    if (![NSThread isMainThread] || GLController == nil
-        || GLController.viewer == nullptr) { return nil; }
-    double box[6] = {0, 0, 0, 0, 0, 0};
-    std::size_t count = 0;
-    if (!GLController.viewer->toolPreviewBounds(box, count)) { return nil; }
-    return @[@(box[0]), @(box[1]), @(box[2]), @(box[3]), @(box[4]), @(box[5]), @(count)];
-}
-
-- (NSArray<NSNumber *> *_Nullable)debugExtrusionFitBox {
-    if (![NSThread isMainThread] || GLController == nil
-        || GLController.viewer == nullptr) { return nil; }
-    double box[6] = {0, 0, 0, 0, 0, 0};
-    if (!GLController.viewer->debugExtrusionFitBox(box)) { return nil; }
-    return @[@(box[0]), @(box[1]), @(box[2]), @(box[3]), @(box[4]), @(box[5])];
-}
-
 - (NSArray<NSNumber *> *_Nullable)debugScaleHandleViewportFractions {
     if (![NSThread isMainThread] || GLController == nil
         || GLController.viewer == nullptr) { return nil; }
@@ -17131,30 +17114,6 @@ namespace core3d::part_boolean::owner { int CommitReadbackFailureCount() noexcep
             static_cast<std::uint32_t>(std::llround(size.height)),
             rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
             nullptr, false, from, upward)) {
-        return NO;
-    }
-    [GLController requestRender];
-    [self viewDidInvalidateSceneSnapshot];
-    return YES;
-}
-
-- (BOOL)frameModelAndToolPreviewsInNormalizedViewportRect:(CGRect)rect {
-    if (![NSThread isMainThread] || !_isSetuped || GLController == nil) {
-        return NO;
-    }
-    const CGSize size = GLController.drawableSize;
-    if (!std::isfinite(size.width) || !std::isfinite(size.height)
-        || size.width < 1.0 || size.height < 1.0
-        || size.width > std::numeric_limits<std::uint32_t>::max()
-        || size.height > std::numeric_limits<std::uint32_t>::max()) {
-        return NO;
-    }
-    const auto viewer = GLController.viewer;
-    if (viewer == nullptr || !viewer->frameModel(false,
-            static_cast<std::uint32_t>(std::llround(size.width)),
-            static_cast<std::uint32_t>(std::llround(size.height)),
-            rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
-            nullptr, true, nullptr, nullptr, true)) {
         return NO;
     }
     [GLController requestRender];

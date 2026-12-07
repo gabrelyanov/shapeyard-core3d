@@ -516,12 +516,6 @@ __attribute__((objc_subclassing_restricted))
                         viewFromCenter:(simd_double3)viewFromCenter
                                     up:(simd_double3)up
     NS_SWIFT_NAME(frameModel(selectedObjectsOnly:normalizedViewportRect:viewFromCenter:up:));
-//! Frame All while a tool is open: fills the rectangle with every visible part
-//! and the open tool's preview solids (Repeat copies, mirror, shell, bevel, Join
-//! parts). Camera only: no geometry, selection, operation or history change.
-//! NO (previous camera kept) when the scene cannot be read.
-- (BOOL)frameModelAndToolPreviewsInNormalizedViewportRect:(CGRect)normalizedViewportRect
-    NS_SWIFT_NAME(frameModelAndToolPreviews(normalizedViewportRect:));
 //! Focus one visible model occurrence without selecting it. The expected
 //! publication stream, document generation and model revision must still match.
 //! Camera/selection-only changes do not invalidate this read-only request.
@@ -1906,13 +1900,6 @@ __attribute__((objc_subclassing_restricted))
 //! Exact current attached manipulator location; nil when no gizmo is attached.
 //! Read-only DEBUG evidence for saved-group pivot attachment paths.
 - (NSArray<NSNumber *> *_Nullable)debugAttachedManipulatorPosition;
-//! The open tool's preview solids (Repeat and ring copies, Shell, Bevel, Join
-//! results): @[minX, minY, minZ, maxX, maxY, maxZ, count] in world units; nil
-//! when the tool shows none. Read-only evidence for Frame All with a tool open.
-- (NSArray<NSNumber *> *_Nullable)debugToolPreviewBounds;
-//! The same evidence while a Push-pull or Split preview is open (no scene snapshot
-//! then): @[minX, minY, maxX, maxY (viewport fractions), parts, previews]; nil otherwise.
-- (NSArray<NSNumber *> *_Nullable)debugExtrusionFitBox;
 //! The attached Move handles' Z arrow direction (world, unit); nil when none (K13 check).
 - (NSArray<NSNumber *> *_Nullable)debugAttachedManipulatorZDirection;
 //! The handles' side in screen points (design system 7.2: 96 iPad, 72 iPhone).

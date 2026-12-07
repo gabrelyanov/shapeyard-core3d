@@ -15163,24 +15163,6 @@ static bool FitCameraToBounds(const Handle(V3d_View)& view, const Bnd_Box& bound
     }
 }
 
-// The box of shown preview solids in world space (each with its own placement).
-static bool AddPresentationBounds(const std::vector<Handle(AIS_Shape)>& presentations,
-                                  Bnd_Box& bounds) noexcept {
-    try {
-        OCC_CATCH_SIGNALS
-        for (const Handle(AIS_Shape)& presentation : presentations) {
-            if (presentation.IsNull() || presentation->Shape().IsNull()) continue;
-            Bnd_Box local;
-            BRepBndLib::Add(presentation->Shape(), local);
-            if (local.IsVoid() || local.IsWhole() || local.IsOpen()) continue;
-            bounds.Add(local.Transformed(presentation->Transformation()));
-        }
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 bool Core3DViewer::frameModel(
     const bool selectedObjectsOnly,
     const std::uint32_t viewportWidth,
@@ -15188,8 +15170,7 @@ bool Core3DViewer::frameModel(
     const double targetX, const double targetY,
     const double targetWidth, const double targetHeight,
     const ObjectFrameIdentity* objectIdentity, const bool fillTarget,
-    const double* viewFromCenter, const double* viewUp,
-    const bool includeToolPreviews) noexcept {
+    const double* viewFromCenter, const double* viewUp) noexcept {
 #ifdef DEBUG
     // Fix list C2 (Astra C6-4: Frame All refused a tapered sweep): which check refused; "" after a framing.
     _debugLastFrameRefusal = "";
@@ -15224,16 +15205,8 @@ bool Core3DViewer::frameModel(
         why("target-rect");
         return false;
     }
-    // With includeToolPreviews (View > Frame All while a tool is open, CTO 22 Nov 22:05 item 3) the camera
-    // may move during an operation: it is camera only, and the snapshot below already refuses every
-    // unresolved outcome. Whole-scene only: no selected-only or single-object framing on that path.
-    if (includeToolPreviews && (selectedObjectsOnly || objectIdentity != nullptr
-            || viewFromCenter != nullptr || viewUp != nullptr)) {
-        why("tool-preview-arguments");
-        return false;
-    }
     if (![NSThread isMainThread]) { why("not-main-thread"); return false; }
-    if (!includeToolPreviews && !canBeginCommittedEdit()) { why(gate()); return false; }
+    if (!canBeginCommittedEdit()) { why(gate()); return false; }
     if (myView.IsNull() || myContext.IsNull()
         || viewportWidth == 0 || viewportHeight == 0) {
         why("no-view");
@@ -15244,21 +15217,6 @@ bool Core3DViewer::frameModel(
     Handle(Graphic3d_Camera) previous;
     try {
         OCC_CATCH_SIGNALS
-        // A Ready Push-pull or Split preview holds its own document command, and
-        // the scene snapshot refuses during one (unchanged). Camera only: fit the
-        // parts on screen and that preview from their presentations instead.
-        if (includeToolPreviews && _shapeInteractor != nullptr
-            && !_shapeInteractor->extrusionPreviewPresentation().IsNull()) {
-            if ((_nativeOpeningState && _nativeOpeningState->loftRollbackUnproven)
-                || hasUnresolvedEdit()) { return false; }
-            std::size_t partCount = 0;
-            Bnd_Box bounds;
-            if (!addShownPartBounds(bounds, partCount)
-                || !AddPresentationBounds(toolPreviewPresentations(), bounds)
-                || bounds.IsVoid() || bounds.IsWhole() || bounds.IsOpen()) { return false; }
-            return FitCameraToBounds(myView, bounds,
-                targetX, targetY, targetWidth, targetHeight, fillTarget);
-        }
         // Reuse the bounded, document-authoritative extraction contract. This
         // reads existing triangulations only and excludes gizmos/preview actors.
         const auto snapshot = captureSceneSnapshot(viewportWidth, viewportHeight);
@@ -15309,13 +15267,6 @@ bool Core3DViewer::frameModel(
                     }
                 }
             }
-        }
-        // The open tool's preview solids live in the overlay, not in the
-        // scene above: add their shown shapes (Repeat copies, Shell, Bevel...).
-        if (includeToolPreviews
-            && !AddPresentationBounds(toolPreviewPresentations(), bounds)) {
-            why("tool-preview-bounds");
-            return false;
         }
         if (bounds.IsVoid() || bounds.IsWhole() || bounds.IsOpen()) { why("bounds-void"); return false; }
         if ((viewFromCenter == nullptr) != (viewUp == nullptr)) { why("view-direction"); return false; }
@@ -15886,106 +15837,6 @@ Core3DViewer::captureSceneFrameSnapshot(
         myView,
         scene::UInt2{viewportWidth, viewportHeight});
 }
-
-std::vector<Handle(AIS_Shape)> Core3DViewer::toolPreviewPresentations() const noexcept {
-    std::vector<Handle(AIS_Shape)> shown = previewedResultPresentations();
-    try {
-        if (myContext.IsNull() || _objectInteractor == nullptr) return shown;
-        std::vector<Handle(AIS_Shape)> copies;
-        if (_objectInteractor->hasActiveLinearArray()) {
-            if (!_objectInteractor->captureLinearArrayPreview(copies)) copies.clear();
-        } else if (_objectInteractor->hasActiveRadialArray()) {
-            RadialArrayPreviewCapture ring;
-            if (_objectInteractor->captureRadialArrayPreview(ring)) copies = ring.previewObjects;
-        } else if (_objectInteractor->hasActiveMirror()) {
-            copies = _objectInteractor->mirrorPreviewPresentations();
-        } else if (_shapeInteractor != nullptr
-                   && !_shapeInteractor->extrusionPreviewPresentation().IsNull()) {
-            copies.push_back(_shapeInteractor->extrusionPreviewPresentation());
-        }
-        for (const Handle(AIS_Shape)& copy : copies) {
-            if (!copy.IsNull() && !copy->Shape().IsNull() && myContext->IsDisplayed(copy)) {
-                shown.push_back(copy);
-            }
-        }
-    } catch (...) {
-    }
-    return shown;
-}
-
-bool Core3DViewer::toolPreviewBounds(double out[6], std::size_t& count) const noexcept {
-    const auto presentations = toolPreviewPresentations();
-    count = presentations.size();
-    Bnd_Box box;
-    if (presentations.empty() || !AddPresentationBounds(presentations, box)
-        || box.IsVoid() || box.IsWhole() || box.IsOpen()) { return false; }
-    box.Get(out[0], out[1], out[2], out[3], out[4], out[5]);
-    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2])
-        && std::isfinite(out[3]) && std::isfinite(out[4]) && std::isfinite(out[5]);
-}
-
-bool Core3DViewer::addShownPartBounds(Bnd_Box& bounds, std::size_t& count) const noexcept {
-    count = 0;
-    try {
-        OCC_CATCH_SIGNALS
-        if (myContext.IsNull() || myDoc.IsNull()) return false;
-        std::vector<Handle(AIS_Shape)> parts;
-        AIS_ListOfInteractive displayed;
-        myContext->DisplayedObjects(displayed);
-        for (AIS_ListIteratorOfListOfInteractive item(displayed); item.More(); item.Next()) {
-            const Handle(AIS_Shape) shape = Handle(AIS_Shape)::DownCast(item.Value());
-            if (shape.IsNull() || shape->Shape().IsNull()) continue;
-            // Only the document's own parts: handles, guides and preview solids have no label in it.
-            if (Handle(CafShapePrs)::DownCast(shape).IsNull()
-                && myDoc->ShapeLabel(shape).IsNull()) continue;
-            parts.push_back(shape);
-        }
-        // None is not a failure: Split hides its one source part while it shows its result.
-        if (!AddPresentationBounds(parts, bounds)) return false;
-        count = parts.size();
-        return true;
-    } catch (...) {
-        count = 0;
-        return false;
-    }
-}
-
-#ifdef DEBUG
-bool Core3DViewer::debugExtrusionFitBox(double out[6]) const noexcept {
-    try {
-        OCC_CATCH_SIGNALS
-        if (myView.IsNull() || myView->Camera().IsNull() || _shapeInteractor == nullptr
-            || _shapeInteractor->extrusionPreviewPresentation().IsNull()) return false;
-        double box[2][6];
-        std::size_t parts = 0, previews = 0;
-        Bnd_Box shownParts;
-        if (!addShownPartBounds(shownParts, parts) || !toolPreviewBounds(box[1], previews)) return false;
-        if (shownParts.IsVoid()) {
-            std::copy(box[1], box[1] + 6, box[0]);
-        } else {
-            shownParts.Get(box[0][0], box[0][1], box[0][2], box[0][3], box[0][4], box[0][5]);
-        }
-        double low[2] = {1e9, 1e9}, high[2] = {-1e9, -1e9};
-        for (const auto& b : box) {
-            for (int corner = 0; corner < 8; ++corner) {
-                const gp_Pnt shown = myView->Camera()->Project(gp_Pnt(
-                    b[(corner & 1) ? 3 : 0], b[(corner & 2) ? 4 : 1], b[(corner & 4) ? 5 : 2]));
-                const double at[2] = {(shown.X() + 1.0) / 2.0, (1.0 - shown.Y()) / 2.0};
-                for (int axis = 0; axis < 2; ++axis) {
-                    if (!std::isfinite(at[axis])) return false;
-                    low[axis] = std::min(low[axis], at[axis]);
-                    high[axis] = std::max(high[axis], at[axis]);
-                }
-            }
-        }
-        out[0] = low[0]; out[1] = low[1]; out[2] = high[0]; out[3] = high[1];
-        out[4] = static_cast<double>(parts); out[5] = static_cast<double>(previews);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-#endif
 
 std::vector<Handle(AIS_Shape)> Core3DViewer::previewedResultPresentations() const noexcept {
     std::vector<Handle(AIS_Shape)> shown;

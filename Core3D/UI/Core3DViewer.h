@@ -995,8 +995,7 @@ namespace core3d {
                         const ObjectFrameIdentity* objectIdentity = nullptr,
                         bool fillTarget = false,
                         const double* viewFromCenter = nullptr,
-                        const double* viewUp = nullptr,
-                        bool includeToolPreviews = false) noexcept;
+                        const double* viewUp = nullptr) noexcept;
         //! Fit selected committed sources plus an exact Ready axis preview.
         //! Never changes the document, selection, operation or model history.
         bool frameMirrorPreview(const MirrorPreviewFrameIdentity& expected,
@@ -1063,23 +1062,7 @@ namespace core3d {
         //! Join, Cut, Hole) that are on screen now; empty when none. Read-only.
         //! The OpenGL view draws their edge lines from this.
         std::vector<Handle(AIS_Shape)> previewedResultPresentations() const noexcept;
-        //! Every preview solid the open tool shows before its tick: the Repeat
-        //! and ring copies plus previewedResultPresentations(). Read-only; empty
-        //! when none. Frame All with a tool open fits these with the parts.
-        std::vector<Handle(AIS_Shape)> toolPreviewPresentations() const noexcept;
-        //! World box (min x,y,z, max x,y,z) of toolPreviewPresentations(); false
-        //! when there is none. `count` is the number of preview solids. Read-only.
-        bool toolPreviewBounds(double out[6], std::size_t& count) const noexcept;
-        //! Adds the world box of the document's parts that are on screen, read from
-        //! their presentations (no scene snapshot: that refuses while Push-pull or
-        //! Split holds its preview command). `count` is the number of parts; 0 is
-        //! not a failure (Split hides its one source part). Read-only.
-        bool addShownPartBounds(Bnd_Box& bounds, std::size_t& count) const noexcept;
 #ifdef DEBUG
-        //! Push-pull or Split preview open: the box on screen of the shown parts
-        //! and the preview, as viewport fractions (minX, minY, maxX, maxY; origin
-        //! top-left), then the part and preview counts. Read-only.
-        bool debugExtrusionFitBox(double out[6]) const noexcept;
         struct RawR2AuthorityObservation {
             bool native = false;
             bool objectModeBound = false;
