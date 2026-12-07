@@ -3013,6 +3013,27 @@ std::string Core3DViewer::booleanPreviewTargetAt(double x, double y) noexcept {
                 if(depth<nearest){nearest=depth;entity=myDoc->EntityIdentifierForLabel(label);}
             }
         }
+        if(!entity.empty())return entity;
+        // A second tap can land where Cut removed the preview surface. The originally
+        // picked part still answers there, so the same tap can take that pick back.
+        std::vector<std::pair<Handle(AIS_Shape),TDF_Label>> sources{{state.target,state.targetLabel}};
+        for(std::size_t index=0;index<state.morePreviews.size()&&index<state.moreParts.size()
+            &&index<state.moreLabels.size();++index)
+            sources.emplace_back(state.moreParts[index],state.moreLabels[index]);
+        nearest=1e300;
+        for(const auto& [source,label]:sources){
+            if(source.IsNull()||source->Shape().IsNull()||label.IsNull())continue;
+            const gp_Trsf inverse=source->Transformation().Inverted();
+            IntCurvesFace_ShapeIntersector ray;ray.Load(source->Shape(),1e-7);
+            ray.Perform(gp_Lin(gp_Pnt(ox,oy,oz).Transformed(inverse),
+                               gp_Dir(dx,dy,dz).Transformed(inverse)),-1e9,1e9);
+            if(!ray.IsDone())continue;
+            for(int hit=1;hit<=ray.NbPnt();++hit){
+                const gp_Pnt world=ray.Pnt(hit).Transformed(source->Transformation());
+                const double depth=gp_Vec(gp_Pnt(ox,oy,oz),world).Dot(gp_Vec(dx,dy,dz));
+                if(depth<nearest){nearest=depth;entity=myDoc->EntityIdentifierForLabel(label);}
+            }
+        }
         return entity;
     }catch(...){return {};}
 }
