@@ -29802,6 +29802,16 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
     [_glController addTestPrimitives];
 }
 
+- (BOOL)lessonSelectEdgeTopologyIndicesWithEntityIdentifier:(NSString *)entityIdentifier
+    edgeTopologyIndices:(NSArray<NSNumber *> *)edgeTopologyIndices {
+    return [GLController lessonSelectEdgeTopologyIndicesWithEntityIdentifier:entityIdentifier
+                                                         edgeTopologyIndices:edgeTopologyIndices];
+}
+
+- (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier {
+    return [GLController lessonEdgeSegmentsWithEntityIdentifier:entityIdentifier] ?: @[];
+}
+
 - (void)viewWillUpdateUIState:(UIStateChanging)state {}
 
 - (void)viewDidSetup {
