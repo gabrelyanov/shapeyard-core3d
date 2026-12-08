@@ -2871,20 +2871,31 @@ namespace core3d {
 
 	void DiscardSmoothEdgesFromMixedBevelPick(
 		const TopoDS_Shape& theShape,
-		std::vector<TopoDS_Edge>& theEdges) {
+		std::vector<TopoDS_Edge>& theEdges,
+		std::vector<Standard_Size>* theTopologyIndices = nullptr) {
 		if (theEdges.size() < 2) return;
 		TopTools_IndexedDataMapOfShapeListOfShape aFacesOfEdge;
 		TopExp::MapShapesAndAncestors(
 			theShape, TopAbs_EDGE, TopAbs_FACE, aFacesOfEdge);
 		std::vector<TopoDS_Edge> aSharpEdges;
+		std::vector<Standard_Size> aSharpTopologyIndices;
 		aSharpEdges.reserve(theEdges.size());
-		for (const TopoDS_Edge& anEdge : theEdges) {
-			if (!IsSmoothBevelEdge(aFacesOfEdge, anEdge)) {
-				aSharpEdges.push_back(anEdge);
+		if (theTopologyIndices != nullptr) {
+			aSharpTopologyIndices.reserve(theTopologyIndices->size());
+		}
+		for (Standard_Size anIndex = 0; anIndex < theEdges.size(); ++anIndex) {
+			if (!IsSmoothBevelEdge(aFacesOfEdge, theEdges[anIndex])) {
+				aSharpEdges.push_back(theEdges[anIndex]);
+				if (theTopologyIndices != nullptr) {
+					aSharpTopologyIndices.push_back((*theTopologyIndices)[anIndex]);
+				}
 			}
 		}
 		if (!aSharpEdges.empty()) {
 			theEdges = std::move(aSharpEdges);
+			if (theTopologyIndices != nullptr) {
+				*theTopologyIndices = std::move(aSharpTopologyIndices);
+			}
 		}
 	}
 
@@ -3152,13 +3163,17 @@ namespace core3d {
 						aCaptured.push_back(TopoDS::Edge(
 							anEdges(static_cast<Standard_Integer>(anIndex + 1))));
 					}
+					std::vector<Standard_Size> aCapturedTopologyIndices =
+						aTopologyIndices;
 					DiscardSmoothEdgesFromMixedBevelPick(
-						aPresentation->Shape(), aCaptured);
+						aPresentation->Shape(), aCaptured,
+						&aCapturedTopologyIndices);
 					BevelSourceSelection aSource;
 					aSource.original = aPresentation;
 					aSource.documentLabel = myDoc->ShapeLabel(aPresentation);
 					aSource.edges = std::move(aCaptured);
-					aSource.edgeTopologyIndices = aTopologyIndices;
+					aSource.edgeTopologyIndices =
+						std::move(aCapturedTopologyIndices);
 					aSource.selectionMode =
 						AIS_Shape::SelectionMode(_topAbsSelMode);
 					if (!captureRetainedBevelSource(aSource)) {
