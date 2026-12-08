@@ -1567,12 +1567,12 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
         }
         TopTools_IndexedMapOfShape aSharpEdges;
         TopExp::MapShapes(aSharp, TopAbs_EDGE, aSharpEdges);
-        BRepFilletAPI_MakeFillet aBuilder(aSharp);
+        std::vector<TopoDS_Edge> aToRound;
         TopTools_MapOfShape anAdded;
         Standard_Integer aGivenBack = 0;
         for (Standard_Integer i = 1; i <= aSharpEdges.Extent(); ++i) {
             if (!aKnown.Contains(aSharpEdges(i)) && anAdded.Add(aSharpEdges(i))) {
-                aBuilder.Add(theRadius, TopoDS::Edge(aSharpEdges(i)));
+                aToRound.push_back(TopoDS::Edge(aSharpEdges(i)));
                 ++aGivenBack;
             }
         }
@@ -1592,9 +1592,17 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
             for (TopTools_ListIteratorOfListOfShape anIt(anImages); anIt.More();
                  anIt.Next()) {
                 if (aSharpEdges.Contains(anIt.Value()) && anAdded.Add(anIt.Value())) {
-                    aBuilder.Add(theRadius, TopoDS::Edge(anIt.Value()));
+                    aToRound.push_back(TopoDS::Edge(anIt.Value()));
                 }
             }
+        }
+        // The same crash guard as every plain round (M14-0), on the sharp part.
+        if (fillet_reach::ReachesFarBorder(aSharp, aToRound, theRadius, false)) {
+            return Standard_False;
+        }
+        BRepFilletAPI_MakeFillet aBuilder(aSharp);
+        for (const TopoDS_Edge& anEdge : aToRound) {
+            aBuilder.Add(theRadius, anEdge);
         }
         aBuilder.Build();
         if (!aBuilder.IsDone()) {
@@ -1896,8 +1904,19 @@ private:
                 // on one plain part also names the size that fits, exactly as
                 // after a refusal by the builder; its probes pass the same
                 // guard (PlainBevelBuildsAt).
-                if (fillet_reach::ReachesFarBorder(
-                        aSource.shape, aSource.edges, aDistance, isChamfer)) {
+                // Chest Bevel audit (8 Dec): the edges that run into an earlier
+                // round of this size read as reaching a far border; rounded
+                // together with that round they build (see the function).
+                TopoDS_Shape aRoundedTogetherFirst;
+                const Standard_Boolean aReachesFarBorder =
+                    fillet_reach::ReachesFarBorder(
+                        aSource.shape, aSource.edges, aDistance, isChamfer);
+                if (aReachesFarBorder && !aSource.retainedInput && !isChamfer
+                    && !wasCancelled()) {
+                    (void)RoundTogetherWithEarlierRounds(aSource.shape,
+                        aSource.edges, aDistance, aRoundedTogetherFirst);
+                }
+                if (aReachesFarBorder && aRoundedTogetherFirst.IsNull()) {
                     // Boolean 28 Nov (CTO 10:07): say when NO size fits. The
                     // same edges are tried once at the smallest size the
                     // HintLine names (0.1 mm, or half the amount when that is
@@ -1999,7 +2018,9 @@ private:
                     aResult.failureKind = BevelFailureKind::RadiusRefused;
                     return aResult;
                 }
-                if (aSource.retainedInput) {
+                if (!aRoundedTogetherFirst.IsNull()) {
+                    aCandidate = aRoundedTogetherFirst;
+                } else if (aSource.retainedInput) {
                     retained_edge_treatment::Refusal aRefusal;
                     aRetainedResult = theRequest.retainedAdapter
                         .BuildRetainedBevelPreview(
