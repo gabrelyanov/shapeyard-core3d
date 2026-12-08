@@ -2869,6 +2869,25 @@ namespace core3d {
 		return Standard_True;
 	}
 
+	void DiscardSmoothEdgesFromMixedBevelPick(
+		const TopoDS_Shape& theShape,
+		std::vector<TopoDS_Edge>& theEdges) {
+		if (theEdges.size() < 2) return;
+		TopTools_IndexedDataMapOfShapeListOfShape aFacesOfEdge;
+		TopExp::MapShapesAndAncestors(
+			theShape, TopAbs_EDGE, TopAbs_FACE, aFacesOfEdge);
+		std::vector<TopoDS_Edge> aSharpEdges;
+		aSharpEdges.reserve(theEdges.size());
+		for (const TopoDS_Edge& anEdge : theEdges) {
+			if (!IsSmoothBevelEdge(aFacesOfEdge, anEdge)) {
+				aSharpEdges.push_back(anEdge);
+			}
+		}
+		if (!aSharpEdges.empty()) {
+			theEdges = std::move(aSharpEdges);
+		}
+	}
+
 #ifdef DEBUG
 	Standard_Boolean ShapeInteractor::debugBeginShellSelection(
 		const Handle(AIS_Shape)& presentation,
@@ -3133,6 +3152,8 @@ namespace core3d {
 						aCaptured.push_back(TopoDS::Edge(
 							anEdges(static_cast<Standard_Integer>(anIndex + 1))));
 					}
+					DiscardSmoothEdgesFromMixedBevelPick(
+						aPresentation->Shape(), aCaptured);
 					BevelSourceSelection aSource;
 					aSource.original = aPresentation;
 					aSource.documentLabel = myDoc->ShapeLabel(aPresentation);
@@ -3627,6 +3648,10 @@ namespace core3d {
 			for (const std::unique_ptr<CapturedSource>& aSource : aSources) {
 				if (aSource->selection.edges.empty()) {
 					return Standard_False;
+				}
+				if (_topAbsSelMode == TopAbs_EDGE) {
+					DiscardSmoothEdgesFromMixedBevelPick(
+						aSource->shape, aSource->selection.edges);
 				}
 				BevelSourceSelection aSelection = aSource->selection;
 				if (!captureRetainedBevelSource(aSelection)) {
