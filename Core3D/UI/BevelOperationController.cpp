@@ -1468,6 +1468,23 @@ Standard_Boolean IsSmoothBevelEdge(
 //! and round those edges together with the picked ones in one build, as a
 //! whole-part Bevel would have done. Any doubt answers false (the Bevel then
 //! refuses as before).
+//! Base 9 Dec (boolean's row 16:55, Rocket fin 3 x 22 x 34 mm, Bevel 1 mm one
+//! edge at a time): on a thin part the earlier rounds lie side by side, each
+//! tangent to the next, so taking off only the rounds that touch the pick
+//! leaves rounds the defeaturing or the new round cannot meet, and the 3rd
+//! (or 5th) single edge was refused while Bevel on the whole part builds.
+//! The round-together is now tried first with the touching rounds (as
+//! before) and, when that does not build, once more with EVERY earlier round
+//! of this size on the part (and the corner patches between them), rounded
+//! again together with the pick: the same set of edges a whole-part Bevel of
+//! those edges makes. Any doubt still answers false.
+static Standard_Boolean RoundTogetherWithRounds(
+    const TopoDS_Shape& theShape,
+    const std::vector<TopoDS_Edge>& theEdges,
+    const Standard_Real theRadius,
+    const TopTools_IndexedMapOfShape& aRounds,
+    TopoDS_Shape& theResult) noexcept;
+
 static Standard_Boolean RoundTogetherWithEarlierRounds(
     const TopoDS_Shape& theShape,
     const std::vector<TopoDS_Edge>& theEdges,
@@ -1488,6 +1505,25 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
             theShape, TopAbs_VERTEX, TopAbs_FACE, aFacesOfVertex);
         const Standard_Real aTolerance =
             std::max(Precision::Confusion(), theRadius * 1.0e-4);
+        // A round of this size: a cylinder of the radius with at least two
+        // smooth sides (where it meets the faces it rounds).
+        const auto isRound = [&](const TopoDS_Face& aFace) -> Standard_Boolean {
+            BRepAdaptor_Surface aSurface(aFace, Standard_False);
+            if (aSurface.GetType() != GeomAbs_Cylinder
+                || std::abs(aSurface.Cylinder().Radius() - theRadius)
+                    > aTolerance) {
+                return Standard_False;
+            }
+            Standard_Integer aSmoothSides = 0;
+            for (TopExp_Explorer aSideIt(aFace, TopAbs_EDGE);
+                 aSideIt.More(); aSideIt.Next()) {
+                if (IsSmoothBevelEdge(aFacesOfEdge,
+                        TopoDS::Edge(aSideIt.Current()))) {
+                    ++aSmoothSides;
+                }
+            }
+            return aSmoothSides >= 2;
+        };
         TopTools_IndexedMapOfShape aRounds;
         for (const TopoDS_Edge& anEdge : theEdges) {
             for (TopoDS_Iterator aVertexIt(anEdge); aVertexIt.More();
@@ -1501,24 +1537,7 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
                          aFacesOfVertex(aVertexIndex));
                      aFaceIt.More(); aFaceIt.Next()) {
                     const TopoDS_Face& aFace = TopoDS::Face(aFaceIt.Value());
-                    if (aRounds.Contains(aFace)) {
-                        continue;
-                    }
-                    BRepAdaptor_Surface aSurface(aFace, Standard_False);
-                    if (aSurface.GetType() != GeomAbs_Cylinder
-                        || std::abs(aSurface.Cylinder().Radius() - theRadius)
-                            > aTolerance) {
-                        continue;
-                    }
-                    Standard_Integer aSmoothSides = 0;
-                    for (TopExp_Explorer aSideIt(aFace, TopAbs_EDGE);
-                         aSideIt.More(); aSideIt.Next()) {
-                        if (IsSmoothBevelEdge(aFacesOfEdge,
-                                TopoDS::Edge(aSideIt.Current()))) {
-                            ++aSmoothSides;
-                        }
-                    }
-                    if (aSmoothSides >= 2) {
+                    if (!aRounds.Contains(aFace) && isRound(aFace)) {
                         aRounds.Add(aFace);
                     }
                 }
@@ -1527,6 +1546,91 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
         if (aRounds.IsEmpty()) {
             return Standard_False;
         }
+        if (RoundTogetherWithRounds(
+                theShape, theEdges, theRadius, aRounds, theResult)) {
+            return Standard_True;
+        }
+        // Every round of this size on the part, then the corner patches
+        // between them: a face that is not flat, all of whose sides are
+        // smooth, beside a round already taken.
+        TopTools_IndexedMapOfShape anAll;
+        for (TopExp_Explorer aFaceIt(theShape, TopAbs_FACE); aFaceIt.More();
+             aFaceIt.Next()) {
+            const TopoDS_Face& aFace = TopoDS::Face(aFaceIt.Current());
+            if (!anAll.Contains(aFace) && isRound(aFace)) {
+                anAll.Add(aFace);
+            }
+        }
+        TopTools_IndexedMapOfShape aCorners;
+        for (TopExp_Explorer aFaceIt(theShape, TopAbs_FACE); aFaceIt.More();
+             aFaceIt.Next()) {
+            const TopoDS_Face& aFace = TopoDS::Face(aFaceIt.Current());
+            if (anAll.Contains(aFace) || aCorners.Contains(aFace)) {
+                continue;
+            }
+            const GeomAbs_SurfaceType aType =
+                BRepAdaptor_Surface(aFace, Standard_False).GetType();
+            if (aType == GeomAbs_Plane || aType == GeomAbs_Cylinder) {
+                continue;
+            }
+            Standard_Boolean anAllSmooth = Standard_True;
+            Standard_Boolean aBesideRound = Standard_False;
+            for (TopExp_Explorer aSideIt(aFace, TopAbs_EDGE);
+                 aSideIt.More() && anAllSmooth; aSideIt.Next()) {
+                const TopoDS_Edge& aSide = TopoDS::Edge(aSideIt.Current());
+                if (BRep_Tool::Degenerated(aSide)) {
+                    continue;
+                }
+                if (!IsSmoothBevelEdge(aFacesOfEdge, aSide)) {
+                    anAllSmooth = Standard_False;
+                    break;
+                }
+                const Standard_Integer anIndex = aFacesOfEdge.FindIndex(aSide);
+                if (anIndex <= 0) {
+                    continue;
+                }
+                for (TopTools_ListIteratorOfListOfShape aNext(
+                         aFacesOfEdge.FindFromIndex(anIndex));
+                     aNext.More(); aNext.Next()) {
+                    aBesideRound = aBesideRound || anAll.Contains(aNext.Value());
+                }
+            }
+            if (anAllSmooth && aBesideRound) {
+                aCorners.Add(aFace);
+            }
+        }
+        for (Standard_Integer i = 1; i <= aCorners.Extent(); ++i) {
+            anAll.Add(aCorners(i));
+        }
+#ifdef DEBUG
+        std::fprintf(stderr,
+            "ROUNDTOGETHER touching=%d all=%d corners=%d\n",
+            aRounds.Extent(), anAll.Extent(), aCorners.Extent());
+#endif
+        if (anAll.Extent() <= aRounds.Extent()) {
+            return Standard_False;
+        }
+        return RoundTogetherWithRounds(
+            theShape, theEdges, theRadius, anAll, theResult);
+    } catch (...) {
+        theResult.Nullify();
+        return Standard_False;
+    }
+}
+
+static Standard_Boolean RoundTogetherWithRounds(
+    const TopoDS_Shape& theShape,
+    const std::vector<TopoDS_Edge>& theEdges,
+    const Standard_Real theRadius,
+    const TopTools_IndexedMapOfShape& aRounds,
+    TopoDS_Shape& theResult) noexcept
+{
+    theResult.Nullify();
+    if (aRounds.IsEmpty()) {
+        return Standard_False;
+    }
+    try {
+        OCC_CATCH_SIGNALS
         BRepAlgoAPI_Defeaturing aDefeaturing;
         aDefeaturing.SetShape(theShape);
         for (Standard_Integer i = 1; i <= aRounds.Extent(); ++i) {
@@ -1536,6 +1640,10 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
         aDefeaturing.SetToFillHistory(Standard_True);
         aDefeaturing.Build();
         if (!aDefeaturing.IsDone() || aDefeaturing.HasErrors()) {
+#ifdef DEBUG
+            std::fprintf(stderr, "ROUNDTOGETHER rounds=%d defeaturing failed\n",
+                aRounds.Extent());
+#endif
             return Standard_False;
         }
         const TopoDS_Shape aSharp = aDefeaturing.Shape();
@@ -1579,6 +1687,10 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
         // One sharp edge back per removed round; anything else means the
         // history did not hold and edges nobody picked would be rounded.
         if (aGivenBack == 0 || aGivenBack > aRounds.Extent()) {
+#ifdef DEBUG
+            std::fprintf(stderr, "ROUNDTOGETHER rounds=%d given back=%d\n",
+                aRounds.Extent(), aGivenBack);
+#endif
             return Standard_False;
         }
         for (const TopoDS_Edge& anEdge : theEdges) {
@@ -1598,6 +1710,10 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
         }
         // The same crash guard as every plain round (M14-0), on the sharp part.
         if (fillet_reach::ReachesFarBorder(aSharp, aToRound, theRadius, false)) {
+#ifdef DEBUG
+            std::fprintf(stderr, "ROUNDTOGETHER rounds=%d edges=%zu far border\n",
+                aRounds.Extent(), aToRound.size());
+#endif
             return Standard_False;
         }
         BRepFilletAPI_MakeFillet aBuilder(aSharp);
@@ -1605,6 +1721,10 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
             aBuilder.Add(theRadius, anEdge);
         }
         aBuilder.Build();
+#ifdef DEBUG
+        std::fprintf(stderr, "ROUNDTOGETHER rounds=%d given back=%d edges=%zu built=%d\n",
+            aRounds.Extent(), aGivenBack, aToRound.size(), aBuilder.IsDone() ? 1 : 0);
+#endif
         if (!aBuilder.IsDone()) {
             return Standard_False;
         }
@@ -1851,7 +1971,7 @@ private:
             return aResult;
         }
 
-#if DEBUG
+#ifdef DEBUG
         const auto aRequestStart = std::chrono::steady_clock::now();
 #endif
         try {
@@ -1950,7 +2070,7 @@ private:
                         // and inside the guard. It builds = a smaller value
                         // does fit: "too large", never "no size fits". One
                         // more kernel build, only on this refusal.
-#if DEBUG
+#ifdef DEBUG
                         const auto anOffGridStart =
                             std::chrono::steady_clock::now();
                         int anOffGridTried = 0;
@@ -1966,7 +2086,7 @@ private:
                                 && !fillet_reach::ReachesFarBorder(
                                     aSource.shape, aSource.edges, anOffGrid,
                                     isChamfer)
-#if DEBUG
+#ifdef DEBUG
                                 && (++anOffGridTried > 0)
 #endif
                                 && PlainBevelBuildsAt(aSource, anOffGrid,
@@ -1977,7 +2097,7 @@ private:
                                 aSmallestRefused = Standard_False;
                             }
                         }
-#if DEBUG
+#ifdef DEBUG
                         std::fprintf(stderr,
                             "A1LID06 smallest=%g reach=%d offgrid=%d "
                             "refused=%d offgrid_ms=%lld request_ms=%lld\n",
@@ -2043,13 +2163,13 @@ private:
                     for (const TopoDS_Edge& anEdge : aChamferInput.edges) {
                         aBuilder.Add(aDistance, anEdge);
                     }
-#if DEBUG
+#ifdef DEBUG
                     // Fix list A1 (29 Nov): how long the flat build and the
                     // size search after a refusal take, for the joint check.
                     const auto aBuildStart = std::chrono::steady_clock::now();
 #endif
                     aBuilder.Build(aProgress->Start());
-#if DEBUG
+#ifdef DEBUG
                     std::fprintf(stderr,
                         "BEVELTIME flat build distance=%g edges=%zu done=%d ms=%lld\n",
                         aDistance, aChamferInput.edges.size(),
@@ -2084,7 +2204,7 @@ private:
                             aCandidate, aChamferInput.seamsToRestore,
                             theRequest.cancellation);
                     }
-#if DEBUG
+#ifdef DEBUG
                     std::fprintf(stderr, "BEVELTIME %s ms=%lld\n", "flat seams restored",
                         static_cast<long long>(std::chrono::duration_cast<
                             std::chrono::milliseconds>(
@@ -2098,7 +2218,7 @@ private:
                     if (!aCandidate.IsNull()) {
                         (void)plane_frames::SettlePlaneFramesForFile(aCandidate);
                     }
-#if DEBUG
+#ifdef DEBUG
                     std::fprintf(stderr, "BEVELTIME %s ms=%lld\n", "plane frames settled",
                         static_cast<long long>(std::chrono::duration_cast<
                             std::chrono::milliseconds>(
@@ -2155,7 +2275,7 @@ private:
                     aResult.results.clear();
                     return aResult;
                 }
-#if DEBUG
+#ifdef DEBUG
                 const auto aCheckStart = std::chrono::steady_clock::now();
                 const auto aCheckMs = [&]() {
                     return static_cast<long long>(std::chrono::duration_cast<
@@ -2171,7 +2291,7 @@ private:
                         theRequest.maximumResultSolids,
                         anAggregateResultTopologyNodes,
                         anAggregateResultSolids);
-#if DEBUG
+#ifdef DEBUG
                 std::fprintf(stderr, "BEVELTIME validity valid=%d ms=%lld\n",
                     aValidResult ? 1 : 0, aCheckMs());
 #endif
@@ -2224,7 +2344,7 @@ private:
                                 ? &aResult.largestFittingValue
                                 : nullptr,
                             theRequest.namedSizeStep);
-#if DEBUG
+#ifdef DEBUG
                         std::fprintf(stderr,
                             "BEVELTIME size search kind=%d ms=%lld\n",
                             static_cast<int>(aResult.failureKind), aCheckMs());
