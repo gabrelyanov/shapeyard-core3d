@@ -11,6 +11,7 @@
 #include "PlaneFrameSettle.hpp"
 
 #include <AIS_ColoredShape.hxx>
+#include <BRepAlgoAPI_Defeaturing.hxx>
 #include <BRepAlgoAPI_Splitter.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBndLib.hxx>
@@ -1457,6 +1458,164 @@ Standard_Boolean IsSmoothBevelEdge(
     }
 }
 
+//! Chest Bevel audit (CTO 7 Dec 22:10): after one edge of a part is rounded,
+//! the edges that run into that round's ends cannot take the same size on
+//! their own. The round follows each such edge on along the round's end arc
+//! (the two are tangent there), and a round of the arc's own radius along that
+//! arc cannot be built, so the person is stuck after the first edge. When the
+//! plain round has failed, take the earlier rounds of this same size that the
+//! pick touches off the part again (Defeaturing gives back their sharp edge)
+//! and round those edges together with the picked ones in one build, as a
+//! whole-part Bevel would have done. Any doubt answers false (the Bevel then
+//! refuses as before).
+static Standard_Boolean RoundTogetherWithEarlierRounds(
+    const TopoDS_Shape& theShape,
+    const std::vector<TopoDS_Edge>& theEdges,
+    const Standard_Real theRadius,
+    TopoDS_Shape& theResult) noexcept
+{
+    theResult.Nullify();
+    if (theShape.IsNull() || theEdges.empty() || !(theRadius > 0.0)) {
+        return Standard_False;
+    }
+    try {
+        OCC_CATCH_SIGNALS
+        TopTools_IndexedDataMapOfShapeListOfShape aFacesOfEdge;
+        TopExp::MapShapesAndAncestors(
+            theShape, TopAbs_EDGE, TopAbs_FACE, aFacesOfEdge);
+        TopTools_IndexedDataMapOfShapeListOfShape aFacesOfVertex;
+        TopExp::MapShapesAndAncestors(
+            theShape, TopAbs_VERTEX, TopAbs_FACE, aFacesOfVertex);
+        const Standard_Real aTolerance =
+            std::max(Precision::Confusion(), theRadius * 1.0e-4);
+        TopTools_IndexedMapOfShape aRounds;
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            for (TopoDS_Iterator aVertexIt(anEdge); aVertexIt.More();
+                 aVertexIt.Next()) {
+                const Standard_Integer aVertexIndex =
+                    aFacesOfVertex.FindIndex(aVertexIt.Value());
+                if (aVertexIndex == 0) {
+                    continue;
+                }
+                for (TopTools_ListIteratorOfListOfShape aFaceIt(
+                         aFacesOfVertex(aVertexIndex));
+                     aFaceIt.More(); aFaceIt.Next()) {
+                    const TopoDS_Face& aFace = TopoDS::Face(aFaceIt.Value());
+                    if (aRounds.Contains(aFace)) {
+                        continue;
+                    }
+                    BRepAdaptor_Surface aSurface(aFace, Standard_False);
+                    if (aSurface.GetType() != GeomAbs_Cylinder
+                        || std::abs(aSurface.Cylinder().Radius() - theRadius)
+                            > aTolerance) {
+                        continue;
+                    }
+                    Standard_Integer aSmoothSides = 0;
+                    for (TopExp_Explorer aSideIt(aFace, TopAbs_EDGE);
+                         aSideIt.More(); aSideIt.Next()) {
+                        if (IsSmoothBevelEdge(aFacesOfEdge,
+                                TopoDS::Edge(aSideIt.Current()))) {
+                            ++aSmoothSides;
+                        }
+                    }
+                    if (aSmoothSides >= 2) {
+                        aRounds.Add(aFace);
+                    }
+                }
+            }
+        }
+        if (aRounds.IsEmpty()) {
+            return Standard_False;
+        }
+        BRepAlgoAPI_Defeaturing aDefeaturing;
+        aDefeaturing.SetShape(theShape);
+        for (Standard_Integer i = 1; i <= aRounds.Extent(); ++i) {
+            aDefeaturing.AddFaceToRemove(aRounds(i));
+        }
+        aDefeaturing.SetRunParallel(Standard_False);
+        aDefeaturing.SetToFillHistory(Standard_True);
+        aDefeaturing.Build();
+        if (!aDefeaturing.IsDone() || aDefeaturing.HasErrors()) {
+            return Standard_False;
+        }
+        const TopoDS_Shape aSharp = aDefeaturing.Shape();
+        if (aSharp.IsNull()) {
+            return Standard_False;
+        }
+        TopTools_IndexedMapOfShape aRoundEdges;
+        for (Standard_Integer i = 1; i <= aRounds.Extent(); ++i) {
+            TopExp::MapShapes(aRounds(i), TopAbs_EDGE, aRoundEdges);
+        }
+        // Every edge of the sharp part that comes from an edge outside the
+        // removed rounds is known; the others are the sharp edges given back.
+        TopTools_MapOfShape aKnown;
+        TopTools_IndexedMapOfShape anOldEdges;
+        TopExp::MapShapes(theShape, TopAbs_EDGE, anOldEdges);
+        for (Standard_Integer i = 1; i <= anOldEdges.Extent(); ++i) {
+            const TopoDS_Shape& anOld = anOldEdges(i);
+            if (aRoundEdges.Contains(anOld) || aDefeaturing.IsDeleted(anOld)) {
+                continue;
+            }
+            const TopTools_ListOfShape& aModified = aDefeaturing.Modified(anOld);
+            if (aModified.IsEmpty()) {
+                aKnown.Add(anOld);
+            }
+            for (TopTools_ListIteratorOfListOfShape anIt(aModified); anIt.More();
+                 anIt.Next()) {
+                aKnown.Add(anIt.Value());
+            }
+        }
+        TopTools_IndexedMapOfShape aSharpEdges;
+        TopExp::MapShapes(aSharp, TopAbs_EDGE, aSharpEdges);
+        std::vector<TopoDS_Edge> aToRound;
+        TopTools_MapOfShape anAdded;
+        Standard_Integer aGivenBack = 0;
+        for (Standard_Integer i = 1; i <= aSharpEdges.Extent(); ++i) {
+            if (!aKnown.Contains(aSharpEdges(i)) && anAdded.Add(aSharpEdges(i))) {
+                aToRound.push_back(TopoDS::Edge(aSharpEdges(i)));
+                ++aGivenBack;
+            }
+        }
+        // One sharp edge back per removed round; anything else means the
+        // history did not hold and edges nobody picked would be rounded.
+        if (aGivenBack == 0 || aGivenBack > aRounds.Extent()) {
+            return Standard_False;
+        }
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            if (aRoundEdges.Contains(anEdge) || aDefeaturing.IsDeleted(anEdge)) {
+                continue;
+            }
+            TopTools_ListOfShape anImages = aDefeaturing.Modified(anEdge);
+            if (anImages.IsEmpty()) {
+                anImages.Append(anEdge);
+            }
+            for (TopTools_ListIteratorOfListOfShape anIt(anImages); anIt.More();
+                 anIt.Next()) {
+                if (aSharpEdges.Contains(anIt.Value()) && anAdded.Add(anIt.Value())) {
+                    aToRound.push_back(TopoDS::Edge(anIt.Value()));
+                }
+            }
+        }
+        // The same crash guard as every plain round (M14-0), on the sharp part.
+        if (fillet_reach::ReachesFarBorder(aSharp, aToRound, theRadius, false)) {
+            return Standard_False;
+        }
+        BRepFilletAPI_MakeFillet aBuilder(aSharp);
+        for (const TopoDS_Edge& anEdge : aToRound) {
+            aBuilder.Add(theRadius, anEdge);
+        }
+        aBuilder.Build();
+        if (!aBuilder.IsDone()) {
+            return Standard_False;
+        }
+        theResult = PlainBevelResultWithoutWrapper(aBuilder.Shape());
+        return !theResult.IsNull();
+    } catch (...) {
+        theResult.Nullify();
+        return Standard_False;
+    }
+}
+
 Standard_Size BevelOperationController::MaxSelectedEdges() noexcept
 {
 #ifdef DEBUG
@@ -1745,8 +1904,19 @@ private:
                 // on one plain part also names the size that fits, exactly as
                 // after a refusal by the builder; its probes pass the same
                 // guard (PlainBevelBuildsAt).
-                if (fillet_reach::ReachesFarBorder(
-                        aSource.shape, aSource.edges, aDistance, isChamfer)) {
+                // Chest Bevel audit (8 Dec): the edges that run into an earlier
+                // round of this size read as reaching a far border; rounded
+                // together with that round they build (see the function).
+                TopoDS_Shape aRoundedTogetherFirst;
+                const Standard_Boolean aReachesFarBorder =
+                    fillet_reach::ReachesFarBorder(
+                        aSource.shape, aSource.edges, aDistance, isChamfer);
+                if (aReachesFarBorder && !aSource.retainedInput && !isChamfer
+                    && !wasCancelled()) {
+                    (void)RoundTogetherWithEarlierRounds(aSource.shape,
+                        aSource.edges, aDistance, aRoundedTogetherFirst);
+                }
+                if (aReachesFarBorder && aRoundedTogetherFirst.IsNull()) {
                     // Boolean 28 Nov (CTO 10:07): say when NO size fits. The
                     // same edges are tried once at the smallest size the
                     // HintLine names (0.1 mm, or half the amount when that is
@@ -1848,7 +2018,9 @@ private:
                     aResult.failureKind = BevelFailureKind::RadiusRefused;
                     return aResult;
                 }
-                if (aSource.retainedInput) {
+                if (!aRoundedTogetherFirst.IsNull()) {
+                    aCandidate = aRoundedTogetherFirst;
+                } else if (aSource.retainedInput) {
                     retained_edge_treatment::Refusal aRefusal;
                     aRetainedResult = theRequest.retainedAdapter
                         .BuildRetainedBevelPreview(
@@ -1938,7 +2110,13 @@ private:
                         aBuilder.Add(aDistance, anEdge);
                     }
                     aBuilder.Build(aProgress->Start());
-                    if (!aBuilder.IsDone()) {
+                    TopoDS_Shape aRoundedTogether;
+                    if (!aBuilder.IsDone()
+                        && !wasCancelled()
+                        && RoundTogetherWithEarlierRounds(aSource.shape,
+                               aSource.edges, aDistance, aRoundedTogether)) {
+                        aCandidate = aRoundedTogether;
+                    } else if (!aBuilder.IsDone()) {
                         // K11 (CTO 19 Nov 12:35): a round on one part also
                         // finds the largest size that builds, for the hint.
                         Standard_Real* aLargest =
@@ -1967,8 +2145,9 @@ private:
                                 aLargest, theRequest.namedSizeStep);
                         }
                         return aResult;
+                    } else {
+                        aCandidate = PlainBevelResultWithoutWrapper(aBuilder.Shape());
                     }
-                    aCandidate = PlainBevelResultWithoutWrapper(aBuilder.Shape());
                 }
                 if (wasCancelled()) {
                     aResult.outcome = BevelPreviewWorkerOutcome::Cancelled;

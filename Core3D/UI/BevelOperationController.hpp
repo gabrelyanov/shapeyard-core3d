@@ -85,7 +85,8 @@ Standard_Boolean IsBevelEdgeEligible(
 //! R9-C3 (CTO 22 Nov 18:47): true when the two faces of `shape` that meet at
 //! `edge` meet smoothly there (the same direction on both sides, as where a
 //! round meets a flat side), or when the edge is a seam inside one face. A
-//! Bevel can never be made on such an edge; Object and Face mode skip them.
+//! Bevel can never be made on such an edge; Object and Face mode skip them,
+//! and a mixed Edge pick skips them when a sharp edge remains.
 //! Unknown geometry counts as sharp (the Bevel then decides as before).
 Standard_Boolean IsSmoothBevelEdge(
     const TopoDS_Shape& shape,
