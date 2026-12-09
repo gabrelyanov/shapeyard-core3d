@@ -3788,13 +3788,21 @@ bool CaptureAnalyticSourceFaceWitness(
         anEntry.triangleCount = static_cast<int>(theIndexCount / 3U);
         anEntry.reversed = theFace.Orientation() == TopAbs_REVERSED;
         const BRepAdaptor_Surface aSurface(theFace);
-        auto appendPoint = [&anEntry](const gp_Pnt& thePoint) {
-            anEntry.params.insert(anEntry.params.end(),
-                {thePoint.X(), thePoint.Y(), thePoint.Z()});
+        // A reopened face can carry -0.0 where the saved one had +0.0 (same
+        // surface, sign bit only). Witness scalars hold +0.0 for both so a
+        // save + cold reopen keeps the same parameters and the same digest.
+        auto unsignedZero = [](const double theValue) {
+            return theValue == 0.0 ? 0.0 : theValue;
         };
-        auto appendDirection = [&anEntry](const gp_Dir& theDirection) {
+        auto appendPoint = [&anEntry, &unsignedZero](const gp_Pnt& thePoint) {
             anEntry.params.insert(anEntry.params.end(),
-                {theDirection.X(), theDirection.Y(), theDirection.Z()});
+                {unsignedZero(thePoint.X()), unsignedZero(thePoint.Y()),
+                 unsignedZero(thePoint.Z())});
+        };
+        auto appendDirection = [&anEntry, &unsignedZero](const gp_Dir& theDirection) {
+            anEntry.params.insert(anEntry.params.end(),
+                {unsignedZero(theDirection.X()), unsignedZero(theDirection.Y()),
+                 unsignedZero(theDirection.Z())});
         };
         switch (aSurface.GetType()) {
             case GeomAbs_Plane: {
