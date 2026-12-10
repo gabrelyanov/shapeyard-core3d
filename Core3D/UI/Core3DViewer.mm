@@ -3003,20 +3003,53 @@ std::string Core3DViewer::booleanPreviewTargetAt(double x, double y) noexcept {
         for(std::size_t index=0;index<state.morePreviews.size()&&index<state.moreLabels.size();++index)
             previews.emplace_back(state.morePreviews[index],state.moreLabels[index]);
         double nearest=1e300;std::string entity;
+#if DEBUG
+        NSLog(@"CUT_PREVIEW_RAY point %.1f,%.1f previews %zu",x,y,previews.size());
+#endif
         for(const auto& [preview,label]:previews){
             if(preview.IsNull()||preview->Shape().IsNull()||label.IsNull())continue;
-            const gp_Trsf inverse=preview->Transformation().Inverted();
+            const gp_Trsf inverse=preview->LocalTransformation().Inverted();
             IntCurvesFace_ShapeIntersector ray;ray.Load(preview->Shape(),1e-7);
             ray.Perform(gp_Lin(gp_Pnt(ox,oy,oz).Transformed(inverse),
                                gp_Dir(dx,dy,dz).Transformed(inverse)),-1e9,1e9);
+#if DEBUG
+            NSLog(@"CUT_PREVIEW_RAY preview done %d points %d",ray.IsDone(),ray.NbPnt());
+#endif
             if(!ray.IsDone())continue;
             for(int hit=1;hit<=ray.NbPnt();++hit){
                 // Depth along the eye ray in world units (the inverse may scale).
-                const gp_Pnt world=ray.Pnt(hit).Transformed(preview->Transformation());
+                const gp_Pnt world=ray.Pnt(hit).Transformed(preview->LocalTransformation());
                 const double depth=gp_Vec(gp_Pnt(ox,oy,oz),world).Dot(gp_Vec(dx,dy,dz));
                 if(depth<nearest){nearest=depth;entity=myDoc->EntityIdentifierForLabel(label);}
             }
         }
+        if(!entity.empty())return entity;
+        // A second tap can land where Cut removed the preview surface. The originally
+        // picked part still answers there, so the same tap can take that pick back.
+        std::vector<std::pair<Handle(AIS_Shape),TDF_Label>> sources{{state.target,state.targetLabel}};
+        for(std::size_t index=0;index<state.morePreviews.size()&&index<state.moreParts.size()
+            &&index<state.moreLabels.size();++index)
+            sources.emplace_back(state.moreParts[index],state.moreLabels[index]);
+        nearest=1e300;
+        for(const auto& [source,label]:sources){
+            if(source.IsNull()||source->Shape().IsNull()||label.IsNull())continue;
+            const gp_Trsf inverse=source->LocalTransformation().Inverted();
+            IntCurvesFace_ShapeIntersector ray;ray.Load(source->Shape(),1e-7);
+            ray.Perform(gp_Lin(gp_Pnt(ox,oy,oz).Transformed(inverse),
+                               gp_Dir(dx,dy,dz).Transformed(inverse)),-1e9,1e9);
+#if DEBUG
+            NSLog(@"CUT_PREVIEW_RAY source done %d points %d",ray.IsDone(),ray.NbPnt());
+#endif
+            if(!ray.IsDone())continue;
+            for(int hit=1;hit<=ray.NbPnt();++hit){
+                const gp_Pnt world=ray.Pnt(hit).Transformed(source->LocalTransformation());
+                const double depth=gp_Vec(gp_Pnt(ox,oy,oz),world).Dot(gp_Vec(dx,dy,dz));
+                if(depth<nearest){nearest=depth;entity=myDoc->EntityIdentifierForLabel(label);}
+            }
+        }
+#if DEBUG
+        NSLog(@"CUT_PREVIEW_RAY result %s",entity.c_str());
+#endif
         return entity;
     }catch(...){return {};}
 }
