@@ -36219,14 +36219,28 @@ bool ProvenOriginalsMemoEnabled() noexcept {
 bool OriginalsProofKey(const Handle(TDocStd_Document)& document,
                        const composite_recipe::Record& record,
                        retained_recipe::Digest& key) noexcept {
+    // DEBUG trace seam: why a question could not be keyed (each one costs a full proof).
+    const auto unkeyed = [](const char* why, std::size_t n) {
+#if DEBUG
+        if (std::getenv("SHAPEYARD_ORIGINALS_PROOF_TRACE"))
+            std::fprintf(stderr, "ORIGINALS_PROOF_KEY unkeyed=%s n=%zu\n", why, n);
+#else
+        (void)why; (void)n;
+#endif
+        return false;
+    };
     try {
-        if (document.IsNull() || !record.value || record.current.IsNull()
-            || record.value->sourceShapes.size() != 2) return false;
+        if (document.IsNull() || !record.value || record.current.IsNull())
+            return unkeyed("null", 0);
+        if (record.value->sourceShapes.size() != 2)
+            return unkeyed("sources", record.value->sourceShapes.size());
         double unit = 0;
         std::vector<std::uint8_t> canonical, part, all;
-        if (!XCAFDoc_DocumentTool::GetLengthUnit(document, unit)
-            || !composite_recipe::Encode(record.value->definition, canonical)
-            || canonical != record.value->bytes) return false;
+        if (!XCAFDoc_DocumentTool::GetLengthUnit(document, unit)) return unkeyed("unit", 0);
+        if (!composite_recipe::Encode(record.value->definition, canonical))
+            return unkeyed("encode", 0);
+        if (canonical != record.value->bytes)
+            return unkeyed("canonical", record.value->bytes.size());
         const auto add = [&](const std::vector<std::uint8_t>& bytes) {
             const auto size = Bytes(std::uint64_t(bytes.size()));
             all.insert(all.end(), size.begin(), size.end());
@@ -36234,14 +36248,14 @@ bool OriginalsProofKey(const Handle(TDocStd_Document)& document,
         };
         add(canonical);
         for (const auto& source : record.value->sourceShapes) {
-            if (!ShapeBytes(source, part)) return false;
+            if (!ShapeBytes(source, part)) return unkeyed("source-bytes", 0);
             add(part);
         }
-        if (!ProofShapeBytes(record.current, part)) return false;
+        if (!ProofShapeBytes(record.current, part)) return unkeyed("current-bytes", 0);
         add(part);
         Append(all, unit);
-        return HashBytes(all, key);
-    } catch (...) { return false; }
+        return HashBytes(all, key) || unkeyed("hash", all.size());
+    } catch (...) { return unkeyed("throw", 0); }
 }
 } // namespace
 
