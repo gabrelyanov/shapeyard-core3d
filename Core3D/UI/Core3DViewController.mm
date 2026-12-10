@@ -15384,6 +15384,22 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
 #endif
 }
 
++ (void)debugSetThumbnailUsesSeparateViewer:(BOOL)separate {
+#if DEBUG
+    core3d::Core3DViewer::debugSetThumbnailUsesSeparateViewer(separate);
+#else
+    (void)separate;
+#endif
+}
+
++ (NSInteger)debugThumbnailLiveViewerShots {
+#if DEBUG
+    return (NSInteger)core3d::Core3DViewer::debugThumbnailLiveViewerShots();
+#else
+    return 0;
+#endif
+}
+
 - (NSDictionary<NSString *, id> *_Nullable)debugViewportRGBA {
     return [GLController debugViewportRGBA];
 }
@@ -29946,6 +29962,10 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
 
 - (NSData *)thumbData {
     return [GLController thumbData];
+}
+
+- (BOOL)warmUpThumbnail {
+    return [GLController warmUpThumbnail];
 }
 
 - (void)reconcilePublicStateAfterDocumentLifecycleActivatingPassiveTool:

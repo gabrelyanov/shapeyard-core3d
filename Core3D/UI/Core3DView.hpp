@@ -9,6 +9,7 @@
 #define Core3dView_hpp
 
 #include <V3d_View.hxx>
+#include <Image_PixMap.hxx>
 
 DEFINE_STANDARD_HANDLE(Core3DView, Standard_Transient)
 
@@ -23,6 +24,15 @@ public:
     Standard_EXPORT void Redraw() const Standard_OVERRIDE;
     Standard_EXPORT void RedrawImmediate() const Standard_OVERRIDE;
     Standard_EXPORT void RenderFrame() const;
+    //! Lesson picture (BASE-THUMB-COST, 9 Dec): OCCT's ToPixMap draws through
+    //! Redraw(), which outside RenderFrame() only asks for a screen frame, so
+    //! the off-screen picture stayed undrawn (black or leftover memory). This
+    //! opens the draw boundary for the off-screen shot only, without MSAA or
+    //! OIT (the former separate picture viewer used neither), and restores
+    //! the view's rendering settings. Nothing is presented.
+    Standard_EXPORT Standard_Boolean RenderToPixMap(Image_PixMap& theImage,
+                                                    const Standard_Integer theWidth,
+                                                    const Standard_Integer theHeight);
 
 #if DEBUG
     //! Round 10 (founder a, d), picture checks only: YES draws with OCCT's own fitted near plane

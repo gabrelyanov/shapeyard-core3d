@@ -268,9 +268,13 @@ void Core3DDebugRunColdOpenCandidateProbe();
 #include "../OCCTKit/Core3DMacImageExport.hxx"
 #else
 #import <UIKit/UIKit.h>
+#import <ImageIO/ImageIO.h>
 #endif
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CIFilter.h>
+#include <Aspect_Grid.hxx>
+#include <cmath>
+#include <algorithm>
 
 #if DEBUG
 #import <Foundation/Foundation.h>
@@ -16981,10 +16985,247 @@ void Core3DViewer::selectAt(int theX, int theY, bool behindMoveHandles) {
         return myContext->MoveTo(x, y, myView, Standard_False) != AIS_SOD_Nothing;
     }
 
+#if DEBUG
+    static bool gDebugThumbnailSeparateViewer = false;
+    static long gDebugThumbnailLiveViewerShots = 0;
+    void Core3DViewer::debugSetThumbnailUsesSeparateViewer(bool separate) { gDebugThumbnailSeparateViewer = separate; }
+    long Core3DViewer::debugThumbnailLiveViewerShots() { return gDebugThumbnailLiveViewerShots; }
+#endif
+
+#if !TARGET_OS_OSX
+    // BASE-THUMB-COST (9 Dec): the library picture used to build a new
+    // viewer and redraw every part from scratch on each save (730 ms warm,
+    // 1366 ms first, on the 79-part Arcade). It now renders the parts the live
+    // viewer already drew: the live view draws once into OCCT's off-screen
+    // buffer (OcctViewer::RenderToPixMap) with the former look (black
+    // background, same two lights, same perspective FitAll); the grid,
+    // handles, marks and selection colour are kept out of the shot and put
+    // back before returning, and nothing is drawn or presented on the screen.
+    static const uint8_t* Core3DThumbnailGammaTable() {
+        static uint8_t table[256];
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            // The same curve as the former CIGammaAdjust(power 2) in Core
+            // Image's linear working space: sRGB -> linear, squared, -> sRGB.
+            for (int v = 0; v < 256; ++v) {
+                const double c = v / 255.0;
+                const double linear = c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+                const double squared = linear * linear;
+                const double out = squared <= 0.0031308 ? squared * 12.92
+                    : 1.055 * pow(squared, 1.0 / 2.4) - 0.055;
+                table[v] = (uint8_t)std::lround(std::min(1.0, std::max(0.0, out)) * 255.0);
+            }
+        });
+        return table;
+    }
+
+    // Flip rows (the former DownMirrored draw), apply the gamma table and
+    // write a plain RGB PNG with one cheap filter. nil when the pixels are not
+    // the 24-bit RGB layout the former encoder assumed.
+    static NSData* Core3DThumbnailPNG(const Image_PixMap& img, const Standard_Integer width,
+                                      const Standard_Integer height) {
+        if (img.Format() != Image_Format_RGB || (Standard_Integer)img.SizeX() != width
+            || (Standard_Integer)img.SizeY() != height || img.Data() == nullptr) return nil;
+        const uint8_t* gamma = Core3DThumbnailGammaTable();
+        const size_t rowBytes = (size_t)width * 3;
+        NSMutableData* pixels = [NSMutableData dataWithLength:rowBytes * (size_t)height];
+        uint8_t* dst = (uint8_t*)pixels.mutableBytes;
+        const uint8_t* src = img.Data();
+        const size_t srcRow = img.SizeRowBytes();
+        for (Standard_Integer y = 0; y < height; ++y) {
+            const uint8_t* from = src + srcRow * (size_t)(height - 1 - y);
+            uint8_t* to = dst + rowBytes * (size_t)y;
+            for (size_t i = 0; i < rowBytes; ++i) to[i] = gamma[from[i]];
+        }
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pixels);
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGImageRef image = CGImageCreate(width, height, 8, 24, rowBytes, space,
+            (CGBitmapInfo)kCGImageAlphaNone, provider, nil, false, kCGRenderingIntentDefault);
+        NSMutableData* png = [NSMutableData data];
+        bool ok = false;
+        if (image != nil) {
+            CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+                (__bridge CFMutableDataRef)png, CFSTR("public.png"), 1, nil);
+            if (destination != nil) {
+                NSDictionary* options = @{ (__bridge NSString*)kCGImagePropertyPNGCompressionFilter:
+                                               @(IMAGEIO_PNG_FILTER_SUB) };
+                CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)options);
+                ok = CGImageDestinationFinalize(destination);
+                CFRelease(destination);
+            }
+            CGImageRelease(image);
+        }
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+        return ok && png.length > 0 ? png : nil;
+    }
+
+    // One off-screen shot of the live view in the former picture's look
+    // (below). With a stand-in, an empty scene gets a temporary box for the
+    // shot only (lesson-start warm-up: the parts' shading programs exist
+    // before the first real picture); it is removed before returning.
+    bool Core3DViewer::liveViewerShot(const Standard_Integer width,
+                                      const Standard_Integer height,
+                                      Image_AlienPixMap& img,
+                                      bool standInWhenEmpty) {
+        if ([EAGLContext currentContext] == nil || myViewer.IsNull() || myContext.IsNull()
+            || myView.IsNull()) return false;
+
+        // The live view itself renders the shot into an off-screen buffer
+        // (a second view on the same GL context drew black: run
+        // base-20261209-201127-87517). Everything changed here for the shot
+        // is put back before returning; nothing is drawn or presented on
+        // the screen, because immediate updates are off and ToPixMap draws
+        // into its own frame buffer.
+        const Standard_Boolean wasImmediate = myView->SetImmediateUpdate(Standard_False);
+        Handle(Graphic3d_Camera) liveCamera = new Graphic3d_Camera(myView->Camera());
+        const Quantity_Color liveBackground = myView->BackgroundColor();
+        Quantity_Color liveTop, liveBottom;
+        myView->GradientBackgroundColors(liveTop, liveBottom);
+        const Aspect_GradientFillMethod liveMethod = myView->GradientBackground().BgGradientFillMethod();
+        const V3d_ListOfLight liveLights = myView->ActiveLights();
+        Handle(Graphic3d_Structure) trihedron;
+        {
+            struct TrihedronPeek : V3d_Trihedron {
+                static Handle(Graphic3d_Structure) V3d_Trihedron::* member() { return &TrihedronPeek::myStructure; }
+            };
+            const Handle(V3d_Trihedron)& t = myView->Trihedron(false);
+            if (!t.IsNull()) {
+                const Handle(Graphic3d_Structure)& s = (*t).*TrihedronPeek::member();
+                if (!s.IsNull() && s->IsDisplayed() && s->IsVisible()) trihedron = s;
+            }
+        }
+        const Standard_Integer viewId = myView->View()->Identification();
+        AIS_ListOfInteractive hidden;
+        Handle(Aspect_Grid) erasedGrid;
+        bool unhighlighted = false;
+        bool rendered = false;
+        Handle(AIS_Shape) standIn;
+        try {
+            if (myViewer->IsGridActive()) {
+                const Handle(Aspect_Grid) grid = myViewer->Grid(false);
+                if (!grid.IsNull() && grid->IsDisplayed()) { grid->Erase(); erasedGrid = grid; }
+            }
+            if (myContext->NbSelected() > 0) { myContext->UnhilightSelected(Standard_False); unhighlighted = true; }
+            myContext->ClearDetected(Standard_False);
+            if (!trihedron.IsNull()) trihedron->SetVisible(Standard_False);
+
+            // Same parts as the former picture: every displayed AIS_Shape
+            // with a shape. Everything else stays out of the shot.
+            AIS_ListOfInteractive displayed;
+            myContext->DisplayedObjects(displayed);
+            for (AIS_ListIteratorOfListOfInteractive it(displayed); it.More(); it.Next()) {
+                const Handle(AIS_InteractiveObject)& object = it.Value();
+                if (object.IsNull()) continue;
+                const auto part = Handle(AIS_Shape)::DownCast(object);
+                const bool isPart = object->Type() == AIS_KOI_Shape && !part.IsNull() && !part->Shape().IsNull();
+                const bool visibleHere = object->ViewAffinity().IsNull() || object->ViewAffinity()->IsVisible(viewId);
+                if (!isPart && visibleHere) { myContext->SetViewAffinity(object, myView, Standard_False); hidden.Append(object); }
+                if (isPart) standInWhenEmpty = false;
+            }
+            if (standInWhenEmpty) {
+                standIn = new AIS_Shape(BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape());
+                standIn->SetColor(Quantity_Color(Quantity_NOC_RED));
+                myContext->Display(standIn, AIS_Shaded, -1, Standard_False);
+            }
+
+            // The former picture's look: black, two lights, a fresh
+            // perspective camera from the viewer's default side, FitAll.
+            const Quantity_Color black(Quantity_NOC_BLACK);
+            myView->SetBgGradientColors(black, black, Aspect_GradientFillMethod_None, Standard_False);
+            myView->SetBackgroundColor(black);
+            myView->SetLightOff();
+            Handle(V3d_DirectionalLight) lightDir = new V3d_DirectionalLight(V3d_Zneg, Quantity_Color(Quantity_NOC_WHITE), Standard_True);
+            Handle(V3d_AmbientLight) lightAmb = new V3d_AmbientLight();
+            lightDir->SetDirection(1.0, -2.0, -10.0);
+            myView->SetLightOn(lightDir);
+            myView->SetLightOn(lightAmb);
+            Handle(Graphic3d_Camera) fresh = new Graphic3d_Camera();
+            myView->Camera()->Copy(fresh);
+            myView->Camera()->SetProjectionType(Graphic3d_Camera::Projection_Perspective);
+            myView->SetProj(myViewer->DefaultViewProj());
+            myView->Camera()->SetAspect((Standard_Real)width / (Standard_Real)height);
+            myView->FitAll(0.01, Standard_False);
+            rendered = RenderToPixMap(img, width, height);
+        } catch (const Standard_Failure&) {
+            rendered = false;
+        } catch (...) {
+            rendered = false;
+        }
+        try { if (!standIn.IsNull()) myContext->Remove(standIn, Standard_False); } catch (...) {}
+        try {
+            for (AIS_ListIteratorOfListOfInteractive it(hidden); it.More(); it.Next())
+                myContext->SetViewAffinity(it.Value(), myView, Standard_True);
+        } catch (...) {}
+        try {
+            myView->Camera()->Copy(liveCamera);
+            myView->SetLightOff();
+            for (V3d_ListOfLightIterator it(liveLights); it.More(); it.Next()) myView->SetLightOn(it.Value());
+            myView->SetBgGradientColors(liveTop, liveBottom, liveMethod, Standard_False);
+            myView->SetBackgroundColor(liveBackground);
+            myView->SetBgGradientColors(liveTop, liveBottom, liveMethod, Standard_False);
+        } catch (...) {}
+        try { if (!trihedron.IsNull()) trihedron->SetVisible(Standard_True); } catch (...) {}
+        try { if (!erasedGrid.IsNull()) erasedGrid->Display(); } catch (...) {}
+        try { if (unhighlighted) myContext->HilightSelected(Standard_False); } catch (...) {}
+        myView->SetImmediateUpdate(wasImmediate);
+        myView->Invalidate();
+        return rendered;
+    }
+
+    // 1 written, 0 rendered but not written, -1 not possible here (the caller
+    // falls back to the former separate-viewer picture).
+    int Core3DViewer::dumpThroughLiveViewer(const Standard_Integer width,
+                                            const Standard_Integer height,
+                                            const TCollection_AsciiString& fileName) {
+#if DEBUG
+        if (gDebugThumbnailSeparateViewer) return -1;
+#endif
+        Image_AlienPixMap img;
+        if (!liveViewerShot(width, height, img, false)) return -1;
+        // An all-black shot means nothing was drawn: keep the former picture.
+        {
+            const uint8_t* bytes = img.Data();
+            const size_t count = bytes == nullptr ? 0 : img.SizeBytes();
+            size_t lit = 0;
+            for (size_t i = 0; i < count && lit == 0; ++i) if (bytes[i] > 8) ++lit;
+            if (lit == 0) return -1;
+        }
+
+        NSData* png = Core3DThumbnailPNG(img, width, height);
+        if (png == nil) return -1;
+        NSString* path = [NSString stringWithCString:fileName.ToCString() encoding:NSASCIIStringEncoding];
+        if (![png writeToFile:path atomically:YES]) return 0;
+#if DEBUG
+        ++gDebugThumbnailLiveViewerShots;
+#endif
+        return 1;
+    }
+
+    // BASE-THUMB-COST warm-up (CTO 10 Dec 01:00): the first live picture
+    // paid ~45 ms once (shading programs for the picture's lights, the
+    // off-screen buffer, the PNG encoder). This makes one throw-away shot
+    // and one in-memory PNG, writes nothing and never touches the model,
+    // so a lesson can pay it at its start instead of at the first save.
+    bool Core3DViewer::warmUpLiveViewerPicture(const Standard_Integer width,
+                                               const Standard_Integer height) {
+#if DEBUG
+        if (gDebugThumbnailSeparateViewer) return false;
+#endif
+        Image_AlienPixMap img;
+        if (!liveViewerShot(width, height, img, true)) return false;
+        return Core3DThumbnailPNG(img, width, height) != nil;
+    }
+#endif
+
     bool Core3DViewer::dumpOfDisplayedColoredObjects(const Standard_Integer width,
                                                      const Standard_Integer height,
                                                      const TCollection_AsciiString &fileName) {
         if (hasUnresolvedEdit()) { return false; }
+#if !TARGET_OS_OSX
+        const int live = dumpThroughLiveViewer(width, height, fileName);
+        if (live >= 0) return live == 1;
+#endif
 
         // prepare viewer
         Handle(Aspect_DisplayConnection) displayConnection = new Aspect_DisplayConnection();

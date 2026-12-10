@@ -15,6 +15,7 @@
 
 #import <Foundation/Foundation.h>
 #include "OcctViewer.h"
+class Image_AlienPixMap;
 #include "AIS_Manipulator.hxx"
 #include <StdSelect_BRepOwner.hxx>
 
@@ -910,6 +911,24 @@ namespace core3d {
         bool dumpOfDisplayedColoredObjects(const Standard_Integer width,
                                            const Standard_Integer height,
                                            const TCollection_AsciiString& fileName);
+        int dumpThroughLiveViewer(const Standard_Integer width,
+                                  const Standard_Integer height,
+                                  const TCollection_AsciiString& fileName);
+        bool liveViewerShot(const Standard_Integer width,
+                            const Standard_Integer height,
+                            Image_AlienPixMap& img,
+                            bool standInWhenEmpty);
+        //! Lesson-start warm-up for the library picture: one throw-away
+        //! live-viewer shot, nothing written, the model untouched.
+        bool warmUpLiveViewerPicture(const Standard_Integer width,
+                                     const Standard_Integer height);
+#if DEBUG
+        //! Lesson picture checks only: YES makes every picture through the
+        //! former separate viewer (to compare against); the count is the
+        //! pictures made through the live viewer since launch.
+        static void debugSetThumbnailUsesSeparateViewer(bool separate);
+        static long debugThumbnailLiveViewerShots();
+#endif
         bool dumpOfDisplayedObjects(const Standard_Integer width,
                                     const Standard_Integer height,
                                     const TCollection_AsciiString& fileName);

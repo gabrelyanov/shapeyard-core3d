@@ -8237,6 +8237,17 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     return YES;
 }
 
+- (BOOL)warmUpThumbnail {
+    if (_viewer == nullptr || _viewer->hasUnresolvedEdit() || ![NSThread isMainThread]) {
+        return NO;
+    }
+#if TARGET_OS_OSX
+    return NO;
+#else
+    return _viewer->warmUpLiveViewerPicture(500, 500) ? YES : NO;
+#endif
+}
+
 - (BOOL)saveSnapshot:(NSURL *)tmpUrl {
     if (_viewer == nullptr || _viewer->hasUnresolvedEdit()) {
         return NO;

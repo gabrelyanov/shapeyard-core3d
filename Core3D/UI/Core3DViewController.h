@@ -292,6 +292,11 @@ __attribute__((objc_subclassing_restricted))
 /// is not affected.
 + (void)debugSetForcedSaveProbeFailures:(NSInteger)count NS_SWIFT_NAME(debugSetForcedSaveProbeFailures(_:));
 - (NSData *_Nullable)thumbData;
+/// Lesson-start warm-up for the library picture (BASE-THUMB-COST, CTO 10 Dec 01:00): call once when a
+/// lesson opens so the first save's picture does not pay the one-time drawing setup. Draws one
+/// throw-away off-screen shot; saves nothing, shows nothing, never touches the model or Undo.
+/// NO when it could not draw (the first picture then pays the setup as before).
+- (BOOL)warmUpThumbnail;
 
 // Success means accepted; terminal completion follows private cleanup.
 - (Core3DAssetLoadResult)tryLoadFromBundle:(NSURL *)bundleURL
@@ -2715,6 +2720,11 @@ __attribute__((objc_subclassing_restricted))
 + (void)debugSetLegacyNearPlane:(BOOL)legacy;
 //! Fable review 22 P2, checks only: YES lifts the near plane from the model alone, ignoring the floor grid.
 + (void)debugSetNearPlaneIgnoresFloor:(BOOL)legacy;
+//! BASE-THUMB-COST (9 Dec), picture checks only: YES makes the library picture through the former
+//! separate viewer (the reference to compare against); NO (default) through the live viewer.
++ (void)debugSetThumbnailUsesSeparateViewer:(BOOL)separate;
+//! Pictures made through the live viewer since launch (checks only; 0 outside DEBUG).
++ (NSInteger)debugThumbnailLiveViewerShots;
 - (NSDictionary<NSString *, NSNumber *> *)debugFramebufferStatistics;
 //! Read-only last native tangent-preparation failure and render counters.
 - (NSDictionary<NSString *, NSNumber *> *)debugNativeFramePreparationState;

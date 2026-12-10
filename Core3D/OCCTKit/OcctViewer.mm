@@ -563,6 +563,30 @@ bool OcctViewer::RenderFrame()
     }
 }
 
+bool OcctViewer::RenderToPixMap(Image_PixMap& theImage,
+                                Standard_Integer theWidth,
+                                Standard_Integer theHeight)
+{
+    if (myView.IsNull() || theWidth <= 0 || theHeight <= 0) return false;
+#if defined(TARGET_OS_OSX) && TARGET_OS_OSX
+    if (!HasCurrentNativeContext(myViewer)) return false;
+#endif
+    try {
+        const auto driver = Handle(OpenGl_GraphicDriver)::DownCast(myViewer->Driver());
+        if (driver.IsNull() || !core3d::render::PrepareNativeTangentPresentations(
+                myContext, driver->GetSharedContext(true), myPreparedTangentArrays)) return false;
+        if (myView->hasUsedLessonLighting())
+            PrepareNativeLessonLighting(myContext, driver->GetSharedContext(true), myView->lessonLightingEnabled());
+        // The next screen frame publishes the lesson-light value again
+        // (RenderFrame does so before every draw).
+        return myView->RenderToPixMap(theImage, theWidth, theHeight) == Standard_True;
+    } catch (const Standard_Failure&) {
+        return false;
+    } catch (...) {
+        return false;
+    }
+}
+
 // =======================================================================
 // function : FitAll
 // purpose  :

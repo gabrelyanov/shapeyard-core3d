@@ -175,6 +175,25 @@ void Core3DView::RenderFrame() const
     V3d_View::Redraw();
 }
 
+Standard_Boolean Core3DView::RenderToPixMap(Image_PixMap& theImage,
+                                            const Standard_Integer theWidth,
+                                            const Standard_Integer theHeight)
+{
+    struct Restore {
+        Core3DView* view; Standard_Boolean wasRendering; Graphic3d_RenderingParams params;
+        ~Restore() {
+            view->ChangeRenderingParams() = params;
+            view->myIsRenderingFrame = wasRendering;
+        }
+    } aRestore{this, myIsRenderingFrame, RenderingParams()};
+    Graphic3d_RenderingParams& aParams = ChangeRenderingParams();
+    aParams.NbMsaaSamples = 0;
+    aParams.TransparencyMethod = Graphic3d_RTM_BLEND_UNORDERED;
+    aParams.ToEnableDepthPrepass = Standard_False;
+    myIsRenderingFrame = Standard_True;
+    return V3d_View::ToPixMap(theImage, theWidth, theHeight);
+}
+
 void Core3DView::StartRotation(const Standard_Integer X,
                                const Standard_Integer Y,
                                const Standard_Real zRotationThreshold)

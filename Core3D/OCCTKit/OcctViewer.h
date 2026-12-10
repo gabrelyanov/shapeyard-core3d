@@ -103,6 +103,14 @@ public:
 
     //! Render one frame into the currently bound application-owned framebuffer.
     Standard_EXPORT bool RenderFrame();
+
+    //! Lesson picture (BASE-THUMB-COST, 9 Dec): draws the live view once into
+    //! theImage (theWidth x theHeight) through OCCT's off-screen buffer, with
+    //! the same per-frame preparation as RenderFrame(). Nothing is drawn into
+    //! the screen's buffer or presented. False when it could not draw.
+    Standard_EXPORT bool RenderToPixMap(Image_PixMap& theImage,
+                                        Standard_Integer theWidth,
+                                        Standard_Integer theHeight);
     
     Standard_EXPORT void FitAll();
     Standard_EXPORT void FitBox(const Bnd_Box& box);

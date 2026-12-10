@@ -372,6 +372,9 @@ NS_ASSUME_NONNULL_BEGIN
           expectedSHA256:(NSString *_Nonnull)expectedSHA256
               completion:(void(^)(Core3DAssetLoadResult result))completion;
 - (NSData *_Nullable)thumbData;
+/// Lesson-start warm-up for the library picture (BASE-THUMB-COST, CTO 10 Dec 01:00): one throw-away
+/// off-screen shot, nothing saved, the model and Undo untouched. NO when it could not draw.
+- (BOOL)warmUpThumbnail;
 - (BOOL)saveSnapshot;
 - (NSURL *_Nullable)exportWithType:(ExportType)exportType;
 - (void) cancellTouchEvents;
