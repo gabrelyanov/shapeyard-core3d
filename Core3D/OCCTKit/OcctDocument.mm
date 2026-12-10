@@ -12870,6 +12870,10 @@ core3d::authored_parameter::PairCaptureReply OcctDocument::CaptureBooleanSources
                 labels[index], core3d::ordinary_input::Purpose::SolidModel);
             if (!admitted.ready()) {
                 BooleanCaptureDebugRefusal(index, "tool-input-not-ready");
+#if DEBUG
+                std::fprintf(stderr, "BOOLEAN_CAPTURE_TOOL_INPUT input=%zu refusal=%d\n",
+                    index, int(admitted.refusal));
+#endif
                 return PairCaptureRefused(PairRefusal::UnsupportedSource);
             }
             bool ordinary = false;
@@ -26521,6 +26525,17 @@ bool ExactReceiptPresentationPreserved(const OcctExactLabelReceipt& before,
 }
 } // namespace
 
+#if DEBUG
+// DEBUG trace seam (boolean owner, 10 Dec): which check of CaptureExactFreeLabel said no.
+static Standard_Boolean ExactCaptureNo(int line) noexcept {
+    if (std::getenv("SHAPEYARD_ORIGINALS_PROOF_TRACE"))
+        std::fprintf(stderr, "EXACT_CAPTURE_NO line=%d\n", line);
+    return Standard_False;
+}
+#else
+static inline Standard_Boolean ExactCaptureNo(int) noexcept { return Standard_False; }
+#endif
+
 Standard_Boolean OcctDocument::CaptureExactFreeLabel(
     const TDF_Label& label, OcctExactLabelReceipt& receipt) const noexcept {
     receipt = {};
@@ -26530,7 +26545,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
         if (myOcafDoc.IsNull() || myOcafDoc->GetData().IsNull()
             || !IsEditableFreeSimpleDefinitionLabel(label)
             || !CaptureObjectVisibilityStateForLabel(label, captured.visibility))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         const auto& object = captured.visibility.object.object;
         const bool hasSweep = !object.sweep.label.IsNull();
         const bool hasEnclosure = !object.enclosure.label.IsNull();
@@ -26538,19 +26553,19 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
         bool hasTextRelief = false;
         std::vector<core3d::text_relief::persistence::Record> textReliefs;
         if (!core3d::text_relief::persistence::ReadAll(myOcafDoc, textReliefs))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         for (const auto& textRelief : textReliefs)
             if (textRelief.owner.IsEqual(label)) {
-                if (hasTextRelief) return Standard_False;
+                if (hasTextRelief) return ExactCaptureNo(__LINE__);
                 hasTextRelief = true;
             }
         bool hasBoundedCurve = false;
         std::vector<core3d::bounded_curve::Record> curveRecords;
         if (!core3d::bounded_curve::ReadAll(myOcafDoc, curveRecords))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         for (const auto& curveRecord : curveRecords)
             if (curveRecord.owner.IsEqual(label)) {
-                if (hasBoundedCurve) return Standard_False;
+                if (hasBoundedCurve) return ExactCaptureNo(__LINE__);
                 hasBoundedCurve = true;
             }
         if (hasEnclosure) {
@@ -26564,7 +26579,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
                 || !object.enclosure.IsCurrent(myOcafDoc, label)
                 || !core3d::enclosure::HasOnlyMetadataSubshapes(myOcafDoc, label)
                 || !CaptureWholeObjectScalarAppearance(
-                    myOcafDoc, label, captured.appearance)) return Standard_False;
+                    myOcafDoc, label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (hasTextRelief) {
             // The SYTR child is durable owner metadata, not subshape styling.
             // Its strict whole-document reader above already proved the child,
@@ -26572,7 +26587,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             if (hasSweep || hasLoft || hasBoundedCurve || object.retained.value
                 || !CaptureWholeObjectScalarAppearance(
                     myOcafDoc, label, captured.appearance))
-                return Standard_False;
+                return ExactCaptureNo(__LINE__);
         } else if (hasBoundedCurve) {
             // The C1 record child is durable owner metadata, not subshape
             // styling; the strict whole-document reader above already proved
@@ -26580,7 +26595,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             if (hasSweep || hasLoft || object.retained.value
                 || !CaptureWholeObjectScalarAppearance(
                     myOcafDoc, label, captured.appearance))
-                return Standard_False;
+                return ExactCaptureNo(__LINE__);
         } else if (hasSweep || hasLoft) {
             core3d::pattern_recipe_clone::Source source;
             if (hasSweep == hasLoft
@@ -26597,7 +26612,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
                         || !source.loft.IsEqual(object.loft)
                         || !source.sweep.label.IsNull()))
                 || !CaptureScalarAppearanceForSavedSweepRebuild(
-                    label, captured.appearance)) return Standard_False;
+                    label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (object.retained.value) {
             // A saved cut deliberately replaces the standalone
             // profile/enclosure metadata with its retained carrier. That
@@ -26607,7 +26622,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             // document/entity/definition IDs and units, so a set payload here
             // is the validated retained record for this exact label.
             if (!CaptureScalarAppearanceForSavedCut(
-                    label, captured.appearance)) return Standard_False;
+                    label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (!CaptureScalarAppearanceForMeshCopy(
                        label, captured.appearance)) {
             TDF_LabelSequence kids; XCAFDoc_ShapeTool::GetSubShapes(label, kids);
@@ -26622,11 +26637,11 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             for (int i = 1; booleanRecord && i <= kids.Length(); ++i)
                 booleanRecord = kids.Value(i).IsEqual(composite.label);
             if (!booleanRecord || !CaptureWholeObjectScalarAppearance(
-                    myOcafDoc, label, captured.appearance)) return Standard_False;
+                    myOcafDoc, label, captured.appearance)) return ExactCaptureNo(__LINE__);
         }
         captured.documentData = myOcafDoc->GetData();
         captured.documentIdentifier = DocumentIdentifier();
-        if (captured.documentIdentifier.empty()) return Standard_False;
+        if (captured.documentIdentifier.empty()) return ExactCaptureNo(__LINE__);
         receipt = std::move(captured);
         return Standard_True;
     } catch (...) { receipt = {}; return Standard_False; }
