@@ -36214,6 +36214,19 @@ bool ProvenOriginalsMemoEnabled() noexcept {
     return true;
 }
 
+// The memo key's own SHA-256. Not HashBytes: that one is capped at the 64 KB recipe envelope,
+// and a Join's proof question (two sources and the result as exact text) passes 64 KB on an
+// ordinary model; a metre document gets there first because every coordinate is written with
+// more digits (desk organiser, step 56 in metres: every later tool tap re-proved the Join, about
+// 0.9 s each, 10 Dec). The key only names a question already answered YES; it grants nothing.
+bool OriginalsProofKeyHash(const std::vector<std::uint8_t>& bytes,
+                           retained_recipe::Digest& key) noexcept {
+    static_assert(sizeof(key) == CC_SHA256_DIGEST_LENGTH, "the memo key is one SHA-256");
+    key.fill(0);
+    if (bytes.empty() || bytes.size() > std::size_t(std::numeric_limits<CC_LONG>::max())) return false;
+    return CC_SHA256(bytes.data(), CC_LONG(bytes.size()), key.data()) != nullptr;
+}
+
 // The digest of everything the ordinary proof reads. False when any part cannot be read:
 // the caller then runs the full proof, which refuses for the same reason.
 bool OriginalsProofKey(const Handle(TDocStd_Document)& document,
@@ -36254,7 +36267,7 @@ bool OriginalsProofKey(const Handle(TDocStd_Document)& document,
         if (!ProofShapeBytes(record.current, part)) return unkeyed("current-bytes", 0);
         add(part);
         Append(all, unit);
-        return HashBytes(all, key) || unkeyed("hash", all.size());
+        return OriginalsProofKeyHash(all, key) || unkeyed("hash", all.size());
     } catch (...) { return unkeyed("throw", 0); }
 }
 } // namespace
