@@ -1546,13 +1546,75 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
         if (aRounds.IsEmpty()) {
             return Standard_False;
         }
+        // The corner patches beside the rounds of `theTaken`: a face that is
+        // not flat or a cylinder, all of whose sides are smooth, beside a
+        // round already taken.
+        // Base 10 Dec (Rocket fin, two 1 mm rounds by hand, then Bevel on
+        // the whole fin): taking off only the 3 rounds the pick touches left
+        // the 2 corner patches between them behind, and the defeaturing
+        // spent 99 s extending them (the preview stayed at "computing"); with
+        // the corners taken off too it took 13 ms. A corner patch beside a
+        // round taken off now always goes with it.
+        const auto addCornersBeside = [&](TopTools_IndexedMapOfShape& theTaken) {
+            TopTools_IndexedMapOfShape aCorners;
+            for (TopExp_Explorer aFaceIt(theShape, TopAbs_FACE); aFaceIt.More();
+                 aFaceIt.Next()) {
+                const TopoDS_Face& aFace = TopoDS::Face(aFaceIt.Current());
+                if (theTaken.Contains(aFace) || aCorners.Contains(aFace)) {
+                    continue;
+                }
+                const GeomAbs_SurfaceType aType =
+                    BRepAdaptor_Surface(aFace, Standard_False).GetType();
+                if (aType == GeomAbs_Plane || aType == GeomAbs_Cylinder) {
+                    continue;
+                }
+                Standard_Boolean anAllSmooth = Standard_True;
+                Standard_Boolean aBesideRound = Standard_False;
+                for (TopExp_Explorer aSideIt(aFace, TopAbs_EDGE);
+                     aSideIt.More() && anAllSmooth; aSideIt.Next()) {
+                    const TopoDS_Edge& aSide = TopoDS::Edge(aSideIt.Current());
+                    if (BRep_Tool::Degenerated(aSide)) {
+                        continue;
+                    }
+                    if (!IsSmoothBevelEdge(aFacesOfEdge, aSide)) {
+                        anAllSmooth = Standard_False;
+                        break;
+                    }
+                    const Standard_Integer anIndex = aFacesOfEdge.FindIndex(aSide);
+                    if (anIndex <= 0) {
+                        continue;
+                    }
+                    for (TopTools_ListIteratorOfListOfShape aNext(
+                             aFacesOfEdge.FindFromIndex(anIndex));
+                         aNext.More(); aNext.Next()) {
+                        aBesideRound = aBesideRound
+                            || theTaken.Contains(aNext.Value());
+                    }
+                }
+                if (anAllSmooth && aBesideRound) {
+                    aCorners.Add(aFace);
+                }
+            }
+            for (Standard_Integer i = 1; i <= aCorners.Extent(); ++i) {
+                theTaken.Add(aCorners(i));
+            }
+            return aCorners.Extent();
+        };
+        const Standard_Integer aTouchingRounds = aRounds.Extent();
+        const Standard_Integer aTouchingCorners = addCornersBeside(aRounds);
+#ifdef DEBUG
+        std::fprintf(stderr, "ROUNDTOGETHER touching=%d corners=%d\n",
+            aTouchingRounds, aTouchingCorners);
+#else
+        (void)aTouchingRounds;
+        (void)aTouchingCorners;
+#endif
         if (RoundTogetherWithRounds(
                 theShape, theEdges, theRadius, aRounds, theResult)) {
             return Standard_True;
         }
         // Every round of this size on the part, then the corner patches
-        // between them: a face that is not flat, all of whose sides are
-        // smooth, beside a round already taken.
+        // between them.
         TopTools_IndexedMapOfShape anAll;
         for (TopExp_Explorer aFaceIt(theShape, TopAbs_FACE); aFaceIt.More();
              aFaceIt.Next()) {
@@ -1561,51 +1623,13 @@ static Standard_Boolean RoundTogetherWithEarlierRounds(
                 anAll.Add(aFace);
             }
         }
-        TopTools_IndexedMapOfShape aCorners;
-        for (TopExp_Explorer aFaceIt(theShape, TopAbs_FACE); aFaceIt.More();
-             aFaceIt.Next()) {
-            const TopoDS_Face& aFace = TopoDS::Face(aFaceIt.Current());
-            if (anAll.Contains(aFace) || aCorners.Contains(aFace)) {
-                continue;
-            }
-            const GeomAbs_SurfaceType aType =
-                BRepAdaptor_Surface(aFace, Standard_False).GetType();
-            if (aType == GeomAbs_Plane || aType == GeomAbs_Cylinder) {
-                continue;
-            }
-            Standard_Boolean anAllSmooth = Standard_True;
-            Standard_Boolean aBesideRound = Standard_False;
-            for (TopExp_Explorer aSideIt(aFace, TopAbs_EDGE);
-                 aSideIt.More() && anAllSmooth; aSideIt.Next()) {
-                const TopoDS_Edge& aSide = TopoDS::Edge(aSideIt.Current());
-                if (BRep_Tool::Degenerated(aSide)) {
-                    continue;
-                }
-                if (!IsSmoothBevelEdge(aFacesOfEdge, aSide)) {
-                    anAllSmooth = Standard_False;
-                    break;
-                }
-                const Standard_Integer anIndex = aFacesOfEdge.FindIndex(aSide);
-                if (anIndex <= 0) {
-                    continue;
-                }
-                for (TopTools_ListIteratorOfListOfShape aNext(
-                         aFacesOfEdge.FindFromIndex(anIndex));
-                     aNext.More(); aNext.Next()) {
-                    aBesideRound = aBesideRound || anAll.Contains(aNext.Value());
-                }
-            }
-            if (anAllSmooth && aBesideRound) {
-                aCorners.Add(aFace);
-            }
-        }
-        for (Standard_Integer i = 1; i <= aCorners.Extent(); ++i) {
-            anAll.Add(aCorners(i));
-        }
+        const Standard_Integer anAllCorners = addCornersBeside(anAll);
 #ifdef DEBUG
         std::fprintf(stderr,
             "ROUNDTOGETHER touching=%d all=%d corners=%d\n",
-            aRounds.Extent(), anAll.Extent(), aCorners.Extent());
+            aRounds.Extent(), anAll.Extent(), anAllCorners);
+#else
+        (void)anAllCorners;
 #endif
         if (anAll.Extent() <= aRounds.Extent()) {
             return Standard_False;
@@ -1638,7 +1662,17 @@ static Standard_Boolean RoundTogetherWithRounds(
         }
         aDefeaturing.SetRunParallel(Standard_False);
         aDefeaturing.SetToFillHistory(Standard_True);
+#ifdef DEBUG
+        const auto aDefeatureStart = std::chrono::steady_clock::now();
+#endif
         aDefeaturing.Build();
+#ifdef DEBUG
+        std::fprintf(stderr, "BEVELTIME round-together defeaturing rounds=%d ms=%lld\n",
+            aRounds.Extent(),
+            static_cast<long long>(std::chrono::duration_cast<
+                std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                    - aDefeatureStart).count()));
+#endif
         if (!aDefeaturing.IsDone() || aDefeaturing.HasErrors()) {
 #ifdef DEBUG
             std::fprintf(stderr, "ROUNDTOGETHER rounds=%d defeaturing failed\n",
@@ -1720,10 +1754,16 @@ static Standard_Boolean RoundTogetherWithRounds(
         for (const TopoDS_Edge& anEdge : aToRound) {
             aBuilder.Add(theRadius, anEdge);
         }
+#ifdef DEBUG
+        const auto aTogetherStart = std::chrono::steady_clock::now();
+#endif
         aBuilder.Build();
 #ifdef DEBUG
-        std::fprintf(stderr, "ROUNDTOGETHER rounds=%d given back=%d edges=%zu built=%d\n",
-            aRounds.Extent(), aGivenBack, aToRound.size(), aBuilder.IsDone() ? 1 : 0);
+        std::fprintf(stderr, "ROUNDTOGETHER rounds=%d given back=%d edges=%zu built=%d ms=%lld\n",
+            aRounds.Extent(), aGivenBack, aToRound.size(), aBuilder.IsDone() ? 1 : 0,
+            static_cast<long long>(std::chrono::duration_cast<
+                std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                    - aTogetherStart).count()));
 #endif
         if (!aBuilder.IsDone()) {
             return Standard_False;
@@ -2028,9 +2068,19 @@ private:
                 // round of this size read as reaching a far border; rounded
                 // together with that round they build (see the function).
                 TopoDS_Shape aRoundedTogetherFirst;
+#ifdef DEBUG
+                const auto aReachStart = std::chrono::steady_clock::now();
+#endif
                 const Standard_Boolean aReachesFarBorder =
                     fillet_reach::ReachesFarBorder(
                         aSource.shape, aSource.edges, aDistance, isChamfer);
+#ifdef DEBUG
+                std::fprintf(stderr, "BEVELTIME far border reach=%d edges=%zu ms=%lld\n",
+                    aReachesFarBorder ? 1 : 0, aSource.edges.size(),
+                    static_cast<long long>(std::chrono::duration_cast<
+                        std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                            - aReachStart).count()));
+#endif
                 if (aReachesFarBorder && !aSource.retainedInput && !isChamfer
                     && !wasCancelled()) {
                     (void)RoundTogetherWithEarlierRounds(aSource.shape,
@@ -2229,7 +2279,18 @@ private:
                     for (const TopoDS_Edge& anEdge : aSource.edges) {
                         aBuilder.Add(aDistance, anEdge);
                     }
+#ifdef DEBUG
+                    const auto aPlainStart = std::chrono::steady_clock::now();
+#endif
                     aBuilder.Build(aProgress->Start());
+#ifdef DEBUG
+                    std::fprintf(stderr, "BEVELTIME plain round edges=%zu done=%d cancelled=%d ms=%lld\n",
+                        aSource.edges.size(), aBuilder.IsDone() ? 1 : 0,
+                        wasCancelled() ? 1 : 0,
+                        static_cast<long long>(std::chrono::duration_cast<
+                            std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                                - aPlainStart).count()));
+#endif
                     TopoDS_Shape aRoundedTogether;
                     if (!aBuilder.IsDone()
                         && !wasCancelled()
