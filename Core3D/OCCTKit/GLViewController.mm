@@ -2232,6 +2232,22 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     _selectedWashFaces.clear();
 }
 
+// CTO 10 Dec 19:10 (tester's iPhone, 04-mirror): an open Mirror leaves its parts picked and
+// unchanged (its copies are separate, unpickable previews), so their white outline stays on them
+// while the preview shows. Picking a custom plane and an Apply under way still own the look.
+- (BOOL)mirrorPreviewKeepsSelectedOutline {
+    const auto objects = _viewer != nullptr ? _viewer->getObjectInteractor() : nullptr;
+    if (!objects || !objects->hasActiveMirror() || objects->isPickingMirrorPlane()) return NO;
+    const auto state = objects->mirrorPreviewState();
+    return state == MirrorPreviewState::Selecting || state == MirrorPreviewState::Ready;
+}
+
+- (BOOL)selectedOutlineYieldsToLiveOperation {
+    if (_viewer == nullptr) return YES;
+    return _viewer->hasUnresolvedEdit()
+        || (!_viewer->canBeginCommittedEdit() && ![self mirrorPreviewKeepsSelectedOutline]);
+}
+
 - (void)updateSelectedSurfaceAppearance {
     [self updateSelectedEdgeAppearance];
     if (_viewer == nullptr || _selectedSurfaceColor == nil) return;
@@ -2251,7 +2267,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         _selectedContourGeometry.clear();
         if (hadOverlay) context->HilightSelected(Standard_False);
     };
-    if (_viewer->hasUnresolvedEdit() || !_viewer->canBeginCommittedEdit()) {
+    if ([self selectedOutlineYieldsToLiveOperation]) {
         // A live operation owns its highlighting; only retire our overlay.
         [self clearSelectedFaceWash]; return;
     }
@@ -5327,7 +5343,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     return @{@"cleanon": @(_cleanViewLook ? 1 : 0),
              @"grid": @(grid ? 1 : 0),
              @"triad": @(_cleanViewLook ? 0 : 1),
-             @"outlines": @(_committedBoundaries.size())};
+             @"outlines": @(_committedBoundaries.size()),
+             // 1 while the white outline of the picked parts is drawn (CTO 10 Dec 19:10, 04-mirror).
+             @"seloutline": @(!_selectedFaceWash.IsNull() && ![self selectedOutlineYieldsToLiveOperation] ? 1 : 0)};
 }
 #endif
 
