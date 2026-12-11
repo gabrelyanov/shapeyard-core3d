@@ -112,7 +112,24 @@ public:
     ReadSideHashScope(const ReadSideHashScope&) = delete;
     ReadSideHashScope& operator=(const ReadSideHashScope&) = delete;
 };
-inline bool ReadSideHashActive() noexcept { return ReadSideHashThreadState().depth > 0; }
+#if DEBUG
+// DEBUG canaries for the read-side proofs (b)/(c), set by the tests only: 0 off; 1 the 5.35.4
+// reader (no read side: every shape hash capped as before 11 Dec); 2 a writer without the
+// 64 KB limit (the read side active everywhere, as plan A step 2 would be); 3 a broken read
+// side (every in-scope shape digest at or below 64 KB has one bit flipped).
+inline std::atomic<int>& ReadSideDebugMode() noexcept {
+    static std::atomic<int>* const mode = new std::atomic<int>(0);
+    return *mode;
+}
+#endif
+inline bool ReadSideHashActive() noexcept {
+#if DEBUG
+    const int mode = ReadSideDebugMode().load();
+    if (mode == 1) return false;
+    if (mode == 2) return true;
+#endif
+    return ReadSideHashThreadState().depth > 0;
+}
 // Largest text the read side hashes: 256 MB (the replay budget allows far less).
 inline constexpr std::size_t MaximumReadSideHashBytes = std::size_t(256) * 1024 * 1024;
 
@@ -155,11 +172,17 @@ inline bool ReadSideHashOverCap(const std::vector<std::uint8_t>& bytes, Digest& 
 }
 
 // composite_recipe::Hash for a part's shape text on a checking path.
+#if DEBUG
+inline void ReadSideDebugBreak(bool ok, Digest& digest) noexcept {
+    if (ok && ReadSideDebugMode().load() == 3 && ReadSideHashThreadState().depth > 0) digest[0] ^= 1;
+}
+#endif
 inline bool ReadSideShapeHash(const std::vector<std::uint8_t>& bytes, Digest& output) noexcept {
     if (bytes.size() > MaximumEnvelopeBytes) return ReadSideHashOverCap(bytes, output);
     const bool ok = Hash(bytes, output);
 #if DEBUG
     ReadSideAuditCompare(bytes, ok, output);
+    ReadSideDebugBreak(ok, output);
 #endif
     return ok;
 }

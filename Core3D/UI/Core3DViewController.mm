@@ -8948,6 +8948,10 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     audit.enabled = true;
 }
 
++ (void)debugSetJoinReadSideMode:(NSInteger)mode {
+    core3d::composite_recipe::ReadSideDebugMode() = (mode >= 0 && mode <= 3) ? int(mode) : 0;
+}
+
 + (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashAudit {
     auto& audit = core3d::composite_recipe::ReadSideAudit();
     return @{@"compared": @(audit.compared.load()), @"differ": @(audit.differ.load()),

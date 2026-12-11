@@ -10296,7 +10296,9 @@ const std::shared_ptr<const InputSnapshot>& PromotionPlan::snapshot() const noex
 namespace {
 bool OrdinaryInputHash(const std::vector<std::uint8_t>& bytes,
                        core3d::retained_recipe::Digest& digest) noexcept {
-    return core3d::composite_recipe::Hash(bytes, digest);
+    // Today's capped hash (never inside a read scope here); ReadSideShapeHash lets the DEBUG
+    // canary "writer without the 64 KB limit" (proof (c)) lift the cap.
+    return core3d::composite_recipe::ReadSideShapeHash(bytes, digest);
 }
 
 template<class Value>
@@ -12606,7 +12608,7 @@ bool PairDefinition(const ap::PairCapture::State& state,
                         state.owner->Document(), persistedSource)
                     || !core3d::retained_part_boolean::ExactShapeBytes(
                         persistedSource, sourceBytes)
-                    || !core3d::composite_recipe::Hash(
+                    || !core3d::composite_recipe::ReadSideShapeHash(
                         std::vector<std::uint8_t>(sourceBytes.begin(), sourceBytes.end()),
                         geometry)
                     || !core3d::composite_recipe::Hash(recipes[index], recipe)
@@ -12645,7 +12647,7 @@ bool PairDefinition(const ap::PairCapture::State& state,
             if (effectiveShape.IsNull()
                 || !core3d::retained_part_boolean::ExactShapeBytes(
                     effectiveShape, effectiveBytes)
-                || !core3d::composite_recipe::Hash(
+                || !core3d::composite_recipe::ReadSideShapeHash(
                     std::vector<std::uint8_t>(
                         effectiveBytes.begin(), effectiveBytes.end()),
                     effective.commitments.geometry))
@@ -12749,7 +12751,7 @@ bool PairPersistenceSource(const TopoDS_Shape& source,
         std::string bytes;
         core3d::retained_recipe::Digest actual{};
         if (!core3d::retained_part_boolean::ExactShapeBytes(output, bytes)
-            || !core3d::composite_recipe::Hash(
+            || !core3d::composite_recipe::ReadSideShapeHash(
                 std::vector<std::uint8_t>(bytes.begin(), bytes.end()), actual)
             || actual != expected) {
             output.Nullify();
@@ -35194,6 +35196,7 @@ bool HashBytes(const std::vector<std::uint8_t>& bytes, retained_recipe::Digest& 
     const bool ok = !bytes.empty() && retained_solid::Hash(bytes, digest);
 #if DEBUG
     composite_recipe::ReadSideAuditCompare(bytes, ok, digest);
+    composite_recipe::ReadSideDebugBreak(ok, digest);
 #endif
     return ok;
 }

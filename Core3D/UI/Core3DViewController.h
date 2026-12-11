@@ -1895,6 +1895,9 @@ __attribute__((objc_subclassing_restricted))
 //! audit of the read-side shape hashes (compared / differ at or below 64 KB; overAccepted /
 //! overRefused above it), and hash `byteCount` synthetic bytes outside and inside the read scope.
 + (void)debugStartJoinReadSideHashAudit;
+//! DEBUG canary for the read-side proofs: 0 off, 1 the 5.35.4 reader (no read side), 2 a writer
+//! without the 64 KB limit, 3 a broken read side. Tests set it back to 0 before they end.
++ (void)debugSetJoinReadSideMode:(NSInteger)mode NS_SWIFT_NAME(debugSetJoinReadSideMode(_:));
 + (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashAudit;
 + (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashSelfTestWithByteCount:(NSInteger)byteCount
     NS_SWIFT_NAME(debugJoinReadSideHashSelfTest(byteCount:));
