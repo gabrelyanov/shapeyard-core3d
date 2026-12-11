@@ -8958,7 +8958,7 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
 + (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashSelfTestWithByteCount:(NSInteger)byteCount {
     namespace cr = core3d::composite_recipe;
     if (byteCount <= 0 || std::size_t(byteCount) > cr::MaximumReadSideHashBytes) return @{@"valid": @NO};
-    std::vector<std::uint8_t> bytes(std::size_t(byteCount));
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(byteCount));
     for (std::size_t index = 0; index < bytes.size(); ++index)
         bytes[index] = std::uint8_t((index * 131u + 7u) & 0xFFu);
     cr::Digest independent{}, outside{}, inside{}, today{};
