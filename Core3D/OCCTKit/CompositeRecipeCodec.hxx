@@ -139,12 +139,10 @@ inline void ReadSideAuditCompare(const std::vector<std::uint8_t>& bytes, bool ok
 }
 #endif
 
-// RED FIRST (11 Dec): the read side is inert in this commit; the next commit turns it on.
-inline constexpr bool kReadSideRedFirst = false;
 // The over-64 KB branch shared by the read-side wrappers: the same SHA-256, only inside the scope.
 inline bool ReadSideHashOverCap(const std::vector<std::uint8_t>& bytes, Digest& output) noexcept {
     output.fill(0);
-    const bool ok = kReadSideRedFirst && ReadSideHashActive() && !bytes.empty()
+    const bool ok = ReadSideHashActive() && !bytes.empty()
         && bytes.size() <= MaximumReadSideHashBytes
         && CC_SHA256(bytes.data(), CC_LONG(bytes.size()), output.data()) != nullptr;
     if (ok) ReadSideHashThreadState().usedUncapped = true;
