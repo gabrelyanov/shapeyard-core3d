@@ -9421,6 +9421,9 @@ Standard_Boolean ValidateGeometryDocument(
     core3d::retained_edge_treatment::save_view::ValidationRoute route =
         core3d::retained_edge_treatment::save_view::ValidationRoute::Geometry)
 {
+    // A whole document is being checked (open, save): Join records over 64 KB written by a
+    // later version are read, not refused (CTO 11 Dec 01:10, "A step 1"). Nothing new is made here.
+    const core3d::composite_recipe::ReadSideHashScope readSide;
     try {
         OCC_CATCH_SIGNALS
         if (document.IsNull() || document->GetData().IsNull()
@@ -34879,7 +34882,7 @@ struct OcafOwnerService::State final : DocumentPort {
             std::vector<std::uint8_t> graphBytes,identityBytes,metadataBytes,historyBytes,currentBytes;
             if(!composite_recipe::EncodeV3(definition,registry,sources,graphBytes)
                 ||graphBytes!=record.value->bytes||!composite_recipe::Hash(graphBytes,fence.graph)
-                ||!ExactBytes(record.current,currentBytes)||!composite_recipe::Hash(currentBytes,fence.output))return false;
+                ||!ExactBytes(record.current,currentBytes)||!composite_recipe::ReadSideShapeHash(currentBytes,fence.output))return false;
             AppendBytes(identityBytes,definition.owner.document);AppendBytes(identityBytes,definition.owner.entity);
             AppendBytes(identityBytes,definition.owner.definition);AppendBytes(identityBytes,definition.outputNode);
             for(const auto& node:definition.nodes){
@@ -34898,7 +34901,7 @@ struct OcafOwnerService::State final : DocumentPort {
                 if(source->shapeSlot>=record.value->sourceShapes.size())return false;
                 ReplayValue value;value.shape=ShapeKind::Solid;
                 if(!ExactBytes(record.value->sourceShapes[source->shapeSlot],value.detachedShape)
-                    ||!composite_recipe::Hash(value.detachedShape,value.geometry)
+                    ||!composite_recipe::ReadSideShapeHash(value.detachedShape,value.geometry)
                     ||value.geometry!=source->commitments.geometry
                     ||!composite_recipe::Hash(source->recipe.bytes,value.familyProof))return false;
                 sourceValues.push_back({source->node,std::move(value)});
@@ -35184,7 +35187,15 @@ bool ProofShapeBytes(const TopoDS_Shape& shape, std::vector<std::uint8_t>& outpu
     return ok;
 }
 bool HashBytes(const std::vector<std::uint8_t>& bytes, retained_recipe::Digest& digest) noexcept {
-    return !bytes.empty() && retained_solid::Hash(bytes, digest);
+    // Over 64 KB: refused as before, except while a whole document is being checked
+    // (composite_recipe::ReadSideHashScope, CTO 11 Dec 01:10 "A step 1").
+    if (bytes.size() > retained_solid::MaximumEnvelopeBytes)
+        return composite_recipe::ReadSideHashOverCap(bytes, digest);
+    const bool ok = !bytes.empty() && retained_solid::Hash(bytes, digest);
+#if DEBUG
+    composite_recipe::ReadSideAuditCompare(bytes, ok, digest);
+#endif
+    return ok;
 }
 void Append(std::vector<std::uint8_t>& destination, const retained_recipe::UUID& value) {
     destination.insert(destination.end(), value.begin(), value.end());
@@ -36316,6 +36327,11 @@ bool ValidateOriginalsRecord(const Handle(TDocStd_Document)& document,
         operation.featureBudget = &budget;
         retained_feature::ReplayResult replay;
         TopoDS_Shape output;
+        // A YES that needed the read side's uncapped hash is not remembered: a capped
+        // check of the same question (apply, readback) must still decide for itself.
+        auto& readSide = composite_recipe::ReadSideHashThreadState();
+        const bool usedBefore = readSide.usedUncapped;
+        readSide.usedUncapped = false;
         const bool proven = CanonicalSuffixDisplay(display)
             && record.value
             && ReplayOwnerGraphDetached(record.value->definition,
@@ -36323,7 +36339,9 @@ bool ValidateOriginalsRecord(const Handle(TDocStd_Document)& document,
             && ValidateOriginalsRecordContinued(
                 document, record, operation, output)
             && !output.IsNull();
-        if (proven && keyed) ProvenOriginalsMemo::Shared().remember(proofKey);
+        const bool usedUncapped = readSide.usedUncapped;
+        readSide.usedUncapped = usedBefore || usedUncapped;
+        if (proven && keyed && !usedUncapped) ProvenOriginalsMemo::Shared().remember(proofKey);
 #if DEBUG
         if (std::getenv("SHAPEYARD_ORIGINALS_PROOF_TRACE"))
             std::fprintf(stderr, "ORIGINALS_PROOF memo=%s proven=%d ms=%.1f\n",

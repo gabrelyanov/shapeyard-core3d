@@ -8942,6 +8942,41 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     }
 }
 
++ (void)debugStartJoinReadSideHashAudit {
+    auto& audit = core3d::composite_recipe::ReadSideAudit();
+    audit.compared = 0; audit.differ = 0; audit.overAccepted = 0; audit.overRefused = 0;
+    audit.enabled = true;
+}
+
++ (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashAudit {
+    auto& audit = core3d::composite_recipe::ReadSideAudit();
+    return @{@"compared": @(audit.compared.load()), @"differ": @(audit.differ.load()),
+             @"overAccepted": @(audit.overAccepted.load()),
+             @"overRefused": @(audit.overRefused.load())};
+}
+
++ (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashSelfTestWithByteCount:(NSInteger)byteCount {
+    namespace cr = core3d::composite_recipe;
+    if (byteCount <= 0 || std::size_t(byteCount) > cr::MaximumReadSideHashBytes) return @{@"valid": @NO};
+    std::vector<std::uint8_t> bytes(std::size_t(byteCount));
+    for (std::size_t index = 0; index < bytes.size(); ++index)
+        bytes[index] = std::uint8_t((index * 131u + 7u) & 0xFFu);
+    cr::Digest independent{}, outside{}, inside{}, today{};
+    CC_SHA256(bytes.data(), CC_LONG(bytes.size()), independent.data());
+    const bool todayOK = cr::Hash(bytes, today);
+    const bool outsideOK = cr::ReadSideShapeHash(bytes, outside);
+    bool insideOK = false;
+    {
+        const cr::ReadSideHashScope scope;
+        insideOK = cr::ReadSideShapeHash(bytes, inside);
+    }
+    return @{@"valid": @YES, @"todayAccepts": @(todayOK), @"outsideAccepts": @(outsideOK),
+             @"insideAccepts": @(insideOK),
+             @"outsideSameAsToday": @(outsideOK == todayOK && (!todayOK || outside == today)),
+             @"insideIsSHA256": @(insideOK && inside == independent),
+             @"scopeClosed": @(!cr::ReadSideHashActive())};
+}
+
 - (NSDictionary<NSString *, NSNumber *> *)debugOrdinaryCommandMarkerState {
     if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) {
         return @{@"valid": @NO};
