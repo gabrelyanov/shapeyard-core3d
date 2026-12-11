@@ -2035,6 +2035,13 @@ public:
         const TDF_Label& label, const Handle(AIS_Shape)& presentation,
         const gp_Pnt& start, const gp_Dir& direction, double radius, double depth,
         std::string& refusal) noexcept;
+    //! True when a "Through" hole from `start` along `direction` (part coordinates) would
+    //! stop where it first comes out of the material while more of the same part lies
+    //! straight behind it (a hollow, or a gap): the rule the Hole cuts by, read on the
+    //! hole's centre line. Read-only; false for anything the reading cannot tell.
+    Standard_EXPORT Standard_Boolean ThroughHoleStopsShort(
+        const TDF_Label& label, const gp_Pnt& start, const gp_Dir& direction)
+        const noexcept;
     //! Round holes of a part, read from its stored solid: a Hole needs no record to be
     //! found (a Hole on a joined, cut or painted part is plain geometry). One entry per
     //! hole, part coordinates: [px, py, pz, dx, dy, dz, radius, depth]; the point is on the

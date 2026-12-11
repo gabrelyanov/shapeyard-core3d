@@ -14336,6 +14336,42 @@ static Standard_Boolean DrillRoundHole(
     } catch (...) { output.Nullify(); refusal = "invalid-result"; return Standard_False; }
 }
 
+// The same reading of the centre line as DrillRoundHole's "through" rule: the first
+// way out after the start, then anything of the part further along.
+Standard_Boolean OcctDocument::ThroughHoleStopsShort(
+    const TDF_Label& label, const gp_Pnt& start, const gp_Dir& direction)
+    const noexcept {
+    try {
+        if (![NSThread isMainThread] || myOcafDoc.IsNull() || label.IsNull()
+            || label.Data() != myOcafDoc->GetData()) return Standard_False;
+        const TopoDS_Shape source = SingleSolidOf(DetachedCopy(XCAFDoc_ShapeTool::GetShape(label)));
+        if (source.IsNull() || source.ShapeType() != TopAbs_SOLID) return Standard_False;
+        Bnd_Box box; BRepBndLib::AddOptimal(source, box, Standard_False, Standard_False);
+        if (box.IsVoid()) return Standard_False;
+        const double reach = std::sqrt(box.SquareExtent());
+        if (!std::isfinite(reach) || !(reach > 0)) return Standard_False;
+        IntCurvesFace_ShapeIntersector crossings;
+        crossings.Load(source, Precision::Confusion());
+        crossings.Perform(gp_Lin(start, direction), -reach, reach);
+        const double eps = reach * 1e-6;
+        std::vector<std::pair<double, IntCurveSurface_TransitionOnCurve>> points;
+        for (Standard_Integer i = 1; i <= crossings.NbPnt(); ++i)
+            points.emplace_back(crossings.WParameter(i), crossings.Transition(i));
+        std::sort(points.begin(), points.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        double exit = -1;
+        for (const auto& point : points) {
+            if (point.first < -eps) continue;
+            if (exit < 0 && point.first > eps && point.second == IntCurveSurface_Out) {
+                exit = point.first;
+            } else if (exit >= 0 && point.first > exit + eps) {
+                return Standard_True;
+            }
+        }
+        return Standard_False;
+    } catch (...) { return Standard_False; }
+}
+
 Standard_Boolean OcctDocument::ApplyThroughHole(
     const TDF_Label& label, const Handle(AIS_Shape)& presentation,
     const gp_Pnt& start, const gp_Dir& direction, double radius, double depth,

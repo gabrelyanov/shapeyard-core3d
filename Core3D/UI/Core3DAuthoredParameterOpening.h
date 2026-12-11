@@ -548,6 +548,16 @@ __attribute__((objc_subclassing_restricted))
     radius:(double)radius depth:(double)depth
     refusal:(NSString * _Nullable * _Nullable)refusal
     NS_SWIFT_NAME(applyThroughHole(entity:pointX:y:z:directionX:y:z:radius:depth:refusal:));
+//! True when a "Through" hole from the point along the direction (as applyThroughHole
+//! takes them) would stop at its first way out with more of the part straight behind
+//! it (a hollow inside). Read-only: ask before applying.
+- (BOOL)throughHoleStopsShortOnEntity:(NSString *)entity
+    pointX:(double)px y:(double)py z:(double)pz
+    directionX:(double)dx y:(double)dy z:(double)dz
+    NS_SWIFT_NAME(throughHoleStopsShort(entity:pointX:y:z:directionX:y:z:));
+//! True when two of the faces picked in Face mode (all on one part) share an edge:
+//! the reason Shell is not offered for them. Read-only.
+- (BOOL)selectedFacesShareEdge NS_SWIFT_NAME(selectedFacesShareEdge());
 //! Round holes of a part, read from its solid (a Hole needs no record to be found):
 //! one entry per hole, world coordinates and document units,
 //! [px, py, pz, dx, dy, dz, radius, depth] (depth 0: through). Empty when it has none.
