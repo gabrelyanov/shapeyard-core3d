@@ -1720,6 +1720,36 @@ namespace core3d {
         }
     }
 
+    Standard_Boolean ShapeInteractor::selectedFacesShareEdge() const noexcept {
+        if (myContext.IsNull() || getSelectionMode() != ShapeSelectionMode::Face
+            || _topAbsSelMode != TopAbs_FACE) return Standard_False;
+        try {
+            OCC_CATCH_SIGNALS
+            Handle(AIS_InteractiveObject) part;
+            TopTools_IndexedMapOfShape usedEdges;
+            Standard_Size faces = 0;
+            Standard_Boolean shared = Standard_False;
+            for (myContext->InitSelected(); myContext->MoreSelected(); myContext->NextSelected()) {
+                if (++faces > 64) return Standard_False;
+                const auto interactive = myContext->SelectedInteractive();
+                const auto owner = Handle(StdSelect_BRepOwner)::DownCast(myContext->SelectedOwner());
+                if (owner.IsNull() || interactive.IsNull() || !owner->HasShape()
+                    || owner->Shape().ShapeType() != TopAbs_FACE
+                    || (!part.IsNull() && part != interactive)) return Standard_False;
+                part = interactive;
+                TopTools_IndexedMapOfShape edges;
+                TopExp::MapShapes(owner->Shape(), TopAbs_EDGE, edges);
+                for (Standard_Integer j = 1; j <= edges.Extent(); ++j) {
+                    if (usedEdges.Contains(edges(j))) shared = Standard_True;
+                    usedEdges.Add(edges(j));
+                }
+            }
+            return faces >= 2 && shared;
+        } catch (...) {
+            return Standard_False;
+        }
+    }
+
     Standard_Boolean ShapeInteractor::toggleDetectedShellOpening() noexcept {
         if (myContext.IsNull() || _shellController == nullptr
             || _shellController->previewState() != ShellPreviewState::Selecting

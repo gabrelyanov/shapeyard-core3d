@@ -1609,6 +1609,33 @@ static NSString *sLastBakedBooleanPreviewRefusal = @"";
     } catch (...) { return NO; }
 }
 
+- (BOOL)throughHoleStopsShortOnEntity:(NSString *)entity
+    pointX:(double)px y:(double)py z:(double)pz
+    directionX:(double)dx y:(double)dy z:(double)dz {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class] || entity.length == 0)
+        return NO;
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        const double length = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!viewer || !std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz)
+            || !std::isfinite(length) || length <= 0) return NO;
+        return viewer->throughHoleStopsShort(entity.UTF8String ?: "",
+            gp_Pnt(px, py, pz), gp_Dir(dx / length, dy / length, dz / length)) ? YES : NO;
+    } catch (...) { return NO; }
+}
+
+- (BOOL)selectedFacesShareEdge {
+    if (![NSThread isMainThread]) return NO;
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        return viewer && viewer->selectedFacesShareEdge() ? YES : NO;
+    } catch (...) { return NO; }
+}
+
 - (NSArray<NSArray<NSNumber *> *> *)roundHolesOfEntity:(NSString *)entity {
     if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class] || entity.length == 0)
         return @[];
