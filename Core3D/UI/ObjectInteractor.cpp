@@ -3447,6 +3447,10 @@ Standard_Boolean DuplicateFaceFinishesMatch(
             // The edit controller moves a part with a saved cut only on its own (one change
             // per edit), so moving it together with other parts was thrown away on release.
             if (several && retained_solid::HasRecord(label)) { return 1; }
+            // A one-axis stretch of one holed part is stored by turning the hole into plain
+            // shape (finishInteraction, bakeSavedCut); a hole that cannot be turned is refused.
+            if (stretches && retained_solid::HasRecord(label)
+                && !myDoc->CanBakeSavedCutForFaceEdit(label)) { return 2; }
             if (stretches) {
                 OcctObjectTransformState state;
                 if (myDoc->CaptureObjectTransformStateForLabel(label, state)
@@ -4007,6 +4011,14 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                         const auto map = maps.find(Handle(AIS_InteractiveObject)(change.first));
                         if (map != maps.end() && !request.shape.IsEqual(before.shape))
                             request.faceColourMap = map->second;
+                        // C1 follow-up (5.35.7): a one-axis stretch of one part with a saved hole
+                        // is stored the way the size boxes store it (HOLE-BOX-DIM): the hole stays
+                        // as plain shape at the new size in the same Undo step. It used to be
+                        // refused at the lift (controller-begin, invalid) and snap back.
+                        if (changes.size() == 1 && retained_solid::HasRecord(change.second)
+                            && !request.shape.IsEqual(before.shape)
+                            && myDoc->CanBakeSavedCutForFaceEdit(change.second))
+                            request.bakeSavedCut = true;
                     }
 #ifdef DEBUG
                     if (_debugGestureTraceActive && !_debugGestureTrace.empty()) {

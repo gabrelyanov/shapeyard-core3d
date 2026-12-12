@@ -220,7 +220,7 @@ namespace core3d {
         bool startTransformManipulator(int theX, int theY);
         //! Why a Move/Scale handle drag on this selection could never be stored, checked at
         //! touch-down before anything moves (0 = it can be stored; 1 = several parts and one
-        //! has a saved cut; 2 = a one-axis stretch of a sweep or loft). C1 follow-up 5.35.7.
+        //! has a saved cut; 2 = a one-axis stretch of a sweep, loft or unbakeable saved cut).
         int handleDragRefusal() const;
         void finishInteraction();
         void cancelInteraction();
