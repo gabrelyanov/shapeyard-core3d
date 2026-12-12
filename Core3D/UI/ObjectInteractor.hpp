@@ -220,6 +220,12 @@ namespace core3d {
         bool startTransformManipulator(int theX, int theY);
         void finishInteraction();
         void cancelInteraction();
+        //! R14F-5: something outside the touch ends a held handle drag (tool change, selection
+        //! change, the app going inactive). A Move arrow or Scale handle drag that has moved is
+        //! resolved as a lift (finishInteraction, every commit check still decides); the turn
+        //! ring, Mirror and every other case are cancelled as before. Never re-enters a finish
+        //! that is already running. true when the drag was handed to finishInteraction.
+        bool settleHeldDrag();
 #ifdef DEBUG
         //! Mode 0 Move, 1 Rotate, 2 uniform Scale, 3 axis Scale. Values are
         //! model-unit offsets, degrees, or scale factors; the first is start.

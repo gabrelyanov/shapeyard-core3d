@@ -1179,7 +1179,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 		if (!_manipulator.IsNull()
 			&& (_manipulatorGestureActive
 				|| _manipulator->HasActiveTransformation())) {
-			cancelInteraction();
+			// R14F-5: a Move/Scale drag still under the finger is kept, not thrown away.
+			if (settleHeldDrag() && hasUnresolvedEdit()) { return; }
 		}
 		AIS_ListOfInteractive objects;
 		myContext->DisplayedObjects(AIS_KOI_Shape, -1, objects);
@@ -2843,7 +2844,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 		if (!_manipulator.IsNull()
 			&& (_manipulatorGestureActive
 				|| _manipulator->HasActiveTransformation())) {
-			cancelInteraction();
+			// R14F-5: a tool change under the finger keeps a Move/Scale drag that has
+			// moved (one Undo step) instead of throwing it away. Its publication repairs
+			// the gizmo for the old tool; the new tool is applied below as after a lift.
+			// An edit it leaves unresolved keeps the old tool (the caller's post-set
+			// equality check fails closed, as for the barriers above).
+			if (settleHeldDrag() && hasUnresolvedEdit()) { return; }
 		}
 		if (ManipulatorRequiresBRepModeling(type)
 			&& !SelectionSupportsBRepModeling(myContext, myDoc)
@@ -3981,6 +3987,32 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 if (!controller->blocksNormalWork()) { cancelInteraction(); }
             }
         }
+    }
+
+    bool ObjectInteractor::settleHeldDrag() {
+        // sGestureFinishStage != 0: called from inside finishInteraction (its edit
+        // controller's repair or publication); finishing again there would only be
+        // refused as Busy, so it is cancelled exactly as before.
+        if (sGestureFinishStage != 0 || hasUnresolvedEdit()
+            || !_manipulatorGestureActive || _manipulator.IsNull()
+            || !_manipulator->IsAttached() || !_manipulator->HasActiveMode()
+            || !_manipulator->HasActiveTransformation()) {
+            cancelInteraction();
+            return false;
+        }
+        const AIS_ManipulatorMode aMode = _manipulator->ActiveMode();
+        const bool isMove = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeMoveRotate
+            && (aMode == AIS_MM_Translation || aMode == AIS_MM_TranslationPlane);
+        const bool isScale = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeScale
+            && (aMode == AIS_MM_Scaling || aMode == AIS_MM_ScalingUniform);
+        if (!isMove && !isScale) {
+            cancelInteraction();
+            return false;
+        }
+        // Not a drop: the app's editor_gesture_dropped report ignores this site.
+        NoteGestureTrace("kept-on-cancel", int(aMode), 1);
+        finishInteraction();
+        return true;
     }
 
     void ObjectInteractor::cancelInteraction() {

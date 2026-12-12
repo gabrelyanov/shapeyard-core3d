@@ -16528,6 +16528,14 @@ void Core3DViewer::CancelInteraction(int theX, int theY) {
     }
 }
 
+bool Core3DViewer::SettleInteraction(int theX, int theY) {
+    if (_documentReplacementWork || _queuedAssetLoadWork) return false;
+    if (_objectInteractor == nullptr || _objectInteractor->isPickingMirrorPlane()) {
+        return false;
+    }
+    return _objectInteractor->settleHeldDrag();
+}
+
 const int Core3DViewer::selectedCount() const {
     int count = 0;
     for (myContext->InitSelected(); myContext->MoreSelected(); myContext->NextSelected()) {
@@ -17017,7 +17025,12 @@ void Core3DViewer::selectAt(int theX, int theY, bool behindMoveHandles) {
 				&& !_objectInteractor->cancelLinearArray()) {
 				return;
 			}
-			_objectInteractor->cancelInteraction();
+			// R14F-5: a Move/Scale drag still under the finger is kept (one Undo
+			// step), not thrown away. An edit it leaves unresolved keeps the
+			// selection as it is, as the check at the top does.
+			if (_objectInteractor->settleHeldDrag() && hasUnresolvedEdit()) {
+				return;
+			}
 		}
         myContext->SelectDetected(AIS_SelectionScheme::AIS_SelectionScheme_Remove);
         myContext->ClearSelected(Standard_True);

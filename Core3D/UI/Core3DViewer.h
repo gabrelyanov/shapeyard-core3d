@@ -773,7 +773,10 @@ namespace core3d {
         void Rotation(int theX, int theY);
         void FinishInteraction(int theX, int theY);
         void CancelInteraction(int theX, int theY);
-        
+        //! R14F-5: as CancelInteraction, but a held Move/Scale drag that has moved is kept
+        //! (ObjectInteractor::settleHeldDrag). true when it was resolved as a lift.
+        bool SettleInteraction(int theX, int theY);
+
         const bool hitTest(const int x, const int y) const;
 
         void deselectAll();

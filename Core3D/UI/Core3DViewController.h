@@ -2541,6 +2541,10 @@ __attribute__((objc_subclassing_restricted))
 //! R14F-5 check: UIKit cancels the touch of the held drag (GLViewController touchesCancelled's
 //! own route). YES when the drag was resolved as a lift, NO when it was cancelled.
 - (BOOL)debugCancelRawTouchOfHeldGesture;
+//! R14F-5 check: a second finger goes down at a drawable point (GLViewController touchesBegan's own
+//! route for a touch that is not the first). NO when the viewer could not take it.
+- (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point
+    NS_SWIFT_NAME(debugBeginSecondRawTouch(atDrawablePoint:));
 //! Current XCAF visual-material table size for ownership/GC regressions.
 - (NSInteger)debugVisualMaterialDefinitionCount;
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity;

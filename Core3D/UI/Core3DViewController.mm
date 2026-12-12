@@ -13406,6 +13406,11 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         && [GLController debugResolveCancelledRawTouch];
 }
 
+- (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point {
+    return [NSThread isMainThread] && GLController != nil
+        && [GLController debugBeginSecondRawTouchAtDrawablePoint:point];
+}
+
 - (NSNumber *_Nullable)debugDocumentMetersPerUnit {
     auto document = GLController.viewer->getDocument()->ChangeDocument();
     Standard_Real metersPerUnit = 0.0;
