@@ -3386,6 +3386,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     }
 
     bool ObjectInteractor::transformManipulator(const int theX, const int theY) {
+		if (_handleDragRefusedThisTouch) { return true; }
 		if (hasUnresolvedEdit()) { return false; }
 		if (ManipulatorRequiresBRepModeling(_manipulatorType)
 			&& !ManipulatorObjectsSupportBRepModeling(
@@ -3426,7 +3427,37 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         return false;
     }
 
+    static void NoteGestureTrace(const char* site, int mode, int detail) noexcept;
+
+    int ObjectInteractor::handleDragRefusal() const {
+        if (_manipulator.IsNull() || !_manipulator->HasActiveMode() || myDoc.IsNull()) { return 0; }
+        const bool isMove = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeMoveRotate;
+        const bool isScale = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeScale;
+        if (!isMove && !isScale) { return 0; }
+        const Handle(Core3DManipulatorObjectSequence) objects = _manipulator->Objects();
+        if (objects.IsNull()) { return 0; }
+        // A one-axis Scale handle rebuilds the solid; the edit controller refuses that for a
+        // sweep or loft (only its own rebuild may change it), so the part went back on release.
+        const bool stretches = isScale && _manipulator->ActiveMode() == AIS_MM_Scaling;
+        const bool several = objects->Size() > 1;
+        for (Core3DManipulatorObjectSequence::Iterator object(*objects); object.More(); object.Next()) {
+            const auto source = _manipulatorSourceLabels.find(object.Value().get());
+            if (source == _manipulatorSourceLabels.end() || source->second.IsNull()) { continue; }
+            const TDF_Label& label = source->second;
+            // The edit controller moves a part with a saved cut only on its own (one change
+            // per edit), so moving it together with other parts was thrown away on release.
+            if (several && retained_solid::HasRecord(label)) { return 1; }
+            if (stretches) {
+                OcctObjectTransformState state;
+                if (myDoc->CaptureObjectTransformStateForLabel(label, state)
+                    && (!state.sweep.label.IsNull() || !state.loft.label.IsNull())) { return 2; }
+            }
+        }
+        return 0;
+    }
+
     bool ObjectInteractor::startTransformManipulator(const int theX, const int theY) {
+        _handleDragRefusedThisTouch = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
 		if (hasUnresolvedEdit()) { return false; }
 		if (ManipulatorRequiresBRepModeling(_manipulatorType)
@@ -3445,6 +3476,16 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 if (!_manipulatorRotationAllowed && _manipulator->ActiveMode() == AIS_MM_Rotation) {
                     cancelInteraction();
                     return false;
+                }
+                if (const int refusal = handleDragRefusal()) {
+                    // Refused before anything moves: the handle lets go, the camera does not
+                    // turn for this touch, and the app says why at the touch-up ("refused").
+                    NoteGestureTrace("refused", int(_manipulator->ActiveMode()), refusal);
+                    _manipulator->DeactivateCurrentMode();
+                    myContext->ClearDetected(Standard_False);
+                    myContext->UpdateCurrentViewer();
+                    _handleDragRefusedThisTouch = true;
+                    return true;
                 }
                 _manipulator->StartTransform(theX, theY, myView, myContext);
 				_manipulatorGestureActive = true;
@@ -3602,6 +3643,15 @@ Standard_Boolean DuplicateFaceFinishesMatch(
             }
             if (!_manipulator->DebugActivateGesture(modes[mode], axis)) {
                 return false;
+            }
+            _handleDragRefusedThisTouch = false;
+            if (const int refusal = handleDragRefusal()) {
+                // The same touch-down refusal as startTransformManipulator: nothing moves,
+                // no samples, the outcome list says "refused".
+                NoteGestureTrace("refused", int(_manipulator->ActiveMode()), refusal);
+                _manipulator->DeactivateCurrentMode();
+                myContext->ClearDetected(Standard_False);
+                return true;
             }
             _manipulator->StartTransform(
                 points.front()[0], points.front()[1], myView, myContext);

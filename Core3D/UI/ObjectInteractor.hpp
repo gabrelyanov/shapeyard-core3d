@@ -218,6 +218,10 @@ namespace core3d {
     public:
         bool transformManipulator(int theX, int theY);
         bool startTransformManipulator(int theX, int theY);
+        //! Why a Move/Scale handle drag on this selection could never be stored, checked at
+        //! touch-down before anything moves (0 = it can be stored; 1 = several parts and one
+        //! has a saved cut; 2 = a one-axis stretch of a sweep or loft). C1 follow-up 5.35.7.
+        int handleDragRefusal() const;
         void finishInteraction();
         void cancelInteraction();
         //! R14F-5: something outside the touch ends a held handle drag (tool change, selection
@@ -745,6 +749,9 @@ namespace core3d {
 			MirrorPreviewState::Unavailable;
 		std::uint64_t _mirrorPreviewGeneration = 0;
 		bool _manipulatorGestureActive = false;
+		// Set when this touch's handle drag was refused at touch-down: the touch is
+		// used up (no camera turn) until the next touch-down.
+		bool _handleDragRefusedThisTouch = false;
 #ifdef DEBUG
         bool _debugGestureTraceActive = false;
         bool _debugReplayLeavesGestureHeld = false;
