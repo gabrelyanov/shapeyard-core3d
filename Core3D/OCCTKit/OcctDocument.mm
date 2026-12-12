@@ -9421,6 +9421,9 @@ Standard_Boolean ValidateGeometryDocument(
     core3d::retained_edge_treatment::save_view::ValidationRoute route =
         core3d::retained_edge_treatment::save_view::ValidationRoute::Geometry)
 {
+    // A whole document is being checked (open, save): Join records over 64 KB written by a
+    // later version are read, not refused (CTO 11 Dec 01:10, "A step 1"). Nothing new is made here.
+    const core3d::composite_recipe::ReadSideHashScope readSide;
     try {
         OCC_CATCH_SIGNALS
         if (document.IsNull() || document->GetData().IsNull()
@@ -10293,7 +10296,9 @@ const std::shared_ptr<const InputSnapshot>& PromotionPlan::snapshot() const noex
 namespace {
 bool OrdinaryInputHash(const std::vector<std::uint8_t>& bytes,
                        core3d::retained_recipe::Digest& digest) noexcept {
-    return core3d::composite_recipe::Hash(bytes, digest);
+    // Today's capped hash (never inside a read scope here); ReadSideShapeHash lets the DEBUG
+    // canary "writer without the 64 KB limit" (proof (c)) lift the cap.
+    return core3d::composite_recipe::ReadSideShapeHash(bytes, digest);
 }
 
 template<class Value>
@@ -12603,7 +12608,7 @@ bool PairDefinition(const ap::PairCapture::State& state,
                         state.owner->Document(), persistedSource)
                     || !core3d::retained_part_boolean::ExactShapeBytes(
                         persistedSource, sourceBytes)
-                    || !core3d::composite_recipe::Hash(
+                    || !core3d::composite_recipe::ReadSideShapeHash(
                         std::vector<std::uint8_t>(sourceBytes.begin(), sourceBytes.end()),
                         geometry)
                     || !core3d::composite_recipe::Hash(recipes[index], recipe)
@@ -12642,7 +12647,7 @@ bool PairDefinition(const ap::PairCapture::State& state,
             if (effectiveShape.IsNull()
                 || !core3d::retained_part_boolean::ExactShapeBytes(
                     effectiveShape, effectiveBytes)
-                || !core3d::composite_recipe::Hash(
+                || !core3d::composite_recipe::ReadSideShapeHash(
                     std::vector<std::uint8_t>(
                         effectiveBytes.begin(), effectiveBytes.end()),
                     effective.commitments.geometry))
@@ -12746,7 +12751,7 @@ bool PairPersistenceSource(const TopoDS_Shape& source,
         std::string bytes;
         core3d::retained_recipe::Digest actual{};
         if (!core3d::retained_part_boolean::ExactShapeBytes(output, bytes)
-            || !core3d::composite_recipe::Hash(
+            || !core3d::composite_recipe::ReadSideShapeHash(
                 std::vector<std::uint8_t>(bytes.begin(), bytes.end()), actual)
             || actual != expected) {
             output.Nullify();
@@ -12870,6 +12875,10 @@ core3d::authored_parameter::PairCaptureReply OcctDocument::CaptureBooleanSources
                 labels[index], core3d::ordinary_input::Purpose::SolidModel);
             if (!admitted.ready()) {
                 BooleanCaptureDebugRefusal(index, "tool-input-not-ready");
+#if DEBUG
+                std::fprintf(stderr, "BOOLEAN_CAPTURE_TOOL_INPUT input=%zu refusal=%d\n",
+                    index, int(admitted.refusal));
+#endif
                 return PairCaptureRefused(PairRefusal::UnsupportedSource);
             }
             bool ordinary = false;
@@ -26521,6 +26530,17 @@ bool ExactReceiptPresentationPreserved(const OcctExactLabelReceipt& before,
 }
 } // namespace
 
+#if DEBUG
+// DEBUG trace seam (boolean owner, 10 Dec): which check of CaptureExactFreeLabel said no.
+static Standard_Boolean ExactCaptureNo(int line) noexcept {
+    if (std::getenv("SHAPEYARD_ORIGINALS_PROOF_TRACE"))
+        std::fprintf(stderr, "EXACT_CAPTURE_NO line=%d\n", line);
+    return Standard_False;
+}
+#else
+static inline Standard_Boolean ExactCaptureNo(int) noexcept { return Standard_False; }
+#endif
+
 Standard_Boolean OcctDocument::CaptureExactFreeLabel(
     const TDF_Label& label, OcctExactLabelReceipt& receipt) const noexcept {
     receipt = {};
@@ -26530,7 +26550,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
         if (myOcafDoc.IsNull() || myOcafDoc->GetData().IsNull()
             || !IsEditableFreeSimpleDefinitionLabel(label)
             || !CaptureObjectVisibilityStateForLabel(label, captured.visibility))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         const auto& object = captured.visibility.object.object;
         const bool hasSweep = !object.sweep.label.IsNull();
         const bool hasEnclosure = !object.enclosure.label.IsNull();
@@ -26538,19 +26558,19 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
         bool hasTextRelief = false;
         std::vector<core3d::text_relief::persistence::Record> textReliefs;
         if (!core3d::text_relief::persistence::ReadAll(myOcafDoc, textReliefs))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         for (const auto& textRelief : textReliefs)
             if (textRelief.owner.IsEqual(label)) {
-                if (hasTextRelief) return Standard_False;
+                if (hasTextRelief) return ExactCaptureNo(__LINE__);
                 hasTextRelief = true;
             }
         bool hasBoundedCurve = false;
         std::vector<core3d::bounded_curve::Record> curveRecords;
         if (!core3d::bounded_curve::ReadAll(myOcafDoc, curveRecords))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         for (const auto& curveRecord : curveRecords)
             if (curveRecord.owner.IsEqual(label)) {
-                if (hasBoundedCurve) return Standard_False;
+                if (hasBoundedCurve) return ExactCaptureNo(__LINE__);
                 hasBoundedCurve = true;
             }
         if (hasEnclosure) {
@@ -26564,7 +26584,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
                 || !object.enclosure.IsCurrent(myOcafDoc, label)
                 || !core3d::enclosure::HasOnlyMetadataSubshapes(myOcafDoc, label)
                 || !CaptureWholeObjectScalarAppearance(
-                    myOcafDoc, label, captured.appearance)) return Standard_False;
+                    myOcafDoc, label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (hasTextRelief) {
             // The SYTR child is durable owner metadata, not subshape styling.
             // Its strict whole-document reader above already proved the child,
@@ -26572,7 +26592,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             if (hasSweep || hasLoft || hasBoundedCurve || object.retained.value
                 || !CaptureWholeObjectScalarAppearance(
                     myOcafDoc, label, captured.appearance))
-                return Standard_False;
+                return ExactCaptureNo(__LINE__);
         } else if (hasBoundedCurve) {
             // The C1 record child is durable owner metadata, not subshape
             // styling; the strict whole-document reader above already proved
@@ -26580,7 +26600,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             if (hasSweep || hasLoft || object.retained.value
                 || !CaptureWholeObjectScalarAppearance(
                     myOcafDoc, label, captured.appearance))
-                return Standard_False;
+                return ExactCaptureNo(__LINE__);
         } else if (hasSweep || hasLoft) {
             core3d::pattern_recipe_clone::Source source;
             if (hasSweep == hasLoft
@@ -26597,7 +26617,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
                         || !source.loft.IsEqual(object.loft)
                         || !source.sweep.label.IsNull()))
                 || !CaptureScalarAppearanceForSavedSweepRebuild(
-                    label, captured.appearance)) return Standard_False;
+                    label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (object.retained.value) {
             // A saved cut deliberately replaces the standalone
             // profile/enclosure metadata with its retained carrier. That
@@ -26607,7 +26627,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             // document/entity/definition IDs and units, so a set payload here
             // is the validated retained record for this exact label.
             if (!CaptureScalarAppearanceForSavedCut(
-                    label, captured.appearance)) return Standard_False;
+                    label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (!CaptureScalarAppearanceForMeshCopy(
                        label, captured.appearance)) {
             TDF_LabelSequence kids; XCAFDoc_ShapeTool::GetSubShapes(label, kids);
@@ -26622,11 +26642,11 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             for (int i = 1; booleanRecord && i <= kids.Length(); ++i)
                 booleanRecord = kids.Value(i).IsEqual(composite.label);
             if (!booleanRecord || !CaptureWholeObjectScalarAppearance(
-                    myOcafDoc, label, captured.appearance)) return Standard_False;
+                    myOcafDoc, label, captured.appearance)) return ExactCaptureNo(__LINE__);
         }
         captured.documentData = myOcafDoc->GetData();
         captured.documentIdentifier = DocumentIdentifier();
-        if (captured.documentIdentifier.empty()) return Standard_False;
+        if (captured.documentIdentifier.empty()) return ExactCaptureNo(__LINE__);
         receipt = std::move(captured);
         return Standard_True;
     } catch (...) { receipt = {}; return Standard_False; }
@@ -34864,7 +34884,7 @@ struct OcafOwnerService::State final : DocumentPort {
             std::vector<std::uint8_t> graphBytes,identityBytes,metadataBytes,historyBytes,currentBytes;
             if(!composite_recipe::EncodeV3(definition,registry,sources,graphBytes)
                 ||graphBytes!=record.value->bytes||!composite_recipe::Hash(graphBytes,fence.graph)
-                ||!ExactBytes(record.current,currentBytes)||!composite_recipe::Hash(currentBytes,fence.output))return false;
+                ||!ExactBytes(record.current,currentBytes)||!composite_recipe::ReadSideShapeHash(currentBytes,fence.output))return false;
             AppendBytes(identityBytes,definition.owner.document);AppendBytes(identityBytes,definition.owner.entity);
             AppendBytes(identityBytes,definition.owner.definition);AppendBytes(identityBytes,definition.outputNode);
             for(const auto& node:definition.nodes){
@@ -34883,7 +34903,7 @@ struct OcafOwnerService::State final : DocumentPort {
                 if(source->shapeSlot>=record.value->sourceShapes.size())return false;
                 ReplayValue value;value.shape=ShapeKind::Solid;
                 if(!ExactBytes(record.value->sourceShapes[source->shapeSlot],value.detachedShape)
-                    ||!composite_recipe::Hash(value.detachedShape,value.geometry)
+                    ||!composite_recipe::ReadSideShapeHash(value.detachedShape,value.geometry)
                     ||value.geometry!=source->commitments.geometry
                     ||!composite_recipe::Hash(source->recipe.bytes,value.familyProof))return false;
                 sourceValues.push_back({source->node,std::move(value)});
@@ -35169,7 +35189,16 @@ bool ProofShapeBytes(const TopoDS_Shape& shape, std::vector<std::uint8_t>& outpu
     return ok;
 }
 bool HashBytes(const std::vector<std::uint8_t>& bytes, retained_recipe::Digest& digest) noexcept {
-    return !bytes.empty() && retained_solid::Hash(bytes, digest);
+    // Over 64 KB: refused as before, except while a whole document is being checked
+    // (composite_recipe::ReadSideHashScope, CTO 11 Dec 01:10 "A step 1").
+    if (bytes.size() > retained_solid::MaximumEnvelopeBytes)
+        return composite_recipe::ReadSideHashOverCap(bytes, digest);
+    const bool ok = !bytes.empty() && retained_solid::Hash(bytes, digest);
+#if DEBUG
+    composite_recipe::ReadSideAuditCompare(bytes, ok, digest);
+    composite_recipe::ReadSideDebugBreak(ok, digest);
+#endif
+    return ok;
 }
 void Append(std::vector<std::uint8_t>& destination, const retained_recipe::UUID& value) {
     destination.insert(destination.end(), value.begin(), value.end());
@@ -36301,6 +36330,11 @@ bool ValidateOriginalsRecord(const Handle(TDocStd_Document)& document,
         operation.featureBudget = &budget;
         retained_feature::ReplayResult replay;
         TopoDS_Shape output;
+        // A YES that needed the read side's uncapped hash is not remembered: a capped
+        // check of the same question (apply, readback) must still decide for itself.
+        auto& readSide = composite_recipe::ReadSideHashThreadState();
+        const bool usedBefore = readSide.usedUncapped;
+        readSide.usedUncapped = false;
         const bool proven = CanonicalSuffixDisplay(display)
             && record.value
             && ReplayOwnerGraphDetached(record.value->definition,
@@ -36308,7 +36342,9 @@ bool ValidateOriginalsRecord(const Handle(TDocStd_Document)& document,
             && ValidateOriginalsRecordContinued(
                 document, record, operation, output)
             && !output.IsNull();
-        if (proven && keyed) ProvenOriginalsMemo::Shared().remember(proofKey);
+        const bool usedUncapped = readSide.usedUncapped;
+        readSide.usedUncapped = usedBefore || usedUncapped;
+        if (proven && keyed && !usedUncapped) ProvenOriginalsMemo::Shared().remember(proofKey);
 #if DEBUG
         if (std::getenv("SHAPEYARD_ORIGINALS_PROOF_TRACE"))
             std::fprintf(stderr, "ORIGINALS_PROOF memo=%s proven=%d ms=%.1f\n",

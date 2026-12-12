@@ -18,6 +18,7 @@
 #include "DraftFacesDefinition.hxx"
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -87,6 +88,103 @@ inline bool Hash(const std::vector<std::uint8_t>& bytes, Digest& output) noexcep
     output.fill(0);
     return !bytes.empty() && bytes.size() <= MaximumEnvelopeBytes
         && CC_SHA256(bytes.data(), CC_LONG(bytes.size()), output.data()) != nullptr;
+}
+
+// READ SIDE (CTO 11 Dec 01:10, "A step 1"): a document being checked as a whole
+// (ValidateGeometryDocument: open, save) may hold a Join whose input or result text is over
+// 64 KB, written by a later version. Inside ReadSideHashScope the shape hashes that check it
+// accept such bytes with the same SHA-256; at or below 64 KB they are the exact calls of
+// today. Outside the scope nothing changes: capture, prepare and apply stay capped, so this
+// version still never writes such a Join. A proof that needed the uncapped hash is not
+// remembered (ReadSideHashUsedUncapped), so a capped check later still decides for itself.
+struct ReadSideHashState {
+    int depth = 0;
+    bool usedUncapped = false;
+};
+inline ReadSideHashState& ReadSideHashThreadState() noexcept {
+    static thread_local ReadSideHashState state;
+    return state;
+}
+class ReadSideHashScope final {
+public:
+    ReadSideHashScope() noexcept { ++ReadSideHashThreadState().depth; }
+    ~ReadSideHashScope() { --ReadSideHashThreadState().depth; }
+    ReadSideHashScope(const ReadSideHashScope&) = delete;
+    ReadSideHashScope& operator=(const ReadSideHashScope&) = delete;
+};
+#if DEBUG
+// DEBUG canaries for the read-side proofs (b)/(c), set by the tests only: 0 off; 1 the 5.35.4
+// reader (no read side: every shape hash capped as before 11 Dec); 2 a writer without the
+// 64 KB limit (the read side active everywhere, as plan A step 2 would be); 3 a broken read
+// side (every in-scope shape digest at or below 64 KB has one bit flipped).
+inline std::atomic<int>& ReadSideDebugMode() noexcept {
+    static std::atomic<int>* const mode = new std::atomic<int>(0);
+    return *mode;
+}
+#endif
+inline bool ReadSideHashActive() noexcept {
+#if DEBUG
+    const int mode = ReadSideDebugMode().load();
+    if (mode == 1) return false;
+    if (mode == 2) return true;
+#endif
+    return ReadSideHashThreadState().depth > 0;
+}
+// Largest text the read side hashes: 256 MB (the replay budget allows far less).
+inline constexpr std::size_t MaximumReadSideHashBytes = std::size_t(256) * 1024 * 1024;
+
+#if DEBUG
+// DEBUG audit (proof (a)): every read-side call at or below 64 KB is compared with an
+// independent SHA-256 of the same bytes; calls above 64 KB are counted by outcome.
+struct ReadSideHashAudit {
+    std::atomic<bool> enabled{false};
+    std::atomic<std::uint64_t> compared{0}, differ{0}, overAccepted{0}, overRefused{0};
+};
+inline ReadSideHashAudit& ReadSideAudit() noexcept {
+    static ReadSideHashAudit* const audit = new ReadSideHashAudit();
+    return *audit;
+}
+inline void ReadSideAuditCompare(const std::vector<std::uint8_t>& bytes, bool ok,
+                                 const Digest& digest) noexcept {
+    auto& audit = ReadSideAudit();
+    if (!audit.enabled.load()) return;
+    Digest independent{};
+    const bool expect = !bytes.empty()
+        && CC_SHA256(bytes.data(), CC_LONG(bytes.size()), independent.data()) != nullptr;
+    ++audit.compared;
+    if (ok != expect || (ok && independent != digest)) ++audit.differ;
+}
+#endif
+
+// The over-64 KB branch shared by the read-side wrappers: the same SHA-256, only inside the scope.
+inline bool ReadSideHashOverCap(const std::vector<std::uint8_t>& bytes, Digest& output) noexcept {
+    output.fill(0);
+    const bool ok = ReadSideHashActive() && !bytes.empty()
+        && bytes.size() <= MaximumReadSideHashBytes
+        && CC_SHA256(bytes.data(), CC_LONG(bytes.size()), output.data()) != nullptr;
+    if (ok) ReadSideHashThreadState().usedUncapped = true;
+    else output.fill(0);
+#if DEBUG
+    auto& audit = ReadSideAudit();
+    if (audit.enabled.load()) ++(ok ? audit.overAccepted : audit.overRefused);
+#endif
+    return ok;
+}
+
+// composite_recipe::Hash for a part's shape text on a checking path.
+#if DEBUG
+inline void ReadSideDebugBreak(bool ok, Digest& digest) noexcept {
+    if (ok && ReadSideDebugMode().load() == 3 && ReadSideHashThreadState().depth > 0) digest[0] ^= 1;
+}
+#endif
+inline bool ReadSideShapeHash(const std::vector<std::uint8_t>& bytes, Digest& output) noexcept {
+    if (bytes.size() > MaximumEnvelopeBytes) return ReadSideHashOverCap(bytes, output);
+    const bool ok = Hash(bytes, output);
+#if DEBUG
+    ReadSideAuditCompare(bytes, ok, output);
+    ReadSideDebugBreak(ok, output);
+#endif
+    return ok;
 }
 
 inline bool EncodeOrdinarySourceRecipe(const OrdinarySourceRecipe& value,

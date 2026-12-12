@@ -1891,6 +1891,16 @@ __attribute__((objc_subclassing_restricted))
 //! Synchronous DEBUG fixture over real ordinary command ownership faults.
 - (NSDictionary<NSString *, NSNumber *> *_Nullable)debugProbeOrdinaryCommand:(NSInteger)mode;
 - (NSDictionary<NSString *, NSNumber *> *)debugOrdinaryCommandMarkerState;
+//! Join read side (CTO 11 Dec 01:10, "A step 1"): start (reset + enable) and read the process-wide
+//! audit of the read-side shape hashes (compared / differ at or below 64 KB; overAccepted /
+//! overRefused above it), and hash `byteCount` synthetic bytes outside and inside the read scope.
++ (void)debugStartJoinReadSideHashAudit;
+//! DEBUG canary for the read-side proofs: 0 off, 1 the 5.35.4 reader (no read side), 2 a writer
+//! without the 64 KB limit, 3 a broken read side. Tests set it back to 0 before they end.
++ (void)debugSetJoinReadSideMode:(NSInteger)mode NS_SWIFT_NAME(debugSetJoinReadSideMode(_:));
++ (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashAudit;
++ (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashSelfTestWithByteCount:(NSInteger)byteCount
+    NS_SWIFT_NAME(debugJoinReadSideHashSelfTest(byteCount:));
 - (NSDictionary<NSString *, NSNumber *> *_Nullable)debugProbeOrdinaryController:(NSInteger)mode;
 - (NSInteger)debugApplyViewerOrdinaryTransform:(NSInteger)mode paused:(BOOL)paused;
 - (NSInteger)debugReconcileViewerOrdinaryEdit;
