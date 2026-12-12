@@ -14427,6 +14427,8 @@ Standard_Boolean OcctDocument::ApplyThroughHole(
 // testHolesRepeatsTheHoleOfAnOrdinaryCubeInARow..., testThreeHolesSideBySideInOneCubeAllDrill).
 // Diagnosis it follows: N/MODEL-ROUNDS/01-desk-lamp-build6/FABLE/HOLES.md
 #include <BRepAlgoAPI_Defeaturing.hxx>
+#include <BRepTools_ReShape.hxx>
+#include <TopoDS_Wire.hxx>
 
 namespace {
 struct RoundHoleOfSolid {
@@ -14720,6 +14722,55 @@ Standard_Boolean OcctDocument::BuildHoleRow(
     } catch (...) { output.Nullify(); refusal = "invalid-result"; return Standard_False; }
 }
 
+// On a round wall the Fuse below can leave a patch at the mouth even when its rim is free to
+// merge. If the mouths are whole inner wires, closing just removes those trims and the bore.
+// No new periodic edges are made and every other edge must survive with its original identity.
+static bool CloseHoleAtWholeRoundMouth(const TopoDS_Shape& source, const TopoDS_Shape& closed,
+    const TopTools_IndexedMapOfShape& removedFaces, const TopTools_IndexedMapOfShape& removedEdges,
+    const Standard_Integer expectedFaces, TopoDS_Shape& kept) {
+    BRepTools_ReShape edit;
+    edit.ModeConsiderLocation() = Standard_True;
+    bool roundMouth = false;
+    for (TopExp_Explorer it(source, TopAbs_FACE); it.More(); it.Next()) {
+        const TopoDS_Face& face = TopoDS::Face(it.Current());
+        if (removedFaces.Contains(face)) { edit.Remove(face); continue; }
+        for (TopExp_Explorer wire(face, TopAbs_WIRE); wire.More(); wire.Next()) {
+            bool rim = false, other = false;
+            for (TopExp_Explorer edge(wire.Current(), TopAbs_EDGE); edge.More(); edge.Next()) {
+                if (removedEdges.Contains(edge.Current())) rim = true;
+                else other = true;
+            }
+            if (!rim) continue;
+            // A rim crossing a Split or seam is part of an outer boundary. Never drop it.
+            if (other || wire.Current().IsSame(BRepTools::OuterWire(face))) return false;
+            roundMouth |= core3d::FaceIsOnPeriodicSurface(face);
+            edit.Remove(wire.Current());
+        }
+    }
+    if (!roundMouth) return false;
+    const TopoDS_Shape filled = SingleSolidOf(edit.Apply(source));
+    if (filled.IsNull() || filled.ShapeType() != TopAbs_SOLID
+        || !BRepCheck_Analyzer(filled, Standard_True).IsValid()) return false;
+    TopTools_IndexedMapOfShape faces, before, after;
+    TopExp::MapShapes(filled, TopAbs_FACE, faces);
+    if (faces.Extent() != expectedFaces) return false;
+    TopExp::MapShapes(source, TopAbs_EDGE, before);
+    TopExp::MapShapes(filled, TopAbs_EDGE, after);
+    if (after.Extent() != before.Extent() - removedEdges.Extent()) return false;
+    for (Standard_Integer i = 1; i <= before.Extent(); ++i)
+        if (after.Contains(before(i)) == removedEdges.Contains(before(i))) return false;
+    for (TopExp_Explorer edge(filled, TopAbs_EDGE); edge.More(); edge.Next())
+        if (edge.Current().Orientation() == TopAbs_INTERNAL || edge.Current().Orientation() == TopAbs_EXTERNAL)
+            return false;
+    GProp_GProps closedMass, filledMass;
+    BRepGProp::VolumeProperties(closed, closedMass);
+    BRepGProp::VolumeProperties(filled, filledMass);
+    if (!(closedMass.Mass() > 0)
+        || std::abs(filledMass.Mass() - closedMass.Mass()) > 1.0e-6 * closedMass.Mass()) return false;
+    kept = filled;
+    return true;
+}
+
 // Build 11 red S2F1 (CTO 23 Nov 12:04): closing a hole with Defeaturing also tidies the faces around it into one
 // where they lie in one plane, even across lines the hole never touched: the flat seams of a part Joined by the
 // retained route (that route keeps them; only the baked Join tidies), or a Split line beside the hole. R9-C1 then
@@ -14735,6 +14786,13 @@ static Standard_Boolean CloseHoleKeepingLines(
     try {
         OCC_CATCH_SIGNALS
         if (source.IsNull() || closed.IsNull() || removedFaces.IsEmpty() || expectedFaces < 1) return Standard_False;
+        TopTools_IndexedMapOfShape removedEdges, removedVertices;
+        for (Standard_Integer i = 1; i <= removedFaces.Extent(); ++i) {
+            TopExp::MapShapes(removedFaces(i), TopAbs_EDGE, removedEdges);
+            TopExp::MapShapes(removedFaces(i), TopAbs_VERTEX, removedVertices);
+        }
+        if (CloseHoleAtWholeRoundMouth(source, closed, removedFaces, removedEdges, expectedFaces, kept))
+            return Standard_True;
         TopTools_ListOfShape arguments, tools;
         arguments.Append(source); tools.Append(closed);
         BRepAlgoAPI_Fuse fuse;
@@ -14747,11 +14805,6 @@ static Standard_Boolean CloseHoleKeepingLines(
         const TopoDS_Shape fused = SingleSolidOf(fuse.Shape());
         if (fused.IsNull() || fused.ShapeType() != TopAbs_SOLID) return Standard_False;
         // The part's own lines and corners, as the Fuse gave them back; the hole's wall and floor are not kept.
-        TopTools_IndexedMapOfShape removedEdges, removedVertices;
-        for (Standard_Integer i = 1; i <= removedFaces.Extent(); ++i) {
-            TopExp::MapShapes(removedFaces(i), TopAbs_EDGE, removedEdges);
-            TopExp::MapShapes(removedFaces(i), TopAbs_VERTEX, removedVertices);
-        }
         TopTools_MapOfShape keep;
         const auto keepImages = [&](const TopoDS_Shape& shape) {
             const TopTools_ListOfShape& images = fuse.Modified(shape);
