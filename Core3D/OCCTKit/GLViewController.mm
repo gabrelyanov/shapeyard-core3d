@@ -3045,6 +3045,14 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 -(void) touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event{
     [super touchesCancelled:touches withEvent:event];
 	_pendingTapBehindManipulator = NO;
+    UITouch *aTouch = [touches anyObject];
+    // R14F-5: UIKit took only another finger; the held handle drag goes on with its own
+    // (nothing was taken from it, so the probe below records nothing).
+    const BOOL aKeepsHeldHandle = [self heldHandleTouchIsNotIn:touches];
+    if (aKeepsHeldHandle) {
+        [_rawViewportTouches minusSet:touches];
+        return;
+    }
 	if (_viewer != nullptr && _viewer->getObjectInteractor() != nullptr
 		&& _viewer->getObjectInteractor()->isManipulatorGestureActive()) {
 		// R14F-5 probe: the system or a gesture recognizer took the touch away.
@@ -3052,14 +3060,6 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 			(int)_cancelTouches);
 		ShapeyardDebugNoteGestureTrace("touchescancelled", 99, (int)_cancelTouches);
 	}
-
-    UITouch *aTouch = [touches anyObject];
-    // R14F-5: UIKit took only another finger; the held handle drag goes on with its own.
-    const BOOL aKeepsHeldHandle = [self heldHandleTouchIsNotIn:touches];
-    if (aKeepsHeldHandle) {
-        [_rawViewportTouches minusSet:touches];
-        return;
-    }
     _heldHandleTouch = nil;
     if (!_isPreviewMode && aTouch != NULL) {
         const CGPoint point = [self drawablePointForPoint:[aTouch locationInView:self.view]];
