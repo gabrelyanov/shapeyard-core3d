@@ -13,6 +13,7 @@
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
+#include "PeriodicFaceEdgeGuard.hxx"
 #include <Message_ProgressScope.hxx>
 #include <Precision.hxx>
 #include <TopoDS_Iterator.hxx>
@@ -1419,6 +1420,7 @@ inline Standard_Integer UnifiedPlanarSourceForShell(
             TopExp::MapShapes(opening, TopAbs_VERTEX, boundary);
             for (Standard_Integer i = 1; i <= boundary.Extent(); ++i) merge.KeepShape(boundary(i));
         }
+        KeepPeriodicFaceEdges(merge, source);
         merge.Build();
         const TopoDS_Shape candidate = merge.Shape();
         if (candidate.IsNull() || candidate.ShapeType() != TopAbs_SOLID || candidate.IsSame(source)
