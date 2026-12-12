@@ -23,6 +23,12 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include <TNaming_Iterator.hxx>
 #include <BRepTools.hxx>
 #include <BRepClass_FaceClassifier.hxx>
+#include <BRepAdaptor_Curve.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
+#include <Geom_Plane.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepBndLib.hxx>
+#include <Bnd_Box.hxx>
 #include <TopoDS_Compound.hxx>
 #include <BRep_Builder.hxx>
 #include <GeomAPI_ProjectPointOnSurf.hxx>
@@ -13969,8 +13975,79 @@ bool LookBorderEdgesOfPart(const OcctDocument& document, const TDF_Label& part,
 }
 
 namespace {
+// The lines a source part already had (CTO 12 Dec 20:20, after Fable review b8c4dc8b item 1): an edge
+// of `result` between two flat faces is one of them when it lies on an edge of one source part and
+// both faces beside it lie on that same part's surface (a Split line the person drew, a seam an
+// earlier Join left). A Join or Cut may merge only across the new seam, where faces of different
+// parts meet or the operation cut a face apart; these edges stay. `sources` are the parts as they
+// went in, in `result`'s frame. False when they could not be found for certain (then no tidy).
+bool SourceLineEdges(const TopoDS_Shape& result, const std::vector<TopoDS_Shape>& sources,
+    TopTools_MapOfShape& kept) noexcept {
+    try {
+        OCC_CATCH_SIGNALS
+        Bnd_Box box; BRepBndLib::Add(result, box);
+        for (const TopoDS_Shape& source : sources) if (!source.IsNull()) BRepBndLib::Add(source, box);
+        if (box.IsVoid()) return false;
+        const double tolerance = 1.0e-5 * std::sqrt(box.SquareExtent());
+        struct Part { std::vector<TopoDS_Face> faces; std::vector<TopoDS_Edge> edges; };
+        std::vector<Part> parts;
+        for (const TopoDS_Shape& source : sources) {
+            if (source.IsNull()) return false;
+            Part part;
+            TopTools_IndexedMapOfShape faces, edges;
+            TopExp::MapShapes(source, TopAbs_FACE, faces);
+            TopExp::MapShapes(source, TopAbs_EDGE, edges);
+            for (int i = 1; i <= faces.Extent(); ++i) part.faces.push_back(TopoDS::Face(faces(i)));
+            for (int i = 1; i <= edges.Extent(); ++i)
+                if (!BRep_Tool::Degenerated(TopoDS::Edge(edges(i)))) part.edges.push_back(TopoDS::Edge(edges(i)));
+            parts.push_back(std::move(part));
+        }
+        const auto onSurfaceOf = [&](const Part& part, const gp_Pnt& point) {
+            for (const TopoDS_Face& face : part.faces) if (PointOnFace(point, face, tolerance)) return true;
+            return false;
+        };
+        const auto onEdgeOf = [&](const Part& part, const gp_Pnt& point) {
+            const TopoDS_Vertex at = BRepBuilderAPI_MakeVertex(point).Vertex();
+            for (const TopoDS_Edge& edge : part.edges) {
+                BRepExtrema_DistShapeShape distance(at, edge);
+                if (distance.IsDone() && distance.Value() <= tolerance) return true;
+            }
+            return false;
+        };
+        TopTools_IndexedDataMapOfShapeListOfShape facesOfEdge;
+        TopExp::MapShapesAndAncestors(result, TopAbs_EDGE, TopAbs_FACE, facesOfEdge);
+        for (int i = 1; i <= facesOfEdge.Extent(); ++i) {
+            const TopTools_ListOfShape& beside = facesOfEdge.FindFromIndex(i);
+            if (beside.Extent() != 2) continue;
+            const TopoDS_Face first = TopoDS::Face(beside.First()), second = TopoDS::Face(beside.Last());
+            const Handle(Geom_Plane) plane1 = Handle(Geom_Plane)::DownCast(BRep_Tool::Surface(first));
+            const Handle(Geom_Plane) plane2 = Handle(Geom_Plane)::DownCast(BRep_Tool::Surface(second));
+            // Only an edge between two flat faces in one plane can be merged away.
+            if (plane1.IsNull() || plane2.IsNull()
+                || !plane1->Axis().IsParallel(plane2->Axis(), Precision::Angular())) continue;
+            const TopoDS_Edge edge = TopoDS::Edge(facesOfEdge.FindKey(i));
+            if (BRep_Tool::Degenerated(edge)) continue;
+            BRepAdaptor_Curve curve(edge);
+            const gp_Pnt middle = curve.Value(0.5 * (curve.FirstParameter() + curve.LastParameter()));
+            gp_Pnt inFirst, inSecond;
+            if (!InteriorPointOfFace(first, inFirst, false) || !InteriorPointOfFace(second, inSecond, false))
+                return false;
+            for (const Part& part : parts) {
+                if (onEdgeOf(part, middle) && onSurfaceOf(part, inFirst) && onSurfaceOf(part, inSecond)) {
+                    kept.Add(edge);
+                    for (TopExp_Explorer vertex(edge, TopAbs_VERTEX); vertex.More(); vertex.Next())
+                        kept.Add(vertex.Current());
+                    break;
+                }
+            }
+        }
+        return true;
+    } catch (...) { kept.Clear(); return false; }
+}
+
 bool TidyJoinKeepingLooks(const OcctDocument& document, const TopoDS_Shape& result,
-    const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& looks, TopoDS_Shape& tidied) noexcept {
+    const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& looks, TopoDS_Shape& tidied,
+    const std::vector<TopoDS_Shape>* sources = nullptr) noexcept {
     tidied.Nullify();
     try {
         OCC_CATCH_SIGNALS
@@ -13984,6 +14061,7 @@ bool TidyJoinKeepingLooks(const OcctDocument& document, const TopoDS_Shape& resu
         if (!LookBorderEdges(document, result, looks, borders)) return false;
         TopTools_MapOfShape seams;
         for (const TopoDS_Edge& edge : borders) seams.Add(edge);
+        if (sources && !SourceLineEdges(result, *sources, seams)) return false;
         ShapeUpgrade_UnifySameDomain unify(result, Standard_True, Standard_True, Standard_False);
         unify.AllowInternalEdges(Standard_False);
         if (!seams.IsEmpty()) unify.KeepShapes(seams);
@@ -14163,9 +14241,24 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
             bool pictured = JoinInputCarriesPicture(myOcafDoc, target);
             for (const auto& [tool, unusedToolPresentation] : tools)
                 pictured = pictured || JoinInputCarriesPicture(myOcafDoc, tool);
-            if ((operation == 0 || operation == 1) && !pictured) {
+            // Only along the new seam (CTO 12 Dec 20:20): every line a part already had stays, so the
+            // parts go in as they were, in the result's frame (scaled like the result). A kept part the
+            // cutter does not touch is not tidied at all (Fable review b8c4dc8b item 3).
+            if ((operation == 0 || (operation == 1 && removedShare > 1.0e-9)) && !pictured) {
+                std::vector<TopoDS_Shape> sources;
+                gp_Trsf sizeUp; sizeUp.SetScale(gp_Pnt(0, 0, 0), scale);
+                const auto inResultFrame = [&](const TopoDS_Shape& shape, const gp_Trsf& toTarget) {
+                    gp_Trsf whole = sizeUp; whole.Multiply(toTarget);
+                    return BRepBuilderAPI_Transform(shape, whole, Standard_True, Standard_True).Shape();
+                };
+                sources.push_back(inResultFrame(XCAFDoc_ShapeTool::GetShape(target), gp_Trsf()));
+                for (const auto& [toolStored, toolPlacement] : toolShapes) {
+                    gp_Trsf toolToTarget = targetPresentation->LocalTransformation().Inverted();
+                    toolToTarget.Multiply(toolPlacement);
+                    sources.push_back(inResultFrame(toolStored, toolToTarget));
+                }
                 TopoDS_Shape tidied;
-                if (TidyJoinKeepingLooks(*this, made[at].first, coloured[at], tidied)) {
+                if (TidyJoinKeepingLooks(*this, made[at].first, coloured[at], tidied, &sources)) {
                     Handle(AIS_Shape) tidyShown = new AIS_Shape(tidied);
                     tidyShown->SetLocalTransformation(placement);
                     made[at] = {tidied, tidyShown};
