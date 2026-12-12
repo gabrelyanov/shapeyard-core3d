@@ -10,6 +10,7 @@
 #include "OrdinaryEditController.hpp"
 #include "../OCCTKit/ReceiptRecord.hxx"
 #include "../OCCTKit/RetainedEdgeTreatmentBuild.hxx"
+#include "../OCCTKit/CylindricalCutDefinition.hxx"
 #include "../Scene/SceneSnapshot.hpp"
 #include "../Common/Core3DMobileResourceLimits.h"
 #ifdef DEBUG
@@ -3447,6 +3448,16 @@ Standard_Boolean DuplicateFaceFinishesMatch(
             // The edit controller moves a part with a saved cut only on its own (one change
             // per edit), so moving it together with other parts was thrown away on release.
             if (several && retained_solid::HasRecord(label)) { return 1; }
+            // The round Scale handle on one holed part: its size is stored only as "same place,
+            // new scale", so a handle whose centre is off the part's origin could never be
+            // stored (the part went back on release). Refused here, reason 3.
+            if (isScale && !several && _manipulator->ActiveMode() == AIS_MM_ScalingUniform
+                && retained_solid::HasRecord(label)) {
+                const gp_Pnt centre = _manipulator->Position().Location();
+                const gp_XYZ origin = object.Value()->LocalTransformation().TranslationPart();
+                const double reach = std::max(1.0, origin.Modulus());
+                if ((centre.XYZ() - origin).Modulus() > 1e-7 * reach) { return 3; }
+            }
             // A one-axis stretch of one holed part is stored by turning the hole into plain
             // shape (finishInteraction, bakeSavedCut); a hole that cannot be turned is refused.
             if (stretches && retained_solid::HasRecord(label)
@@ -4000,6 +4011,19 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                         rotation.delta = _manipulator->GestureTransformation();
                         request.rotationAroundPivot = rotation;
                         request.transform = rotation.delta * before.transform;
+                    } else if (activeMode == AIS_MM_ScalingUniform && changes.size() == 1
+                               && retained_solid::HasRecord(change.second)) {
+                        // C1 follow-up (5.35.7): the round Scale handle on one part with a saved
+                        // hole. The edit controller stores a saved cut's size only as "same place,
+                        // new scale" and compares exactly (OrdinaryEditController ~878); the handle
+                        // scales about its own centre, which is the part's origin up to rounding,
+                        // so the drag was refused at the lift and snapped back. Send the exact
+                        // "same place, new scale" when the handle's centre is the part's origin.
+                        gp_Trsf exact = before.transform;
+                        exact.SetScaleFactor(request.transform.ScaleFactor());
+                        const gp_XYZ drift = request.transform.TranslationPart() - exact.TranslationPart();
+                        const double reach = std::max(1.0, exact.TranslationPart().Modulus());
+                        if (drift.Modulus() <= 1e-7 * reach) { request.transform = exact; }
                     } else if (activeMode == AIS_MM_Scaling) {
                         // M14-1 (build 12 matrix): a one-axis Scale handle rebuilds the solid,
                         // as a size typed in By numbers does, but sent no map of old geometry
@@ -4033,9 +4057,21 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 }
                 sGestureFinishStage = 4;
                 OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
+#if DEBUG
+                // Test builds: which admission rule refused it (its source line), as one more
+                // outcome entry ("refusal-line"; the app's report ignores it).
+                const auto refusalRecord = std::make_shared<cylindrical_cut::DebugRefusalRecord>();
+                const cylindrical_cut::DebugRefusalScope refusalScope(refusalRecord);
+#endif
                 auto lease = controller->beginTransform(requests, &failure);
                 if (!lease) {
                     NoteGestureDropped("controller-begin", int(activeMode), int(failure));
+#if DEBUG
+                    if (const char* why = refusalRecord->reason.load()) {
+                        const char* colon = strrchr(why, ':');
+                        NoteGestureTrace("refusal-line", int(activeMode), colon ? atoi(colon + 1) : 0);
+                    }
+#endif
                     // An uncertain begin retains authority; only a definitive
                     // rejection/no-op permits cancelling the transient preview.
                     if (!controller->blocksNormalWork()) { cancelInteraction(); }
