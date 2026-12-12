@@ -3704,6 +3704,9 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     // 1 = before the change check, 2 = before the per-part checks,
     // 3 = before the request is built, 4 = handed to the edit controller.
     static int sGestureFinishStage = 0;
+    // Set while a touch-up that changed nothing (a tap on a handle, a drag back to
+    // where it began) cancels: nothing shown was lost, so it is noted as detail 0.
+    static bool sGestureCancelUnchanged = false;
     // The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by
     // "+", read by the app's UI-test telemetry (no "-" in it). Main thread only.
     static char sGestureDropTrace[320] = "";
@@ -3823,6 +3826,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 					|| !presentation->Shape().IsEqual(cached->second);
 			}
 			if (!didChange) {
+				sGestureCancelUnchanged = true;
+				struct UnchangedReset final { ~UnchangedReset() noexcept { sGestureCancelUnchanged = false; } } aUnchangedReset;
 				cancelInteraction();
 				return;
 			}
@@ -4020,7 +4025,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         if (_manipulatorGestureActive && !_manipulator.IsNull()) {
             NoteGestureDropped("cancel", int(_manipulator->ActiveMode()),
-                               _manipulator->HasActiveTransformation() ? 1 : 0);
+                               !sGestureCancelUnchanged && _manipulator->HasActiveTransformation() ? 1 : 0);
         }
 		if (hasUnresolvedEdit()) {
 			_manipulatorGestureActive = false;
