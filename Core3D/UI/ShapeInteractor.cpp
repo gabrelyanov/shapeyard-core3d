@@ -57,6 +57,7 @@
 #include <XCAFDoc_ShapeTool.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <BRepTools.hxx>
+#include <BRepTools_ReShape.hxx>
 #include <BinTools.hxx>
 #include <BinTools_FormatVersion.hxx>
 #include <TopTools_FormatVersion.hxx>
@@ -1176,6 +1177,41 @@ namespace core3d {
 		// Slanted plane frames are settled for the file in PlaneFrameSettle.hpp
 		// (shared with the flat Bevel).
 		using plane_frames::SettlePlaneFramesForFile;
+
+		// CTO 12 Dec (the notch on a cut part, testPushPullNotchOnACubeMinusSphereWithAHoleAppliesAsOneSolid):
+		// a Push-pull result can hold a loose point inside a face (a vertex that is a direct child of the face, left
+		// where a cut once touched that face, e.g. a sphere just touching the box's side). OCCT accepts it, but the
+		// document keeps only faces made of wires (ClassifyDefinitionGeometry), so Apply was refused with "Could not
+		// apply". The point carries no geometry: each such face is copied without it (same surface, place, wires).
+		TopoDS_Shape WithoutLooseFaceVertices(const TopoDS_Shape& shape) noexcept {
+			try {
+				OCC_CATCH_SIGNALS
+				Handle(BRepTools_ReShape) reshape = new BRepTools_ReShape();
+				Standard_Boolean changed = Standard_False;
+				TopTools_MapOfShape seen;
+				for (TopExp_Explorer each(shape, TopAbs_FACE); each.More(); each.Next()) {
+					const TopoDS_Face& face = TopoDS::Face(each.Current());
+					if (!seen.Add(face)) continue;
+					Standard_Boolean loose = Standard_False;
+					for (TopoDS_Iterator child(face, Standard_False, Standard_False); child.More(); child.Next()) {
+						if (child.Value().ShapeType() == TopAbs_VERTEX) { loose = Standard_True; break; }
+					}
+					if (!loose) continue;
+					TopoDS_Shape copy = face.EmptyCopied();
+					BRep_Builder builder;
+					for (TopoDS_Iterator child(face, Standard_False, Standard_False); child.More(); child.Next()) {
+						if (child.Value().ShapeType() != TopAbs_VERTEX) builder.Add(copy, child.Value());
+					}
+					reshape->Replace(face, copy);
+					changed = Standard_True;
+				}
+				if (!changed) return shape;
+				const TopoDS_Shape cleaned = reshape->Apply(shape);
+				return cleaned.IsNull() ? shape : cleaned;
+			} catch (...) {
+				return shape;
+			}
+		}
 
 		// The saved file holds shapes in the binary format, and a few values come
 		// back from it changed only in sign (a -0 direction component reads as 0),
@@ -2380,6 +2416,7 @@ namespace core3d {
 				return Standard_False;
 			}
 
+			candidateShape = WithoutLooseFaceVertices(candidateShape);
 			Standard_Integer fileStableWhy = 0;
 			if (!FileStableResult(candidateShape, fileStableWhy)) {
 #ifdef DEBUG
