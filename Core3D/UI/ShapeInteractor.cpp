@@ -1489,7 +1489,17 @@ namespace core3d {
 				// line elsewhere stays where the user drew it. The merge is an extra:
 				// it has its own catch, so if OCCT fails inside it the un-merged
 				// solid is kept and the Push-pull still applies (Fable review K11).
-				if (isProtrusion) {
+				// OCCT's face merge loops for ever when the pulled face has a curved
+				// border edge (a box with one Bevel-rounded upright corner, its top
+				// pulled up: base 11 Dec, runs base-20261211-225448-65163 and
+				// -232048-96056). Such a pull keeps the un-merged, checked solid.
+				Standard_Boolean straightBorder = Standard_True;
+				for (TopExp_Explorer border(workingFace, TopAbs_EDGE);
+					 border.More() && straightBorder; border.Next()) {
+					straightBorder = BRepAdaptor_Curve(
+						TopoDS::Edge(border.Current())).GetType() == GeomAbs_Line;
+				}
+				if (isProtrusion && straightBorder) {
 					try {
 					OCC_CATCH_SIGNALS
 					TopTools_IndexedMapOfShape faceEdges;
