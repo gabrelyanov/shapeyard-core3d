@@ -3429,6 +3429,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     }
 
     static void NoteGestureTrace(const char* site, int mode, int detail) noexcept;
+    static void NoteHandleDragRefusal(int reason) noexcept;
 
     int ObjectInteractor::handleDragRefusal() const {
         if (_manipulator.IsNull() || !_manipulator->HasActiveMode() || myDoc.IsNull()) { return 0; }
@@ -3496,6 +3497,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                     // Refused before anything moves: the handle lets go, the camera does not
                     // turn for this touch, and the app says why at the touch-up ("refused").
                     NoteGestureTrace("refused", int(_manipulator->ActiveMode()), refusal);
+                    NoteHandleDragRefusal(refusal);
                     _manipulator->DeactivateCurrentMode();
                     myContext->ClearDetected(Standard_False);
                     myContext->UpdateCurrentViewer();
@@ -3575,6 +3577,73 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 }
             }
             return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool ObjectInteractor::debugFindHandlePixel(
+        const Standard_Integer mode, const Standard_Integer axis,
+        Standard_Integer& x, Standard_Integer& y) noexcept {
+        if (mode < 0 || mode > 3 || axis < 0 || axis > 2
+            || _manipulator.IsNull() || !_manipulator->IsAttached()
+            || myView.IsNull() || myContext.IsNull() || isManipulatorGestureActive()) {
+            return false;
+        }
+        try {
+            OCC_CATCH_SIGNALS
+            const AIS_ManipulatorMode modes[] = {
+                AIS_MM_Translation, AIS_MM_Rotation, AIS_MM_ScalingUniform, AIS_MM_Scaling};
+            const gp_Ax2 position = _manipulator->Position();
+            // The replay's fixed camera, so the pixel is the same on every device.
+            const double cameraSpan = 400.0;
+            myView->Camera()->SetProjectionType(Graphic3d_Camera::Projection_Orthographic);
+            myView->Camera()->SetEyeAndCenter(
+                position.Location().Translated(gp_Vec(cameraSpan, cameraSpan, cameraSpan)),
+                position.Location());
+            myView->Camera()->SetUp(gp_Dir(-1.0, -1.0, 2.0));
+            myView->Camera()->SetScale(cameraSpan);
+            myView->Redraw();
+            const gp_Dir directions[] = {
+                position.XDirection(), position.YDirection(), position.Direction()};
+            Standard_Integer cx = 0, cy = 0, ax = 0, ay = 0;
+            myView->Convert(position.Location().X(), position.Location().Y(),
+                            position.Location().Z(), cx, cy);
+            // Rotate: the ring lies in the plane of the next two axes; walk along the next one.
+            const gp_Pnt toward = position.Location().Translated(
+                gp_Vec(directions[mode == 1 ? (axis + 1) % 3 : axis]) * 10.0);
+            myView->Convert(toward.X(), toward.Y(), toward.Z(), ax, ay);
+            double dx = ax - cx, dy = ay - cy;
+            const double length = std::hypot(dx, dy);
+            if (mode == 2) { dx = 0; dy = 0; }
+            else if (length < 1e-6) { return false; }
+            else { dx /= length; dy /= length; }
+            // The round Scale handle sits at the centre: try rings of pixels around it.
+            std::vector<std::array<Standard_Integer, 2>> tries;
+            if (mode == 2) {
+                for (int r = 0; r <= 40; r += 2)
+                    for (int i = -r; i <= r; i += 2)
+                        for (const std::array<int, 2>& d : std::initializer_list<std::array<int, 2>>{
+                                 {i, -r}, {i, r}, {-r, i}, {r, i}})
+                            tries.push_back({cx + d[0], cy + d[1]});
+            } else {
+                for (int step = 0; step <= 600; ++step)
+                    tries.push_back({cx + Standard_Integer(std::lround(dx * step)),
+                                     cy + Standard_Integer(std::lround(dy * step))});
+            }
+            for (const auto& t : tries) {
+                const Standard_Integer px = t[0], py = t[1];
+                myContext->MoveTo(px, py, myView, Standard_False);
+                if (myContext->HasDetected() && myContext->DetectedInteractive() == _manipulator
+                    && _manipulator->HasActiveMode() && _manipulator->ActiveMode() == modes[mode]
+                    && (mode == 2 || _manipulator->ActiveAxisIndex() == axis)) {
+                    x = px; y = py;
+                    myContext->ClearDetected(Standard_False);
+                    return true;
+                }
+            }
+            myContext->ClearDetected(Standard_False);
+            return false;
         } catch (...) {
             return false;
         }
@@ -3664,6 +3733,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 // The same touch-down refusal as startTransformManipulator: nothing moves,
                 // no samples, the outcome list says "refused".
                 NoteGestureTrace("refused", int(_manipulator->ActiveMode()), refusal);
+                NoteHandleDragRefusal(refusal);
                 _manipulator->DeactivateCurrentMode();
                 myContext->ClearDetected(Standard_False);
                 return true;
@@ -3775,6 +3845,11 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     // The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by
     // "+", read by the app's UI-test telemetry (no "-" in it). Main thread only.
     static char sGestureDropTrace[320] = "";
+    // The reason (1, 2 or 3, see handleDragRefusal) the newest touch's handle was refused at
+    // touch-down, 0 when none. The app takes it (and so clears it) at touch-down and at the
+    // touch-up, so a later trace entry or a full trace buffer can never drop the sentence.
+    // Main thread only.
+    static int sHandleDragRefusalReason = 0;
     static void NoteGestureTrace(const char* site, int mode, int detail) noexcept {
         char entry[48];
         snprintf(entry, sizeof entry, "%s:m%d:s%d:d%d", site, mode < 0 ? 99 : mode,
@@ -3787,6 +3862,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         if (sGestureDropTrace[0] != 0) { strcat(sGestureDropTrace, "+"); }
         strcat(sGestureDropTrace, entry);
     }
+    static void NoteHandleDragRefusal(int reason) noexcept { sHandleDragRefusalReason = reason; }
     static void NoteGestureDropped(const char* site, int mode, int detail) noexcept {
         os_log(OS_LOG_DEFAULT,
                "SHAPEYARD_GESTURE_DROPPED site=%{public}s mode=%d stage=%d detail=%d",
@@ -3798,6 +3874,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         NoteGestureTrace(site, mode, detail);
     }
     extern "C" __attribute__((visibility("default"), used))
+    int ShapeyardTakeHandleDragRefusal(void) {
+        const int reason = sHandleDragRefusalReason;
+        sHandleDragRefusalReason = 0;
+        return reason;
+    }
+    extern "C" __attribute__((visibility("default"), used))
     const char* ShapeyardDebugGestureDropTrace(void) {
         return sGestureDropTrace[0] != 0 ? sGestureDropTrace : "none";
     }
@@ -3806,6 +3888,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         // Declared before GestureStateReset: notification follows both the
         // history reconciliation and the active-gesture flag reset on exit.
         GeometrySnapTerminalNotification notification{*this};
+        // A refused handle holds only for its own touch (Fable review follow-up 1).
+        _handleDragRefusedThisTouch = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         sGestureFinishStage = 1;
         struct StageReset final { ~StageReset() noexcept { sGestureFinishStage = 0; } } aStageReset;
@@ -4120,6 +4204,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 
     void ObjectInteractor::cancelInteraction() {
         GeometrySnapTerminalNotification notification{*this};
+        _handleDragRefusedThisTouch = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         if (_manipulatorGestureActive && !_manipulator.IsNull()) {
             NoteGestureDropped("cancel", int(_manipulator->ActiveMode()),
@@ -4176,6 +4261,10 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 
     const bool ObjectInteractor::isManipulatorGestureActive() const {
         return _manipulatorGestureActive;
+    }
+
+    bool ObjectInteractor::isHandleDragRefusedThisTouch() const {
+        return _handleDragRefusedThisTouch;
     }
 
     const bool ObjectInteractor::isManipulatorInteractionActive() const {

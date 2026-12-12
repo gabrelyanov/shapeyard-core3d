@@ -246,6 +246,11 @@ namespace core3d {
         //! R14F-5 check: the next replay stops before its lift, the handle still held,
         //! so the check can end the drag itself (a touch UIKit cancels).
         void debugSetReplayLeavesGestureHeld(bool held) noexcept { _debugReplayLeavesGestureHeld = held; }
+        //! A drawable pixel where hit detection finds this handle (mode as debugReplayGesture,
+        //! axis ignored for the round Scale handle), walking out from the handles' centre on
+        //! screen. Sets the replay's fixed camera first. false when no pixel finds it.
+        bool debugFindHandlePixel(Standard_Integer mode, Standard_Integer axis,
+                                  Standard_Integer& x, Standard_Integer& y) noexcept;
 #endif
         void setManipulatorType(PrimitiveManipulatorType type);
         //! Per-editor guided placement policy; ordinary editors default to rotation.
@@ -289,6 +294,9 @@ namespace core3d {
         const bool isManipulatorGestureActive() const;
         //! Legacy detected-mode state used by GL touch/tap suppression.
         const bool isManipulatorInteractionActive() const;
+        //! True from a handle refused at touch-down (handleDragRefusal) until that
+        //! touch lifts or is cancelled: the touch neither turns the camera nor picks.
+        bool isHandleDragRefusedThisTouch() const;
         const PrimitiveManipulatorType getManipulatorType() const;
 
         //! Publish an already-committed authoritative transform to the

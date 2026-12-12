@@ -2545,6 +2545,11 @@ __attribute__((objc_subclassing_restricted))
 //! route for a touch that is not the first). NO when the viewer could not take it.
 - (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point
     NS_SWIFT_NAME(debugBeginSecondRawTouch(atDrawablePoint:));
+//! Review follow-up 2: a one-finger tap on a handle (mode as debugReplayGesture) through the
+//! viewport's own touch path (touch-down, lift, tap). nil when no pixel finds the handle; else
+//! the drawable "x" and "y" tapped.
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
+    axis:(NSInteger)axis NS_SWIFT_NAME(debugTapHandleThroughTouchPath(mode:axis:));
 //! Current XCAF visual-material table size for ownership/GC regressions.
 - (NSInteger)debugVisualMaterialDefinitionCount;
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity;
