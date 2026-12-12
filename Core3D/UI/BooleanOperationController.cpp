@@ -6,6 +6,7 @@
 #include "CheckedBitsGuard.hxx"
 #include "BooleanOperationController.hpp"
 #include "BooleanMetadataTransfer.hxx"
+#include "PeriodicFaceEdgeGuard.hxx"
 
 #include "../Common/Core3DMobileResourceLimits.h"
 
@@ -834,7 +835,8 @@ private:
                         aResult.results.clear();
                         return aResult;
                     }
-                    aCut.SimplifyResult();
+                    const TopoDS_Shape aCutShape =
+                        GuardedSimplifyResult(aCut.Shape(), kFuzzyValue);
                     if (wasCancelled()) {
                         aResult.outcome =
                             BooleanPreviewWorkerOutcome::Cancelled;
@@ -842,14 +844,14 @@ private:
                         return aResult;
                     }
                     if (!IsValidSolidBooleanResult(
-                            aCut.Shape(),
+                            aCutShape,
                             theRequest.maximumResultTopologyNodes,
                             theRequest.maximumResultSolids,
                             anAggregateResultNodes,
                             anAggregateResultSolids)) {
                         return aResult;
                     }
-                    aResult.results.push_back(aCut.Shape());
+                    aResult.results.push_back(aCutShape);
                 }
             } else if (theRequest.action == BooleanAction::BooleanUnion) {
                 if (!theRequest.actors.empty()
@@ -893,21 +895,22 @@ private:
                         BooleanPreviewWorkerOutcome::Cancelled;
                     return aResult;
                 }
-                aFuse.SimplifyResult();
+                const TopoDS_Shape aFuseShape =
+                    GuardedSimplifyResult(aFuse.Shape(), kFuzzyValue);
                 if (wasCancelled()) {
                     aResult.outcome =
                         BooleanPreviewWorkerOutcome::Cancelled;
                     return aResult;
                 }
                 if (!IsValidSolidBooleanResult(
-                        aFuse.Shape(),
+                        aFuseShape,
                         theRequest.maximumResultTopologyNodes,
                         theRequest.maximumResultSolids,
                         anAggregateResultNodes,
                         anAggregateResultSolids)) {
                     return aResult;
                 }
-                aResult.results.push_back(aFuse.Shape());
+                aResult.results.push_back(aFuseShape);
             } else if (theRequest.action
                        == BooleanAction::BooleanIntersect) {
                 if (!theRequest.actors.empty()
@@ -965,7 +968,8 @@ private:
                         aResult.results.clear();
                         return aResult;
                     }
-                    aCommon.SimplifyResult();
+                    const TopoDS_Shape aCommonShape =
+                        GuardedSimplifyResult(aCommon.Shape(), kFuzzyValue);
                     if (wasCancelled()) {
                         aResult.outcome =
                             BooleanPreviewWorkerOutcome::Cancelled;
@@ -975,14 +979,14 @@ private:
                     Standard_Size aStepResultNodes = 0;
                     Standard_Size aStepResultSolids = 0;
                     if (!IsValidSolidBooleanResult(
-                            aCommon.Shape(),
+                            aCommonShape,
                             theRequest.maximumResultTopologyNodes,
                             theRequest.maximumResultSolids,
                             aStepResultNodes,
                             aStepResultSolids)) {
                         return aResult;
                     }
-                    aCurrent = aCommon.Shape();
+                    aCurrent = aCommonShape;
                 }
                 aResult.results.push_back(aCurrent);
             } else {

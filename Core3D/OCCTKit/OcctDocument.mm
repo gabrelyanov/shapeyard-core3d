@@ -89,6 +89,7 @@ struct Cut475Scope {
 #include "RetainedSolidAttribute.hxx"
 #include "CompositeRecipeAttribute.hxx"
 #include "AuthoredParameterNativeOwner.hxx"
+#include "../UI/PeriodicFaceEdgeGuard.hxx"
 #if DEBUG
 #include "../UI/OrdinaryEditController.hpp"
 #endif
@@ -11396,9 +11397,10 @@ bool ReplayPlainProfileCut(
             cut.SetUseOBB(Standard_True); cut.SetCheckInverted(Standard_True);
             cut.Build();
             if (!cut.IsDone()) return false;
-            cut.SimplifyResult();
+            const TopoDS_Shape simplified = core3d::GuardedSimplifyResult(
+                cut.Shape(), core3d::plain_profile_cut::FuzzyValue);
             TopoDS_Shape canonical;
-            if (!PlainProfileCutCanonicalCandidate(cut.Shape(), canonical, visits))
+            if (!PlainProfileCutCanonicalCandidate(simplified, canonical, visits))
                 return false;
             const TopoDS_Shape oracle = BuildPlainProfileCutExpectedPrefix(
                 subject, holes, index, subjectToCarrier);
@@ -13985,6 +13987,7 @@ bool TidyJoinKeepingLooks(const OcctDocument& document, const TopoDS_Shape& resu
         ShapeUpgrade_UnifySameDomain unify(result, Standard_True, Standard_True, Standard_False);
         unify.AllowInternalEdges(Standard_False);
         if (!seams.IsEmpty()) unify.KeepShapes(seams);
+        core3d::KeepPeriodicFaceEdges(unify, result);
         unify.Build();
         const TopoDS_Shape merged = unify.Shape();
         if (merged.IsNull()) return false;
@@ -14765,6 +14768,7 @@ static Standard_Boolean CloseHoleKeepingLines(
         ShapeUpgrade_UnifySameDomain unify(fused, Standard_True, Standard_True, Standard_False);
         unify.AllowInternalEdges(Standard_False);
         if (!keep.IsEmpty()) unify.KeepShapes(keep);
+        core3d::KeepPeriodicFaceEdges(unify, fused);
         unify.Build();
         const TopoDS_Shape merged = SingleSolidOf(unify.Shape());
         if (merged.IsNull() || merged.ShapeType() != TopAbs_SOLID
@@ -21141,6 +21145,7 @@ OcctMeshSolidConversionResult OcctDocument::PrepareMeshSolidConversion(
         ShapeUpgrade_UnifySameDomain unify(solid,Standard_True,Standard_True,Standard_False);
         unify.SetLinearTolerance(tolerance);
         unify.SetAngularTolerance(1.e-7);
+        core3d::KeepPeriodicFaceEdges(unify, solid);
         unify.Build();
         TopoDS_Shape result;int solids=0;
         for (TopExp_Explorer it(unify.Shape(),TopAbs_SOLID);it.More();it.Next()) { result=it.Current();++solids; }

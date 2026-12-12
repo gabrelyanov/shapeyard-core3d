@@ -43,6 +43,7 @@
 #include <Geom_ElementarySurface.hxx>
 #include <Geom_Plane.hxx>
 #include "PlaneFrameSettle.hpp"
+#include "PeriodicFaceEdgeGuard.hxx"
 #include <Geom_BSplineCurve.hxx>
 #include <BRepFeat_MakePrism.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
@@ -1489,17 +1490,12 @@ namespace core3d {
 				// line elsewhere stays where the user drew it. The merge is an extra:
 				// it has its own catch, so if OCCT fails inside it the un-merged
 				// solid is kept and the Push-pull still applies (Fable review K11).
-				// OCCT's face merge loops for ever when the pulled face has a curved
-				// border edge (a box with one Bevel-rounded upright corner, its top
-				// pulled up: base 11 Dec, runs base-20261211-225448-65163 and
-				// -232048-96056). Such a pull keeps the un-merged, checked solid.
-				Standard_Boolean straightBorder = Standard_True;
-				for (TopExp_Explorer border(workingFace, TopAbs_EDGE);
-					 border.More() && straightBorder; border.Next()) {
-					straightBorder = BRepAdaptor_Curve(
-						TopoDS::Edge(border.Current())).GetType() == GeomAbs_Line;
-				}
-				if (isProtrusion && straightBorder) {
+				// OCCT's face merge looped for ever when two patches of one round
+				// face met there (a box with one rounded upright corner, its top
+				// pulled up: base 11 Dec). Every edge of a curved face is now kept
+				// (PeriodicFaceEdgeGuard.hxx, C2 root cause 12 Dec), so the flat
+				// sides still merge and a round face is never merged.
+				if (isProtrusion) {
 					try {
 					OCC_CATCH_SIGNALS
 					TopTools_IndexedMapOfShape faceEdges;
@@ -1550,6 +1546,7 @@ namespace core3d {
 						candidate, Standard_True, Standard_True, Standard_False);
 					unify.AllowInternalEdges(Standard_False);
 					unify.KeepShapes(keep);
+					KeepPeriodicFaceEdges(unify, candidate);
 					unify.Build();
 					const TopoDS_Shape unified = unify.Shape();
 					Standard_Size unifiedCount = 0;
