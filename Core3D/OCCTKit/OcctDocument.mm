@@ -14791,8 +14791,14 @@ static Standard_Boolean CloseHoleKeepingLines(
             TopExp::MapShapes(removedFaces(i), TopAbs_EDGE, removedEdges);
             TopExp::MapShapes(removedFaces(i), TopAbs_VERTEX, removedVertices);
         }
-        if (CloseHoleAtWholeRoundMouth(source, closed, removedFaces, removedEdges, expectedFaces, kept))
-            return Standard_True;
+        try {
+            OCC_CATCH_SIGNALS
+            if (CloseHoleAtWholeRoundMouth(source, closed, removedFaces, removedEdges, expectedFaces, kept))
+                return Standard_True;
+        } catch (...) {
+            // A failed wire inspection or reshape must still get the guarded Fuse below.
+            kept.Nullify();
+        }
         TopTools_ListOfShape arguments, tools;
         arguments.Append(source); tools.Append(closed);
         BRepAlgoAPI_Fuse fuse;
