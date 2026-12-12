@@ -14158,10 +14158,12 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
                     coloured[at].insert(coloured[at].end(), looks.begin(), looks.end());
             }
             // Join tidy (CTO 18:23 20 Nov): flat sides the parts share become one face, colours kept apart.
+            // Cut gets the same tidy (CTO 12 Dec 18:45, 2): two notches cut side by side leave one step
+            // floor, not two faces with a seam. Rounded faces are never merged (KeepPeriodicFaceEdges).
             bool pictured = JoinInputCarriesPicture(myOcafDoc, target);
             for (const auto& [tool, unusedToolPresentation] : tools)
                 pictured = pictured || JoinInputCarriesPicture(myOcafDoc, tool);
-            if (operation == 0 && !pictured) {
+            if ((operation == 0 || operation == 1) && !pictured) {
                 TopoDS_Shape tidied;
                 if (TidyJoinKeepingLooks(*this, made[at].first, coloured[at], tidied)) {
                     Handle(AIS_Shape) tidyShown = new AIS_Shape(tidied);
