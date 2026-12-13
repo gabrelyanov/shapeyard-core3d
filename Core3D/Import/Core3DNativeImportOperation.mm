@@ -40,6 +40,8 @@
 
 #include <algorithm>
 #include <array>
+#include <set>
+#include <tuple>
 #include <atomic>
 #include <cerrno>
 #include <cctype>
@@ -2311,6 +2313,41 @@ void AppendSTLTriangle(
     triangles.push_back(std::move(triangle));
 }
 
+// A file that writes the same triangle twice (same three corners, same facing)
+// has every edge on four triangles, so Make solid refused the block (measure,
+// 13 Dec 2026). The copy adds no surface: keep the first, drop the rest. A
+// triangle with the same corners facing the OTHER way is kept: two parts that
+// touch face to face each own one of those, and dropping either opens a part.
+void DropRepeatedSTLTriangles(
+    std::vector<STLTriangle>& triangles,
+    const std::shared_ptr<NativeImportState>& state) {
+    using Key = std::array<double, 9>;
+    std::set<Key> seen;
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < triangles.size(); ++index) {
+        if ((index & 0x3FFF) == 0) ThrowIfCancelled(state);
+        const STLTriangle& triangle = triangles[index];
+        // Same facing = same cyclic order; start the key at the smallest corner.
+        std::size_t start = 0;
+        for (std::size_t corner = 1; corner < 3; ++corner) {
+            const gp_Pnt& a = triangle[corner];
+            const gp_Pnt& b = triangle[start];
+            if (std::make_tuple(a.X(), a.Y(), a.Z()) < std::make_tuple(b.X(), b.Y(), b.Z())) start = corner;
+        }
+        Key key{};
+        for (std::size_t corner = 0; corner < 3; ++corner) {
+            const gp_Pnt& point = triangle[(start + corner) % 3];
+            key[corner * 3] = point.X();
+            key[corner * 3 + 1] = point.Y();
+            key[corner * 3 + 2] = point.Z();
+        }
+        if (!seen.insert(key).second) continue;
+        if (kept != index) triangles[kept] = triangle;
+        ++kept;
+    }
+    triangles.resize(kept);
+}
+
 class ASCIISTLReader final {
 public:
     explicit ASCIISTLReader(const std::vector<unsigned char>& bytes)
@@ -2475,6 +2512,7 @@ std::vector<STLTriangle> ReadSTL(
         }
         if (!token.empty()) InvalidSTL("The ASCII STL contains unexpected trailing data.");
     }
+    DropRepeatedSTLTriangles(triangles, state);
     if (triangles.empty()) {
         throw NativeImportFailure(Core3DNativeImportErrorNoGeometry,
             "The STL contains no triangles.");
