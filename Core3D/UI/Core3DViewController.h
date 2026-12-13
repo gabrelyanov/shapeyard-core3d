@@ -30,6 +30,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+//! The reason the newest touch's Move or Scale handle was refused at touch-down (1 several parts and
+//! one has a saved hole, 2 a one-way stretch of a swept part, 3 the round Scale handle on a holed
+//! part; 0 none), and clears it. Declared here so the app calls it directly: a build without it does
+//! not compile. Main thread only.
+FOUNDATION_EXTERN int ShapeyardTakeHandleDragRefusal(void);
+//! The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by "+", or "none". Read by
+//! the app's dropped-drag report. Main thread only.
+FOUNDATION_EXTERN const char *ShapeyardDebugGestureDropTrace(void);
+
 //! Native-only history witness. Providers cannot construct or serialize it.
 __attribute__((objc_subclassing_restricted))
 @interface Core3DModelingPlanHistory : NSObject
@@ -2555,6 +2564,15 @@ __attribute__((objc_subclassing_restricted))
 //! route for a touch that is not the first). NO when the viewer could not take it.
 - (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point
     NS_SWIFT_NAME(debugBeginSecondRawTouch(atDrawablePoint:));
+//! dc163dc4 review follow-up 1 check: the next debugReplayGesture puts the handles' centre this
+//! fraction of the touch-down limit (1e-7 x the part's reach) off the part's origin, as rounding would.
+- (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit
+    NS_SWIFT_NAME(debugSetNextReplayHandleCentreNudge(fractionOfLimit:));
+//! Review follow-up 2: a one-finger tap on a handle (mode as debugReplayGesture) through the
+//! viewport's own touch path (touch-down, lift, tap). nil when no pixel finds the handle; else
+//! the drawable "x" and "y" tapped.
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
+    axis:(NSInteger)axis NS_SWIFT_NAME(debugTapHandleThroughTouchPath(mode:axis:));
 //! Current XCAF visual-material table size for ownership/GC regressions.
 - (NSInteger)debugVisualMaterialDefinitionCount;
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity;

@@ -2895,6 +2895,26 @@ bool Core3DViewer::applyThroughHole(const std::string& entity, const gp_Pnt& wor
     }catch(...){refusal="invalid-result";return false;}
 }
 
+bool Core3DViewer::throughHoleStopsShort(const std::string& entity, const gp_Pnt& worldPoint,
+    const gp_Dir& worldDirection) noexcept {
+    if(![NSThread isMainThread]||myContext.IsNull()||myDoc.IsNull()||entity.empty())return false;
+    try{
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation;TDF_Label label;
+        if(!FindEntityPresentation(myContext,myDoc,entity,presentation,label))return false;
+        const gp_Trsf toWorld=presentation->LocalTransformation();
+        if(!(std::abs(toWorld.ScaleFactor())>0))return false;
+        const gp_Trsf toLocal=toWorld.Inverted();
+        return myDoc->ThroughHoleStopsShort(label,worldPoint.Transformed(toLocal),
+            worldDirection.Transformed(toLocal));
+    }catch(...){return false;}
+}
+
+bool Core3DViewer::selectedFacesShareEdge() noexcept {
+    if(![NSThread isMainThread]||!_shapeInteractor)return false;
+    return _shapeInteractor->selectedFacesShareEdge();
+}
+
 std::vector<std::vector<double>> Core3DViewer::roundHoles(const std::string& entity) noexcept {
     std::vector<std::vector<double>> listed;
     if(![NSThread isMainThread]||myContext.IsNull()||myDoc.IsNull()||entity.empty())return listed;

@@ -1561,6 +1561,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     CGPoint _pinchPreviousCenter;
     UITapGestureRecognizer *_tapRecognizer;
     BOOL _suppressTapSelectionForManipulatorInteraction;
+    BOOL _tapOnRefusedHandle;
     // A tap that began on a move arrow while taps select through the arrows:
     // resolved once the raw touch and the arrows' own gesture have ended.
     BOOL _pendingTapBehindManipulator;
@@ -2817,6 +2818,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 		_rawCancelResolvedAsLift = NO;
 		_rawTouchRendering = YES;
 		_suppressTapSelectionForManipulatorInteraction = NO;
+		_tapOnRefusedHandle = NO;
 		_pendingTapBehindManipulator = NO;
 		_primaryTouchTravelled = NO;
 		UITouch *aFirstTouch = [theTouches anyObject];
@@ -2875,6 +2877,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     _suppressTapSelectionForManipulatorInteraction =
         anInteractor != nullptr
         && anInteractor->isManipulatorInteractionActive();
+    if (anInteractor != nullptr && anInteractor->isHandleDragRefusedThisTouch()) {
+        _tapOnRefusedHandle = YES;
+    }
     if (_suppressTapSelectionForManipulatorInteraction) {
         // The raw touch-up resolves both transforms and operation handles
         // such as mirror planes. Keep the recognizer from cancelling that
@@ -2891,6 +2896,24 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         return NO;
     }
     [self beginRawTouchAtDrawablePoint:point primary:NO];
+    return YES;
+}
+
+// A one-finger tap through the viewport's own touch path: touch-down (StartRotation and the
+// tap decisions), the lift (FinishInteraction) and the tap (resolveTapAtDrawablePoint).
+- (BOOL)debugTapThroughTouchPathAtDrawablePoint:(CGPoint)point
+{
+    if (![NSThread isMainThread] || _isPreviewMode || _viewer == nullptr) {
+        return NO;
+    }
+    _suppressTapSelectionForManipulatorInteraction = NO;
+    _tapOnRefusedHandle = NO;
+    _pendingTapBehindManipulator = NO;
+    _primaryTouchTravelled = NO;
+    [self beginRawTouchAtDrawablePoint:point primary:YES];
+    _viewer->FinishInteraction((int)point.x, (int)point.y);
+    [self resolveTapAtDrawablePoint:point];
+    _tapRecognizer.cancelsTouchesInView = YES;
     return YES;
 }
 #endif
@@ -3399,12 +3422,23 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 
 - (void)tapHandler:(UITapGestureRecognizer *)tapRecognizer
 {
+    [self resolveTapAtDrawablePoint:
+        [self drawablePointForPoint:[tapRecognizer locationInView:self.view]]];
+}
+
+- (void)resolveTapAtDrawablePoint:(CGPoint)aTapPoint
+{
+    if (_tapOnRefusedHandle) {
+        // The touch began on a handle the engine refused (handleDragRefusal): the editor says
+        // why; the tap picks nothing, so the part stays selected (Fable review follow-up 2).
+        _tapOnRefusedHandle = NO;
+        _suppressTapSelectionForManipulatorInteraction = NO;
+        return;
+    }
     if (_suppressTapSelectionForManipulatorInteraction) {
         _suppressTapSelectionForManipulatorInteraction = NO;
         if (!_primaryTouchTravelled && [self tapMaySelectBehindManipulator]) {
-            _pendingTapBehindManipulatorPoint =
-                [self drawablePointForPoint:
-                    [tapRecognizer locationInView:self.view]];
+            _pendingTapBehindManipulatorPoint = aTapPoint;
             _pendingTapBehindManipulator = YES;
             [self resolvePendingTapBehindManipulatorIfSettled];
         }
@@ -3432,8 +3466,6 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         return;
     }
 
-    const CGPoint aTapPoint =
-        [self drawablePointForPoint:[tapRecognizer locationInView:self.view]];
 	if (!_isConstructorMode) {
 #ifdef DEBUG
         [self debugTraceNativeFaceTap:aTapPoint stage:@"before-delegate"];

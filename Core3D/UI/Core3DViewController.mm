@@ -13450,6 +13450,24 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         && [GLController debugBeginSecondRawTouchAtDrawablePoint:point];
 }
 
+- (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit {
+    if (![NSThread isMainThread] || GLController.viewer == nullptr) { return; }
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor != nullptr) { interactor->debugSetNextReplayCentreNudge(fractionOfLimit); }
+}
+
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
+    axis:(NSInteger)axis {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return nil; }
+    [self setGizmoType:mode >= 2 ? PrimitiveGizmoTypeScale : PrimitiveGizmoTypeMoveRotate];
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor == nullptr) { return nil; }
+    Standard_Integer x = 0, y = 0;
+    if (!interactor->debugFindHandlePixel((Standard_Integer)mode, (Standard_Integer)axis, x, y)) { return nil; }
+    if (![GLController debugTapThroughTouchPathAtDrawablePoint:CGPointMake(x, y)]) { return nil; }
+    return @{@"x": @(x), @"y": @(y)};
+}
+
 - (NSNumber *_Nullable)debugDocumentMetersPerUnit {
     auto document = GLController.viewer->getDocument()->ChangeDocument();
     Standard_Real metersPerUnit = 0.0;
