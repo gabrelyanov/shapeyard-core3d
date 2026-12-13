@@ -12784,7 +12784,15 @@ bool OriginalsInputsAsPlaced(
     const composite_recipe::Definition& graph,
     const std::vector<TopoDS_Shape>& sources,
     std::vector<TopoDS_Shape>& placed) noexcept;
+#if DEBUG
+bool DebugMergedJoinAsAWriterWould(
+    const composite_recipe::Definition& graph,
+    const std::vector<TopoDS_Shape>& sources,
+    const TopoDS_Shape& result, bool resultSet, TopoDS_Shape& merged) noexcept;
+#endif
 }
+bool MergedJoinForReader(const TopoDS_Shape& rebuilt, const std::vector<TopoDS_Shape>& placed,
+    TopoDS_Shape& merged) noexcept;
 
 namespace {
 // The saved file keeps a Boolean's frozen inputs in the binary shape format,
@@ -14049,9 +14057,13 @@ bool SourceLineEdges(const TopoDS_Shape& result, const std::vector<TopoDS_Shape>
     } catch (...) { kept.Clear(); return false; }
 }
 
-bool TidyJoinKeepingLooks(const OcctDocument& document, const TopoDS_Shape& result,
-    const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& looks, TopoDS_Shape& tidied,
-    const std::vector<TopoDS_Shape>* sources = nullptr) noexcept {
+// The one body of every Join/Cut face tidy: merges touching flat faces in one plane, keeping
+// `seams` (and, with `sources`, every line those parts already had), round faces never merged, and
+// is thrown away unless it has fewer faces, the same solids, the same volume (1e-7), is valid and is
+// file-stable. TidyJoinKeepingLooks passes the look borders; the Join reader (A', 5.35.7 step 1)
+// passes none, because the recipe holds no colours (CTO 12 Dec 21:15).
+bool TidyKeepingLines(const TopoDS_Shape& result, TopTools_MapOfShape seams,
+    const std::vector<TopoDS_Shape>* sources, TopoDS_Shape& tidied) noexcept {
     tidied.Nullify();
     try {
         OCC_CATCH_SIGNALS
@@ -14059,12 +14071,6 @@ bool TidyJoinKeepingLooks(const OcctDocument& document, const TopoDS_Shape& resu
 #if DEBUG
         if (std::getenv("SHAPEYARD_JOIN_TIDY_OFF")) return false;
 #endif
-        // Fable review 22 (CTO 09:49): if the borders cannot be found, no tidy (before, a failure
-        // abandoned the tidy; an empty list must never mean "merge everything").
-        std::vector<TopoDS_Edge> borders;
-        if (!LookBorderEdges(document, result, looks, borders)) return false;
-        TopTools_MapOfShape seams;
-        for (const TopoDS_Edge& edge : borders) seams.Add(edge);
         if (sources && !SourceLineEdges(result, *sources, seams)) return false;
         ShapeUpgrade_UnifySameDomain unify(result, Standard_True, Standard_True, Standard_False);
         unify.AllowInternalEdges(Standard_False);
@@ -14089,7 +14095,32 @@ bool TidyJoinKeepingLooks(const OcctDocument& document, const TopoDS_Shape& resu
         return true;
     } catch (...) { tidied.Nullify(); return false; }
 }
+
+bool TidyJoinKeepingLooks(const OcctDocument& document, const TopoDS_Shape& result,
+    const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& looks, TopoDS_Shape& tidied,
+    const std::vector<TopoDS_Shape>* sources = nullptr) noexcept {
+    tidied.Nullify();
+    try {
+        OCC_CATCH_SIGNALS
+        if (result.IsNull()) return false;
+        // Fable review 22 (CTO 09:49): if the borders cannot be found, no tidy (before, a failure
+        // abandoned the tidy; an empty list must never mean "merge everything").
+        std::vector<TopoDS_Edge> borders;
+        if (!LookBorderEdges(document, result, looks, borders)) return false;
+        TopTools_MapOfShape seams;
+        for (const TopoDS_Edge& edge : borders) seams.Add(edge);
+        return TidyKeepingLines(result, seams, sources, tidied);
+    } catch (...) { tidied.Nullify(); return false; }
+}
 } // namespace
+
+// The merged Join a step-2 writer may store and this reader accepts (CTO 12 Dec 18:45 and 21:15):
+// the rebuilt result tidied with no colour borders, every line of the two parts kept. A pure
+// function of the rebuilt solid and the two placed parts. False: nothing to merge, or any doubt.
+bool MergedJoinForReader(const TopoDS_Shape& rebuilt, const std::vector<TopoDS_Shape>& placed,
+    TopoDS_Shape& merged) noexcept {
+    return placed.size() == 2 && TidyKeepingLines(rebuilt, TopTools_MapOfShape(), &placed, merged);
+}
 
 // Shell on a Join / Cut / Overlap that keeps its parts (round 11 R11I-8, control C1a). See the header.
 Standard_Boolean OcctDocument::TidiedBooleanResultForShell(const TDF_Label& label, const TopoDS_Shape& solid,
@@ -15723,6 +15754,19 @@ core3d::authored_parameter::PairApplyReply OcctDocument::ApplyBooleanSources(
         if (!pb::owner::ReplayOriginalsGraphDetached(payload->definition,
                 payload->sourceShapes, replayBudget, replayStop, result)
             || result.IsNull()) return refuse(ap::PairRefusal::InvalidResult);
+#if DEBUG
+        // A' reader check only: store the Join as a step-2 writer would (merged), built from the
+        // same read-back the reader rebuilds, so a test can make a merged-Join file. Never in a
+        // store build; this version never writes one otherwise.
+        if (std::getenv("SHAPEYARD_DEBUG_WRITE_MERGED_JOIN")) {
+            TopoDS_Shape merged;
+            if (pb::owner::DebugMergedJoinAsAWriterWould(payload->definition, payload->sourceShapes,
+                    result, state.definition.resultSet, merged)) {
+                NSLog(@"SHAPEYARD_DEBUG_WRITE_MERGED_JOIN: stored merged Join");
+                result = merged;
+            } else NSLog(@"SHAPEYARD_DEBUG_WRITE_MERGED_JOIN: nothing to merge");
+        }
+#endif
 
         // Retain immutable before/candidate witnesses before the command is
         // acquired. Recovery never trusts `committed`, the candidate replay, or
@@ -36113,6 +36157,36 @@ bool ReplayOwnerGraphDetached(
     } catch (...) { replay = {}; operation.refused = true; return false; }
 }
 
+// A' reader (5.35.7 step 1, CTO 12 Dec 18:45 and 21:15): true when the stored result is the
+// rebuilt Join merged by the one fixed function (MergedJoinForReader: no colour borders, every line
+// of the two parts kept), as a later version may store it. `replayBytes` are the rebuild's exact
+// bytes. Compared without the Checked cache bits (K28). This version never writes a merged result.
+bool ReaderAcceptsMergedJoin(const composite_recipe::Definition& graph,
+                             const std::vector<TopoDS_Shape>& sourceShapes,
+                             const std::vector<std::uint8_t>& replayBytes,
+                             const TopoDS_Shape& stored, TopoDS_Shape* merged = nullptr) noexcept {
+    try {
+#if DEBUG
+        if (std::getenv("SHAPEYARD_DEBUG_JOIN_READER_OFF")) return false;
+#endif
+        if (graph.nodes.size() < 3) return false;
+        const auto* base = std::get_if<composite_recipe::FeatureNode>(&graph.nodes[2].value);
+        OriginalsDefinition definition;
+        if (!base || base->kind != composite_recipe::PartBooleanFeatureKind
+            || !DecodeBooleanOriginals(base->parameters, definition)) return false;
+        TopoDS_Shape rebuilt, tidied;
+        std::vector<TopoDS_Shape> placed;
+        std::vector<std::uint8_t> tidiedBytes, storedBytes;
+        if (!ReadReplayShape(replayBytes, rebuilt, definition.resultSet)
+            || !OriginalsInputsAsPlaced(graph, sourceShapes, placed)
+            || !MergedJoinForReader(rebuilt, placed, tidied)
+            || !ProofShapeBytes(tidied, tidiedBytes) || !ProofShapeBytes(stored, storedBytes)
+            || tidiedBytes != storedBytes) return false;
+        if (merged) *merged = tidied;
+        return true;
+    } catch (...) { return false; }
+}
+
 bool BuildOwnerGraphCurrentness(
     const composite_recipe::Definition& graph,
     const std::vector<TopoDS_Shape>& sourceShapes,
@@ -36137,8 +36211,10 @@ bool BuildOwnerGraphCurrentness(
         if (!ReplayOwnerGraphDetached(
                 graph, sourceShapes, operation, replay)) return false;
         std::vector<std::uint8_t> outputBytes;
-        if (!replay.replayed() || !ShapeBytes(storedOutput, outputBytes)
-            || replay.output.detachedShape != outputBytes) return false;
+        if (!replay.replayed() || !ShapeBytes(storedOutput, outputBytes)) return false;
+        if (replay.output.detachedShape != outputBytes
+            && !ReaderAcceptsMergedJoin(graph, sourceShapes, replay.output.detachedShape, storedOutput))
+            return false;
 
         facts.owner = graph.owner;
         facts.outputNode = graph.outputNode;
@@ -36304,6 +36380,25 @@ bool OriginalsInputsAsPlaced(const composite_recipe::Definition& graph,
     } catch (...) { placed.clear(); return false; }
 }
 
+#if DEBUG
+// A' reader check: the merged result a step-2 writer would store, built from the same bytes the
+// reader reads back (ShapeBytes -> ReadReplayShape), so the reader's rebuild matches it exactly.
+bool DebugMergedJoinAsAWriterWould(const composite_recipe::Definition& graph,
+                                   const std::vector<TopoDS_Shape>& sources,
+                                   const TopoDS_Shape& result, bool resultSet,
+                                   TopoDS_Shape& merged) noexcept {
+    merged.Nullify();
+    try {
+        std::vector<std::uint8_t> bytes;
+        TopoDS_Shape readBack;
+        std::vector<TopoDS_Shape> placed;
+        return ShapeBytes(result, bytes) && ReadReplayShape(bytes, readBack, resultSet)
+            && OriginalsInputsAsPlaced(graph, sources, placed)
+            && MergedJoinForReader(readBack, placed, merged);
+    } catch (...) { merged.Nullify(); return false; }
+}
+#endif
+
 bool ValidateOriginalsRecordContinued(
     const Handle(TDocStd_Document)& document,
     const composite_recipe::Record& record,
@@ -36347,9 +36442,19 @@ bool ValidateOriginalsRecordContinued(
             // without them; any other byte still refuses.
             std::vector<std::uint8_t> replayed, stored;
             if (!ProofShapeBytes(candidate, replayed)
-                || !ProofShapeBytes(record.current, stored)
-                || replayed != stored)
+                || !ProofShapeBytes(record.current, stored))
                 return operation.deny();
+            if (replayed != stored) {
+                // A' reader (5.35.7 step 1, CTO 12 Dec 18:45 and 21:15): a later version may
+                // store the Join merged. Merge the rebuilt result with the one fixed function
+                // (no colour borders, every line of the two parts kept) and compare again.
+                // This version never writes a merged result.
+                TopoDS_Shape merged;
+                if (!ReaderAcceptsMergedJoin(graph, record.value->sourceShapes,
+                        replay.output.detachedShape, record.current, &merged))
+                    return operation.deny();
+                candidate = merged;
+            }
         }
         if (!operation.enterReadback(
                 OwnerReadbackPhase::Publish, *operation.featureBudget)) return false;
