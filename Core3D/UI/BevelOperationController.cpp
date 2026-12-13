@@ -2552,6 +2552,18 @@ void BevelOperationController::notifyPreviewStateChanged() noexcept
     }
 }
 
+namespace {
+//! Fable review 65a98a00 item 3: the tool-availability questions (canBegin, canBeginRound) run on
+//! every selection change and the joined-side tidy never changes their yes or no, so they skip it;
+//! begin keeps it. Main thread only; set for the length of one question.
+thread_local bool tBevelAvailabilityOnly = false;
+struct AvailabilityOnly {
+    const bool myWas = tBevelAvailabilityOnly;
+    AvailabilityOnly() noexcept { tBevelAvailabilityOnly = true; }
+    ~AvailabilityOnly() { tBevelAvailabilityOnly = myWas; }
+};
+} // namespace
+
 Standard_Boolean BevelOperationController::canBegin(
     const std::vector<BevelSourceSelection>& theSelection) const noexcept
 {
@@ -2560,6 +2572,7 @@ Standard_Boolean BevelOperationController::canBegin(
         return Standard_False;
     }
     std::vector<Source> aSources;
+    const AvailabilityOnly anAvailabilityOnly;
     return tryPrepareSources(theSelection, aSources);
 }
 
@@ -2570,6 +2583,7 @@ Standard_Boolean BevelOperationController::canBeginRound(
         return Standard_False;
     }
     std::vector<Source> aSources;
+    const AvailabilityOnly anAvailabilityOnly;
     return (!hasActiveOperation() || canAtomicallyReplaceSelectingSources())
         && tryPrepareSources(theSelection, aSources)
         && aSources.size() == 1;
@@ -2851,7 +2865,7 @@ Standard_Boolean BevelOperationController::tryPrepareSources(
                     != aSource.edgeTopologyIndices) {
                 return Standard_False;
             }
-            if (bakesBooleanResult) {
+            if (bakesBooleanResult && !tBevelAvailabilityOnly) {
                 // Join seam, step 1 (CTO 12 Dec 18:45, option B): a Join/Cut that keeps its parts
                 // keeps the flat sides its parts share in pieces, and an edge along such a side in
                 // pieces split at the seam. A person sees one edge and taps one piece of it: the
@@ -2866,8 +2880,15 @@ Standard_Boolean BevelOperationController::tryPrepareSources(
             aSource.entityIdentifier = anIdentifier;
             aSource.definitionIdentifier = aDefinitionIdentifier;
             aSource.topologyNodeCount = aSourceTopologyNodeCount;
-            aSource.sourceEdgeCount =
-                static_cast<Standard_Size>(anEdges.Extent());
+            // From the solid the Bevel is built on (the tidied joined part when it was tidied;
+            // Fable review 65a98a00 item 4), like edgeTopologyIndices.
+            if (aSource.shape.IsSame(aShape)) {
+                aSource.sourceEdgeCount = static_cast<Standard_Size>(anEdges.Extent());
+            } else {
+                TopTools_IndexedMapOfShape aBuiltEdges;
+                TopExp::MapShapes(aSource.shape, TopAbs_EDGE, aBuiltEdges);
+                aSource.sourceEdgeCount = static_cast<Standard_Size>(aBuiltEdges.Extent());
+            }
             aSources.push_back(std::move(aSource));
         }
         theSources = std::move(aSources);

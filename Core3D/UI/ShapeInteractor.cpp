@@ -2156,10 +2156,18 @@ namespace core3d {
 			// stands for the whole side (JoinedSideForFaceTool). Read-only until Apply.
 			TopoDS_Shape workingSolid = proof.solid;
 			TopoDS_Face workingFace = proof.openingFace;
+			// Every count the state reports comes from the solid the tool works on (Fable review
+			// 65a98a00 item 4).
 			Standard_Size tidiedProfileEdgeCount = 0;
+			Standard_Size tidiedSubshapeCount = 0;
+			Standard_Size tidiedSolidCount = 0;
 			if (JoinedSideForFaceTool(myDoc, label, proof, workingSolid, workingFace)
-				&& CountBoundedProfileEdges(workingFace, tidiedProfileEdgeCount)) {
+				&& CountBoundedProfileEdges(workingFace, tidiedProfileEdgeCount)
+				&& CountBoundedTopology(workingSolid, kMaximumExtrusionSourceSubshapes,
+					tidiedSubshapeCount, tidiedSolidCount)
+				&& tidiedSolidCount == 1) {
 				profileEdgeCount = tidiedProfileEdgeCount;
+				sourceSubshapeCount = tidiedSubshapeCount;
 			} else {
 				workingSolid = proof.solid;
 				workingFace = proof.openingFace;
