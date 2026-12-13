@@ -16109,8 +16109,11 @@ Standard_Integer OcctDocument::DebugAppendBooleanOriginalsSuffix(
             return phase;
         phase = 2;
         cr::Record record;
-        if (!OriginalsCurrent(*this, *capture.capture->state_, record)
-            || record.value->definition.nodes.size() != 3) return phase;
+        // Only Edit originals retires unstyled faces before replacing a pair.
+        // This debug fixture must leave such a source untouched.
+        TDF_LabelSequence emptyFaces;
+        if (!OriginalsCurrent(*this, *capture.capture->state_, record, &emptyFaces)
+            || !emptyFaces.IsEmpty() || record.value->definition.nodes.size() != 3) return phase;
         auto payload = std::make_shared<cr::Payload>(*record.value);
         phase = 3;
         for (std::size_t index = 0; index < 2; ++index) {
