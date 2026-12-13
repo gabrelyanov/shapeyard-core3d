@@ -12780,6 +12780,10 @@ bool ReplayOriginalsGraphDetached(
     retained_feature::ReplayBudget& budget,
     const std::atomic_bool& stop,
     TopoDS_Shape& output) noexcept;
+bool OriginalsInputsAsPlaced(
+    const composite_recipe::Definition& graph,
+    const std::vector<TopoDS_Shape>& sources,
+    std::vector<TopoDS_Shape>& placed) noexcept;
 }
 
 namespace {
@@ -14103,8 +14107,35 @@ Standard_Boolean OcctDocument::TidiedBooleanResultForShell(const TDF_Label& labe
         std::vector<TDF_Label> unusedLabels;
         std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> looks;
         if (!CaptureFaceColours(label, 1.0, unusedLabels, looks)) return Standard_False;
+        // Only along the new seam (CTO 12 Dec 20:20; Fable review 65a98a00 item 1): the two parts the
+        // record keeps, as its replay places them, so every line they already had (a Split line)
+        // stays. They must be in this solid's frame: every face of it lies on one of them (true for
+        // any Join or Cut); otherwise no tidy, and the tool works on the stored solid as before.
+        core3d::composite_recipe::Record record;
+        std::vector<TopoDS_Shape> sources;
+        if (!core3d::composite_recipe::Read(myOcafDoc, label, record) || !record.value
+            || !core3d::part_boolean::owner::OriginalsInputsAsPlaced(
+                record.value->definition, record.value->sourceShapes, sources)) return Standard_False;
+        {
+            Bnd_Box frame; BRepBndLib::Add(solid, frame);
+            for (const TopoDS_Shape& source : sources) BRepBndLib::Add(source, frame);
+            const double near = frame.IsVoid() ? 1.0e-6 : 1.0e-5 * std::sqrt(frame.SquareExtent());
+            TopTools_IndexedMapOfShape ownFaces;
+            TopExp::MapShapes(solid, TopAbs_FACE, ownFaces);
+            for (Standard_Integer index = 1; index <= ownFaces.Extent(); ++index) {
+                gp_Pnt inside;
+                if (!InteriorPointOfFace(TopoDS::Face(ownFaces(index)), inside, false)) return Standard_False;
+                bool onSource = false;
+                for (const TopoDS_Shape& source : sources) {
+                    for (TopExp_Explorer face(source, TopAbs_FACE); face.More() && !onSource; face.Next())
+                        onSource = PointOnFace(inside, TopoDS::Face(face.Current()), near);
+                    if (onSource) break;
+                }
+                if (!onSource) return Standard_False;
+            }
+        }
         TopoDS_Shape merged;
-        if (!TidyJoinKeepingLooks(*this, solid, looks, merged) || merged.IsNull()
+        if (!TidyJoinKeepingLooks(*this, solid, looks, merged, &sources) || merged.IsNull()
             || merged.ShapeType() != TopAbs_SOLID) return Standard_False;
         Bnd_Box box; BRepBndLib::Add(merged, box);
         const double tolerance = box.IsVoid() ? 1.0e-6 : 1.0e-5 * std::sqrt(box.SquareExtent());
@@ -36233,6 +36264,44 @@ bool ReplayOriginalsGraphDetached(const composite_recipe::Definition& graph,
             || !budget.consume(0, 0, bytes.size())) return false;
         output = built.solid; return true;
     } catch (...) { output.Nullify(); return false; }
+}
+
+// The two parts of a Join/Cut that keeps its parts, as its replay places them (the frame of the
+// stored result), built the same way ReplayOriginalsDetached builds them. For the tidy's "lines a
+// part already had" (CTO 12 Dec 20:20). False on any doubt.
+bool OriginalsInputsAsPlaced(const composite_recipe::Definition& graph,
+                             const std::vector<TopoDS_Shape>& sources,
+                             std::vector<TopoDS_Shape>& placed) noexcept {
+    placed.clear();
+    try {
+        if (graph.nodes.size() < 3) return false;
+        const auto* base = std::get_if<composite_recipe::FeatureNode>(&graph.nodes[2].value);
+        OriginalsDefinition definition;
+        if (!base || base->kind != composite_recipe::PartBooleanFeatureKind
+            || !DecodeBooleanOriginals(base->parameters, definition)) return false;
+        for (std::size_t index = 0; index < 2; ++index) {
+            const auto slot = definition.originals.inputs[index].shapeSlot;
+            if (slot >= sources.size()) return false;
+            TopoDS_Shape frozen = sources[slot];
+            if (definition.resultSet) {
+                std::vector<std::uint8_t> canonical;
+                if (!ShapeBytes(sources[slot], canonical) || !ReadReplayShape(canonical, frozen)) return false;
+            }
+            const auto& input = definition.effective.inputs[index];
+            TopoDS_Shape built;
+            if (input.family == InputFamily::AnalyticRectangularPrism)
+                built = build::BuildEffectiveAnalyticPrism(
+                    input.geometry, input.sourceMetersPerUnit, definition.carrierMetersPerUnit);
+            else if (input.family == InputFamily::FrozenSolid)
+                built = build::BuildEffectiveFrozenSolid(
+                    frozen, input.frozenGeometry, input.sourceMetersPerUnit, definition.carrierMetersPerUnit);
+            else return false;
+            const TopoDS_Shape materialized = build::PersistenceMaterializeDetached(built);
+            if (materialized.IsNull()) return false;
+            placed.push_back(materialized);
+        }
+        return placed.size() == 2;
+    } catch (...) { placed.clear(); return false; }
 }
 
 bool ValidateOriginalsRecordContinued(
