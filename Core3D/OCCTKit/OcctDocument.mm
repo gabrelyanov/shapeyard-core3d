@@ -15055,6 +15055,12 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         for (Standard_Integer i = 1; i <= sourceFaces.Extent(); ++i)
             if (closing.IsDeleted(sourceFaces(i))) removedFaces.Add(sourceFaces(i));
         const Standard_Integer removed = removedFaces.Extent();
+        // FABLE-REVIEW-07748dc9 follow-up 2 (N2b: a hole across two Join seams 3 mm apart): when closing takes no face
+        // away, the part is unchanged and cannot be drilled smaller; a bigger through hole still works (widen), so a
+        // smaller through hole is refused for its faces ("This hole can't shrink. Try bigger."), not "cannot-close".
+        if (removed == 0 && !(radius > hole.radius) && hole.depth <= 0) {
+            refusal = "merges-faces"; return Standard_False;
+        }
         // Build 11 S2F1: a smaller hole, or a blind hole, first tries closing that keeps every line the hole does
         // not cross (a Join's flat seam, a Split line beside it); only when that too loses a line is it refused.
         TopoDS_Shape keptLines;
@@ -15070,6 +15076,11 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         GProp_GProps before, between;
         BRepGProp::VolumeProperties(source, before);
         BRepGProp::VolumeProperties(closed, between);
+#ifdef DEBUG
+        fprintf(stderr, "HOLE_RESIZE closed: faces source %d removed %d closed %d kept-lines %d redrew %d, volume %g -> %g, "
+                "holes %zu -> %zu\n", sourceFaces.Extent(), removed, closedFaces.Extent(), keptLines.IsNull() ? 0 : 1,
+                redrewLines ? 1 : 0, before.Mass(), between.Mass(), holes.size(), RoundHolesOfSolid(closed).size());
+#endif
         if (!(between.Mass() > before.Mass())
             || RoundHolesOfSolid(closed).size() + 1 != holes.size()) {
             // N3: a mouth closed by drawing crossed lines again that does not read back as one hole fewer
