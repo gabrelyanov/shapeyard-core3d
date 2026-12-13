@@ -14006,8 +14006,8 @@ bool SourceLineEdges(const TopoDS_Shape& result, const std::vector<TopoDS_Shape>
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at).count(), sources); } }
             timing{started, sources.size()};
 #endif
-        Bnd_Box box; BRepBndLib::Add(result, box);
-        for (const TopoDS_Shape& source : sources) if (!source.IsNull()) BRepBndLib::Add(source, box);
+        Bnd_Box box; BRepBndLib::Add(result, box, Standard_False);
+        for (const TopoDS_Shape& source : sources) if (!source.IsNull()) BRepBndLib::Add(source, box, Standard_False);
         if (box.IsVoid()) return false;
         const double tolerance = 1.0e-5 * std::sqrt(box.SquareExtent());
         // Cost (Fable review 0a31a261 item 4): each source edge keeps its box, so the distance query
@@ -14024,7 +14024,7 @@ bool SourceLineEdges(const TopoDS_Shape& result, const std::vector<TopoDS_Shape>
             for (int i = 1; i <= edges.Extent(); ++i)
                 if (!BRep_Tool::Degenerated(TopoDS::Edge(edges(i)))) {
                     part.edges.push_back(TopoDS::Edge(edges(i)));
-                    Bnd_Box edgeBox; BRepBndLib::Add(part.edges.back(), edgeBox);
+                    Bnd_Box edgeBox; BRepBndLib::Add(part.edges.back(), edgeBox, Standard_False);
                     edgeBox.Enlarge(2.0 * tolerance);
                     part.boxes.push_back(edgeBox);
                 }
@@ -14158,8 +14158,8 @@ bool MergedJoinForReader(const TopoDS_Shape& rebuilt, const std::vector<TopoDS_S
 // Every face of `solid` lies on a face of one of `parts` (by place, 1e-5 of the size): the parts
 // are in the solid's frame and nothing else made its faces.
 static bool EveryFaceLiesOnOneOf(const TopoDS_Shape& solid, const std::vector<TopoDS_Shape>& parts) {
-    Bnd_Box frame; BRepBndLib::Add(solid, frame);
-    for (const TopoDS_Shape& part : parts) BRepBndLib::Add(part, frame);
+    Bnd_Box frame; BRepBndLib::Add(solid, frame, Standard_False);
+    for (const TopoDS_Shape& part : parts) BRepBndLib::Add(part, frame, Standard_False);
     const double near = frame.IsVoid() ? 1.0e-6 : 1.0e-5 * std::sqrt(frame.SquareExtent());
     TopTools_IndexedMapOfShape ownFaces;
     TopExp::MapShapes(solid, TopAbs_FACE, ownFaces);
@@ -14186,6 +14186,9 @@ static bool EveryFaceLiesOnOneOf(const TopoDS_Shape& solid, const std::vector<To
 // the 64 KB limit (the 12-post slab).
 static void PartsWhoseLinesStay(const Handle(TDocStd_Document)& document, const TDF_Label& label,
                                 const TopoDS_Shape& stored, std::vector<TopoDS_Shape>& out) {
+#if DEBUG
+    if (std::getenv("SHAPEYARD_DEBUG_NO_PARTS_UNWRAP")) { out.push_back(stored); return; }
+#endif
     try {
         OCC_CATCH_SIGNALS
         core3d::composite_recipe::Record record;
@@ -14208,6 +14211,9 @@ Standard_Boolean OcctDocument::TidiedBooleanResultForShell(const TDF_Label& labe
     const std::vector<TopoDS_Face>& picked, TopoDS_Shape& tidied,
     std::vector<TopoDS_Face>& openings, std::vector<Standard_Size>& openingIndices) const noexcept {
     tidied.Nullify(); openings.clear(); openingIndices.clear();
+#if DEBUG
+    if (std::getenv("SHAPEYARD_DEBUG_JOINED_SIDE_OFF")) return Standard_False;
+#endif
     try {
         OCC_CATCH_SIGNALS
         if (![NSThread isMainThread] || myOcafDoc.IsNull() || label.IsNull()
@@ -14232,7 +14238,7 @@ Standard_Boolean OcctDocument::TidiedBooleanResultForShell(const TDF_Label& labe
         TopoDS_Shape merged;
         if (!TidyJoinKeepingLooks(*this, solid, looks, merged, &sources) || merged.IsNull()
             || merged.ShapeType() != TopAbs_SOLID) return Standard_False;
-        Bnd_Box box; BRepBndLib::Add(merged, box);
+        Bnd_Box box; BRepBndLib::Add(merged, box, Standard_False);
         const double tolerance = box.IsVoid() ? 1.0e-6 : 1.0e-5 * std::sqrt(box.SquareExtent());
         TopTools_IndexedMapOfShape faces;
         TopExp::MapShapes(merged, TopAbs_FACE, faces);
@@ -14384,7 +14390,7 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
                         PartsWhoseLinesStay(myOcafDoc, label, stored, kept);
                         gp_Trsf whole = sizeUp; whole.Multiply(toTarget);
                         for (const TopoDS_Shape& part : kept) {
-                            BRepBuilderAPI_Transform moved(part, whole, Standard_True, Standard_True);
+                            BRepBuilderAPI_Transform moved(part, whole, Standard_True, Standard_False);
                             if (!moved.IsDone() || moved.Shape().IsNull()) return false;
                             sources.push_back(moved.Shape());
                         }
@@ -14397,6 +14403,9 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
                         sourcesBuilt = addInResultFrame(tools[tool].first, toolShapes[tool].first, toolToTarget);
                     }
                 } catch (...) { sourcesBuilt = false; }
+#if DEBUG
+                if (std::getenv("SHAPEYARD_DEBUG_BATCH_TIDY_OFF")) sourcesBuilt = false;
+#endif
                 const std::vector<TopoDS_Shape>* lines = &sources;
 #if DEBUG
                 // Diagnosis switch: the tidy as it was before the Split-line rule (every flat seam merged).
