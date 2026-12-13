@@ -1080,12 +1080,12 @@ struct OcctGeometryDuplicationRequest
     // native promotion guard is retained; false keeps every composite owner
     // on the established fail-closed path.
     bool preservesAnalyticBooleanRecipe = false;
-    // Repeat copies supported authored face finishes onto new subshape labels.
+    // The copy tool maps supported face finishes onto new subshape labels.
     // Charge those labels as well as the whole-part appearance before copying.
     bool preservesAuthoredFaceMaterials = false;
     // Duplicate, Mirror, In a row, In a circle: a part whose standalone saved
     // Hole could be baked is copied as a plain solid; the source keeps its resizable Hole record.
-    // Also an ordinary saved Join/Cut/Overlap (CanBakeBooleanResultForFaceEdit):
+    // Also an ordinary saved Join/Cut/Overlap (CanDuplicateBooleanResult):
     // the copy is a plain solid of the same shape, the source keeps its recipe.
     bool copiesSavedCutAsPlainSolid = false;
 };
@@ -2649,8 +2649,8 @@ public:
     //! as PrepareBooleanResultForFaceEdit removes it for Push-pull. Read-only.
     Standard_Boolean CanBakeBooleanResultForFaceEdit(const TDF_Label& label) const noexcept;
 
-    //! The source keeps its Join, Cut or Overlap record. Duplicate makes a plain
-    //! solid and maps each supported face finish to its independent topology.
+    //! The source keeps its Join, Cut or Overlap record. Copy tools make a plain
+    //! solid and map each supported face finish to its independent topology.
     //! Never authorizes baking a record for an edit.
     Standard_Boolean CanDuplicateBooleanResult(const TDF_Label& label) const noexcept;
 

@@ -18266,11 +18266,11 @@ Standard_Boolean OcctDocument::CanUseBooleanResultAsPlainSolid(
             // Keep the exact same gate as PrepareBooleanResultForFaceEdit.
             if (!PairCaptureOriginalsAppearance(*this, label, appearance)) return Standard_False;
         } else {
-            // Only Duplicate maps the face labels before opening its command.
+            // Copy tools map the face labels before opening a command.
             // A whole-part repaint can leave an unstyled face label behind.
             // Keep checking that even a bare face belongs to this result.
-            // CaptureDuplicateFaceFinishes checks the complete scalar material,
-            // visibility and layers, then Duplicate checks the copied bindings.
+            // Each tool checks the scalar material, visibility and layers
+            // during capture, then checks the copied bindings after writing.
             if (!CaptureWholeObjectScalarAppearance(myOcafDoc, label, appearance))
                 return Standard_False;
             TDF_LabelSequence children;
@@ -18546,9 +18546,8 @@ Standard_Boolean OcctDocument::CanDuplicateGeometryDefinitions(
             }
 
             core3d::pattern_recipe_clone::Source sourceRecipe;
-            // In a row also preserves face materials, but only asks for a
-            // plain copy after the stricter face-edit check has succeeded.
-            // Duplicate alone opts in for a painted, recorded Join.
+            // Only callers that account for face materials and verify their
+            // transfer can copy a painted Join as a plain solid.
             const bool plainSavedCutCopy = request.copiesSavedCutAsPlainSolid
                 && ((core3d::retained_solid::HasRecord(source)
                         && CanBakeSavedCutForFaceEdit(source))

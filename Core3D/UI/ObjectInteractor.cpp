@@ -6066,12 +6066,12 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
             const bool savedCutCopiedPlain = (retained_solid::HasRecord(source->second)
                     && myDoc->CanBakeSavedCutForFaceEdit(source->second))
                 || (composite_recipe::HasRecord(source->second)
-                    && (myDoc->CanBakeBooleanResultForFaceEdit(source->second)
+                    && (myDoc->CanDuplicateBooleanResult(source->second)
                         // R14F-3 (25 Nov): and a Tube made along a Path.
                         || myDoc->CanCopySpatialSweepAsPlainSolid(source->second)));
             profileRequests.push_back({source->second, 1, !profile.label.IsNull(),
                                        !enclosure.label.IsNull(), !enclosure.label.IsNull(),
-                                       true, true, false, false, savedCutCopiedPlain});
+                                       true, true, false, true, savedCutCopiedPlain});
         }
         if (!myDoc->CanDuplicateGeometryDefinitions(profileRequests)) return Standard_False;
 
@@ -6143,7 +6143,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
             const bool savedCutCopiedPlain = (retained_solid::HasRecord(sourceLabel)
                     && myDoc->CanBakeSavedCutForFaceEdit(sourceLabel))
                 || (composite_recipe::HasRecord(sourceLabel)
-                    && (myDoc->CanBakeBooleanResultForFaceEdit(sourceLabel)
+                    && (myDoc->CanDuplicateBooleanResult(sourceLabel)
                         || myDoc->CanCopySpatialSweepAsPlainSolid(sourceLabel)));
             if (!myDoc->CaptureObjectNameStateForLabel(sourceLabel, profileOwner)
                 || !pattern_recipe_clone::Capture(aSourceDocument, sourceLabel, sweepLoft,
@@ -6154,9 +6154,9 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
             const bool sourceHasTreatment = !originalProfile.label.IsNull()
                 && originalProfile.label.IsAttribute(
                     retained_edge_treatment::AttributeID());
-            // R13F-1: face looks are carried only onto the copy of a plain body,
-            // whose faces map one to one through the reflection. A painted part
-            // with a recipe of its own stays refused, as before.
+            // Face finishes require a plain copy with a one-to-one reflection.
+            // A Join keeps its record on the source only. Replaying a recipe
+            // on the copy would need its own face mapping.
             if (!sourceFaceFinishes.empty()
                 && (!originalProfile.label.IsNull() || !originalEnclosure.label.IsNull()
                     || sweepLoft.family != pattern_recipe_clone::Family::None))
