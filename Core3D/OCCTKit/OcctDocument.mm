@@ -25017,6 +25017,34 @@ Standard_Boolean OcctDocument::ClearObjectVisualMaterial(
     return Standard_True;
 }
 
+namespace {
+// The face paint writer reserves tags 1...12 and makes one primitive FACE
+// binding. Once its last look is removed, that binding alone would block
+// Edit originals and every tool that checks the Join before changing it.
+// Leave legacy placement slots, named faces and any other metadata intact.
+bool IsEmptyPaintBinding(const TDF_Label& root, const TDF_Label& label) {
+    if (label.Tag() <= 12 || !label.Father().IsEqual(root)) return false;
+    for (TDF_AttributeIterator it(label); it.More(); it.Next()) {
+        const auto& id = it.Value()->ID();
+        if (id == TNaming_NamedShape::GetID()) continue;
+        if (id != TDataStd_Name::GetID()) return false;
+        const auto name = Handle(TDataStd_Name)::DownCast(it.Value());
+        if (name.IsNull() || name->Get() != TCollection_ExtendedString("FACE")) return false;
+    }
+    for (TDF_ChildIterator it(label, Standard_True); it.More(); it.Next())
+        if (it.Value().HasAttribute()) return false;
+    Handle(TNaming_NamedShape) binding;
+    if (!label.FindAttribute(TNaming_NamedShape::GetID(), binding) || binding.IsNull()
+        || binding->Evolution() != TNaming_PRIMITIVE) return false;
+    const auto face = binding->Get();
+    if (face.IsNull() || face.ShapeType() != TopAbs_FACE) return false;
+    TNaming_Iterator pair(binding);
+    if (!pair.More() || !pair.OldShape().IsNull() || !pair.NewShape().IsSame(face)) return false;
+    pair.Next();
+    return !pair.More();
+}
+} // namespace
+
 Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root) {
     if (myOcafDoc.IsNull() || !myOcafDoc->HasOpenCommand()
         || !IsEditableFreeSimpleDefinitionLabel(root)
@@ -25055,6 +25083,7 @@ Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root
     const auto visual = XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());
     const auto colors = XCAFDoc_DocumentTool::ColorTool(myOcafDoc->Main());
     if (visual.IsNull() || colors.IsNull()) return Standard_False;
+    const bool hasOriginals = composite.value && OriginalsFeature(composite.value->definition);
     for (Standard_Integer index = 1; index <= children.Length(); ++index) {
         const auto& label = children.Value(index);
         TDF_Label previous;
@@ -25070,6 +25099,11 @@ Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root
         }
         for (auto type : {XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_ColorCurv})
             colors->UnSetColor(label, type);
+        if (hasOriginals && !previous.IsNull() && IsEmptyPaintBinding(root, label)) {
+            // Same command as the repaint, so Undo restores the binding and its look together.
+            label.ForgetAttribute(TDataStd_Name::GetID());
+            label.ForgetAttribute(TNaming_NamedShape::GetID());
+        }
     }
     return Standard_True;
 }
