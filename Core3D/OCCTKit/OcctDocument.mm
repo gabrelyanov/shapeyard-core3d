@@ -3157,6 +3157,7 @@ bool ValidateAttachmentRigDocument(
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <chrono>
 #include <Standard_ErrorHandler.hxx>
 #include <TopExp.hxx>
 #include <gp_GTrsf.hxx>
@@ -13998,11 +13999,20 @@ bool SourceLineEdges(const TopoDS_Shape& result, const std::vector<TopoDS_Shape>
     TopTools_MapOfShape& kept) noexcept {
     try {
         OCC_CATCH_SIGNALS
+#if DEBUG
+        const auto started = std::chrono::steady_clock::now();
+        struct Timing { std::chrono::steady_clock::time_point at; std::size_t sources;
+            ~Timing() { std::fprintf(stderr, "SOURCE_LINE_EDGES ms=%.1f sources=%zu\n",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at).count(), sources); } }
+            timing{started, sources.size()};
+#endif
         Bnd_Box box; BRepBndLib::Add(result, box);
         for (const TopoDS_Shape& source : sources) if (!source.IsNull()) BRepBndLib::Add(source, box);
         if (box.IsVoid()) return false;
         const double tolerance = 1.0e-5 * std::sqrt(box.SquareExtent());
-        struct Part { std::vector<TopoDS_Face> faces; std::vector<TopoDS_Edge> edges; };
+        // Cost (Fable review 0a31a261 item 4): each source edge keeps its box, so the distance query
+        // runs only for edges near the point; each result face's inside point is found once.
+        struct Part { std::vector<TopoDS_Face> faces; std::vector<TopoDS_Edge> edges; std::vector<Bnd_Box> boxes; };
         std::vector<Part> parts;
         for (const TopoDS_Shape& source : sources) {
             if (source.IsNull()) return false;
@@ -14012,7 +14022,12 @@ bool SourceLineEdges(const TopoDS_Shape& result, const std::vector<TopoDS_Shape>
             TopExp::MapShapes(source, TopAbs_EDGE, edges);
             for (int i = 1; i <= faces.Extent(); ++i) part.faces.push_back(TopoDS::Face(faces(i)));
             for (int i = 1; i <= edges.Extent(); ++i)
-                if (!BRep_Tool::Degenerated(TopoDS::Edge(edges(i)))) part.edges.push_back(TopoDS::Edge(edges(i)));
+                if (!BRep_Tool::Degenerated(TopoDS::Edge(edges(i)))) {
+                    part.edges.push_back(TopoDS::Edge(edges(i)));
+                    Bnd_Box edgeBox; BRepBndLib::Add(part.edges.back(), edgeBox);
+                    edgeBox.Enlarge(2.0 * tolerance);
+                    part.boxes.push_back(edgeBox);
+                }
             parts.push_back(std::move(part));
         }
         const auto onSurfaceOf = [&](const Part& part, const gp_Pnt& point) {
@@ -14021,30 +14036,46 @@ bool SourceLineEdges(const TopoDS_Shape& result, const std::vector<TopoDS_Shape>
         };
         const auto onEdgeOf = [&](const Part& part, const gp_Pnt& point) {
             const TopoDS_Vertex at = BRepBuilderAPI_MakeVertex(point).Vertex();
-            for (const TopoDS_Edge& edge : part.edges) {
-                BRepExtrema_DistShapeShape distance(at, edge);
+            for (std::size_t index = 0; index < part.edges.size(); ++index) {
+                if (part.boxes[index].IsOut(point)) continue;
+                BRepExtrema_DistShapeShape distance(at, part.edges[index]);
                 if (distance.IsDone() && distance.Value() <= tolerance) return true;
             }
             return false;
         };
         TopTools_IndexedDataMapOfShapeListOfShape facesOfEdge;
         TopExp::MapShapesAndAncestors(result, TopAbs_EDGE, TopAbs_FACE, facesOfEdge);
+        TopTools_IndexedMapOfShape insideFaces;
+        std::vector<gp_Pnt> insidePoints;
+        const auto inside = [&](const TopoDS_Face& face, gp_Pnt& point) {
+            const Standard_Integer known = insideFaces.FindIndex(face);
+            if (known > 0) { point = insidePoints[std::size_t(known - 1)]; return true; }
+            if (!InteriorPointOfFace(face, point, false)) return false;
+            insideFaces.Add(face);
+            insidePoints.push_back(point);
+            return true;
+        };
+        // A flat face may be stored as a trimmed plane (Fable review 0a31a261 item 3): ask the adaptor.
+        const auto planeAxis = [](const TopoDS_Face& face, gp_Ax1& axis) {
+            const BRepAdaptor_Surface surface(face, Standard_False);
+            if (surface.GetType() != GeomAbs_Plane) return false;
+            axis = surface.Plane().Axis();
+            return true;
+        };
         for (int i = 1; i <= facesOfEdge.Extent(); ++i) {
             const TopTools_ListOfShape& beside = facesOfEdge.FindFromIndex(i);
             if (beside.Extent() != 2) continue;
             const TopoDS_Face first = TopoDS::Face(beside.First()), second = TopoDS::Face(beside.Last());
-            const Handle(Geom_Plane) plane1 = Handle(Geom_Plane)::DownCast(BRep_Tool::Surface(first));
-            const Handle(Geom_Plane) plane2 = Handle(Geom_Plane)::DownCast(BRep_Tool::Surface(second));
+            gp_Ax1 axis1, axis2;
             // Only an edge between two flat faces in one plane can be merged away.
-            if (plane1.IsNull() || plane2.IsNull()
-                || !plane1->Axis().IsParallel(plane2->Axis(), Precision::Angular())) continue;
+            if (!planeAxis(first, axis1) || !planeAxis(second, axis2)
+                || !axis1.IsParallel(axis2, Precision::Angular())) continue;
             const TopoDS_Edge edge = TopoDS::Edge(facesOfEdge.FindKey(i));
             if (BRep_Tool::Degenerated(edge)) continue;
             BRepAdaptor_Curve curve(edge);
             const gp_Pnt middle = curve.Value(0.5 * (curve.FirstParameter() + curve.LastParameter()));
             gp_Pnt inFirst, inSecond;
-            if (!InteriorPointOfFace(first, inFirst, false) || !InteriorPointOfFace(second, inSecond, false))
-                return false;
+            if (!inside(first, inFirst) || !inside(second, inSecond)) return false;
             for (const Part& part : parts) {
                 if (onEdgeOf(part, middle) && onSurfaceOf(part, inFirst) && onSurfaceOf(part, inSecond)) {
                     kept.Add(edge);
