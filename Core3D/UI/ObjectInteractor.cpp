@@ -2048,13 +2048,13 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 const bool savedCutCopiedPlain = (retained_solid::HasRecord(label)
                         && myDoc->CanBakeSavedCutForFaceEdit(label))
                     || (composite_recipe::HasRecord(label)
-                        && (myDoc->CanBakeBooleanResultForFaceEdit(label)
+                        && (myDoc->CanDuplicateBooleanResult(label)
                             || myDoc->CanCopySpatialSweepAsPlainSolid(label)));
 #if DEBUG
                 g_duplicatePlainBits = (retained_solid::HasRecord(label) ? 1 : 0)
                     | (myDoc->CanBakeSavedCutForFaceEdit(label) ? 2 : 0)
                     | (composite_recipe::HasRecord(label) ? 4 : 0)
-                    | (myDoc->CanBakeBooleanResultForFaceEdit(label) ? 8 : 0)
+                    | (myDoc->CanDuplicateBooleanResult(label) ? 8 : 0)
                     | (savedCutCopiedPlain ? 16 : 0);
 #endif
                 CORE3D_DUPLICATE_STEP(21);

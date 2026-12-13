@@ -18204,6 +18204,16 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
 
 Standard_Boolean OcctDocument::CanBakeBooleanResultForFaceEdit(
     const TDF_Label& label) const noexcept {
+    return CanUseBooleanResultAsPlainSolid(label, false);
+}
+
+Standard_Boolean OcctDocument::CanDuplicateBooleanResult(
+    const TDF_Label& label) const noexcept {
+    return CanUseBooleanResultAsPlainSolid(label, true);
+}
+
+Standard_Boolean OcctDocument::CanUseBooleanResultAsPlainSolid(
+    const TDF_Label& label, bool copyFaceFinishes) const noexcept {
     try {
         OCC_CATCH_SIGNALS
         if (![NSThread isMainThread] || myOcafDoc.IsNull() || label.IsNull()
@@ -18236,26 +18246,50 @@ Standard_Boolean OcctDocument::CanBakeBooleanResultForFaceEdit(
             || !core3d::sweep_persistence::Read(myOcafDoc, label, sweep) || !sweep.label.IsNull()
             || !core3d::loft_persistence::Read(myOcafDoc, label, loft) || !loft.label.IsNull())
             return Standard_False;
-        // The same rule PrepareBooleanResultForFaceEdit applies before it
-        // removes the record, so an admitted Bevel is never refused at Apply.
         core3d::composite_recipe::Record record;
-        OcctScalarAppearanceState appearance;
+        const bool read = core3d::composite_recipe::Read(myOcafDoc, label, record)
+            && record.value && !record.label.IsNull();
 #if DEBUG
-        core3d::g_bakeSavedCutRefusal = "brecords";
-        if (core3d::composite_recipe::Read(myOcafDoc, label, record) && record.value && !record.label.IsNull())
-            core3d::g_bakeSavedCutRefusal = record.value->definition.nodes.size() != 3
+        core3d::g_bakeSavedCutRefusal = !read ? "bnorecord"
+            : record.value->definition.nodes.size() != 3
                 ? "bnodes" + std::to_string(record.value->definition.nodes.size())
                 : !OriginalsFeature(record.value->definition) ? "boriginals"
                 : record.label.IsAttribute(core3d::retained_edge_treatment::AttributeID()) ? "brecordedge"
-                : !PairCaptureOriginalsAppearance(*this, label, appearance) ? "bappearance" : "bok";
-        else core3d::g_bakeSavedCutRefusal = "bnorecord";
+                : "bappearance";
 #endif
-        return core3d::composite_recipe::Read(myOcafDoc, label, record)
-            && record.value && !record.label.IsNull()
-            && record.value->definition.nodes.size() == 3
-            && OriginalsFeature(record.value->definition)
-            && !record.label.IsAttribute(core3d::retained_edge_treatment::AttributeID())
-            && PairCaptureOriginalsAppearance(*this, label, appearance);
+        if (!read || record.value->definition.nodes.size() != 3
+            || !OriginalsFeature(record.value->definition)
+            || record.label.IsAttribute(core3d::retained_edge_treatment::AttributeID()))
+            return Standard_False;
+        OcctScalarAppearanceState appearance;
+        if (!copyFaceFinishes) {
+            // Keep the exact same gate as PrepareBooleanResultForFaceEdit.
+            if (!PairCaptureOriginalsAppearance(*this, label, appearance)) return Standard_False;
+        } else {
+            // Only Duplicate maps the face labels before opening its command.
+            // Admit just material-bearing faces of this result beside its record.
+            // CaptureDuplicateFaceFinishes checks the complete scalar material,
+            // visibility and layers, then Duplicate checks the copied bindings.
+            if (!CaptureWholeObjectScalarAppearance(myOcafDoc, label, appearance))
+                return Standard_False;
+            TDF_LabelSequence children;
+            XCAFDoc_ShapeTool::GetSubShapes(label, children);
+            if (children.Length() > core3d::profile::MaximumLabels) return Standard_False;
+            const auto shapes = XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
+            for (int i = 1; i <= children.Length(); ++i) {
+                const auto& child = children.Value(i);
+                if (child.IsEqual(record.label)) continue;
+                const auto face = XCAFDoc_ShapeTool::GetShape(child);
+                XCAFDoc_VisMaterialPBR material;
+                if (face.IsNull() || face.ShapeType() != TopAbs_FACE
+                    || shapes.IsNull() || !shapes->IsSubShape(label, face)
+                    || !TryPBRMaterialForLabel(child, material)) return Standard_False;
+            }
+        }
+#if DEBUG
+        core3d::g_bakeSavedCutRefusal = "bok";
+#endif
+        return Standard_True;
     } catch (...) {
         return Standard_False;
     }
@@ -18501,7 +18535,7 @@ Standard_Boolean OcctDocument::CanDuplicateGeometryDefinitions(
                 && ((core3d::retained_solid::HasRecord(source)
                         && CanBakeSavedCutForFaceEdit(source))
                     || (core3d::composite_recipe::HasRecord(source)
-                        && (CanBakeBooleanResultForFaceEdit(source)
+                        && (CanUseBooleanResultAsPlainSolid(source, request.preservesAuthoredFaceMaterials)
                             // R14F-3: a Tube made along a Path is copied plain too.
                             || CanCopySpatialSweepAsPlainSolid(source))));
             if (!core3d::pattern_recipe_clone::Capture(myOcafDoc, source, sourceRecipe,

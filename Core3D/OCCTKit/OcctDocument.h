@@ -2649,6 +2649,10 @@ public:
     //! as PrepareBooleanResultForFaceEdit removes it for Push-pull. Read-only.
     Standard_Boolean CanBakeBooleanResultForFaceEdit(const TDF_Label& label) const noexcept;
 
+    //! Duplicate keeps the original record and maps each supported face finish
+    //! onto independent topology. Never authorizes baking a record for an edit.
+    Standard_Boolean CanDuplicateBooleanResult(const TDF_Label& label) const noexcept;
+
     //! Either of the two bakeable records above.
     Standard_Boolean CanBakeRecordForFaceEdit(const TDF_Label& label) const noexcept {
         return CanBakeSavedCutForFaceEdit(label) || CanBakeBooleanResultForFaceEdit(label);
@@ -2763,6 +2767,8 @@ public:
     void NotifyChanges();
 
 private:
+  Standard_Boolean CanUseBooleanResultAsPlainSolid(
+      const TDF_Label& label, bool copyFaceFinishes) const noexcept;
   // Delete validates only its complete D2 member set. All public capture
   // callers retain the existing whole-document free-root admission.
   Standard_Boolean CapturePatternLabelsForScope(
