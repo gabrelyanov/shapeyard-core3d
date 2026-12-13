@@ -3454,10 +3454,11 @@ Standard_Boolean DuplicateFaceFinishesMatch(
             // stored (the part went back on release). Refused here, reason 3.
             if (isScale && !several && _manipulator->ActiveMode() == AIS_MM_ScalingUniform
                 && retained_solid::HasRecord(label)) {
-                const gp_Pnt centre = _manipulator->Position().Location();
-                const gp_XYZ origin = object.Value()->LocalTransformation().TranslationPart();
-                const double reach = std::max(1.0, origin.Modulus());
-                if ((centre.XYZ() - origin).Modulus() > 1e-7 * reach) { return 3; }
+                // CTO 09:10 13 Dec, option (c): a handle at the middle of the part's box (where
+                // the handles sit) is stored as a size about that middle; only a centre that is
+                // neither the origin nor the middle is still refused.
+                gp_Pnt middle;
+                if (roundScaleCentreRoute(object.Value(), middle) == RoundScaleCentre::Neither) { return 3; }
             }
             // A one-axis stretch of one holed part is stored by turning the hole into plain
             // shape (finishInteraction, bakeSavedCut); a hole that cannot be turned is refused.
@@ -3483,9 +3484,41 @@ Standard_Boolean DuplicateFaceFinishesMatch(
             && retained_solid::HasRecord(source->second);
     }
 
+    ObjectInteractor::RoundScaleCentre ObjectInteractor::roundScaleCentreRoute(
+        const Handle(AIS_InteractiveObject)& object, gp_Pnt& middle) const {
+        if (_manipulator.IsNull() || object.IsNull()) { return RoundScaleCentre::Neither; }
+        const gp_Pnt centre = _manipulator->Position().Location();
+        const gp_XYZ origin = object->LocalTransformation().TranslationPart();
+        if ((centre.XYZ() - origin).Modulus() <= 1e-7 * std::max(1.0, origin.Modulus())) {
+            return RoundScaleCentre::Origin;
+        }
+        // The middle of the same box Core3DManipulator::Attach puts the handles at.
+        Bnd_Box box;
+        object->BoundingBox(box);
+        if (box.IsVoid()) { return RoundScaleCentre::Neither; }
+        double x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+        box.Get(x0, y0, z0, x1, y1, z1);
+        middle = gp_Pnt((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5);
+        const double reach = std::max({1.0, origin.Modulus(), middle.XYZ().Modulus()});
+        return centre.Distance(middle) <= 1e-7 * reach ? RoundScaleCentre::Middle : RoundScaleCentre::Neither;
+    }
+
+    void ObjectInteractor::noteRoundScaleRoute() {
+        _roundScaleAdmittedAtOrigin = false;
+        _roundScaleAboutMiddle = false;
+        if (!isRoundScaleOfOneHoledPart()) { return; }
+        gp_Pnt middle;
+        switch (roundScaleCentreRoute(_manipulator->Objects()->First(), middle)) {
+            case RoundScaleCentre::Origin: _roundScaleAdmittedAtOrigin = true; break;
+            case RoundScaleCentre::Middle: _roundScaleAboutMiddle = true; _roundScaleMiddle = middle; break;
+            case RoundScaleCentre::Neither: break;
+        }
+    }
+
     bool ObjectInteractor::startTransformManipulator(const int theX, const int theY) {
         _handleDragRefusedThisTouch = false;
         _roundScaleAdmittedAtOrigin = false;
+        _roundScaleAboutMiddle = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
 		if (hasUnresolvedEdit()) { return false; }
 		if (ManipulatorRequiresBRepModeling(_manipulatorType)
@@ -3517,8 +3550,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                     return true;
                 }
                 // Not refused: for the round handle on one holed part that means its centre is
-                // the part's origin (reason 3), so the lift follows this decision.
-                _roundScaleAdmittedAtOrigin = isRoundScaleOfOneHoledPart();
+                // the part's origin or the middle of its box (reason 3); the lift follows this.
+                noteRoundScaleRoute();
                 _manipulator->StartTransform(theX, theY, myView, myContext);
 				_manipulatorGestureActive = true;
                 return true;
@@ -3745,6 +3778,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
             }
             _handleDragRefusedThisTouch = false;
             _roundScaleAdmittedAtOrigin = false;
+            _roundScaleAboutMiddle = false;
             if (_debugNextReplayCentreNudge != 0.0) {
                 const Handle(Core3DManipulatorObjectSequence) objects = _manipulator->Objects();
                 if (!objects.IsNull() && objects->Size() >= 1) {
@@ -3766,7 +3800,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 myContext->ClearDetected(Standard_False);
                 return true;
             }
-            _roundScaleAdmittedAtOrigin = isRoundScaleOfOneHoledPart();
+            noteRoundScaleRoute();
             _manipulator->StartTransform(
                 points.front()[0], points.front()[1], myView, myContext);
             _manipulatorGestureActive = _manipulator->HasActiveTransformation();
@@ -3921,8 +3955,9 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         _handleDragRefusedThisTouch = false;
         struct AdmittedReset final {
             bool& admitted;
-            ~AdmittedReset() noexcept { admitted = false; }
-        } admittedReset{_roundScaleAdmittedAtOrigin};
+            bool& aboutMiddle;
+            ~AdmittedReset() noexcept { admitted = false; aboutMiddle = false; }
+        } admittedReset{_roundScaleAdmittedAtOrigin, _roundScaleAboutMiddle};
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         sGestureFinishStage = 1;
         struct StageReset final { ~StageReset() noexcept { sGestureFinishStage = 0; } } aStageReset;
@@ -4154,6 +4189,21 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                             // The whole-gesture change must give the stored transform from the old
                             // one (PrepareCollectiveGroupOrigin compares them for a Scale).
                             request.collectiveWorldDelta = exact * before.transform.Inverted();
+                        } else if (_roundScaleAboutMiddle) {
+                            // CTO 09:10 13 Dec, option (c): the handle sat at the middle of the part's
+                            // box. Store the size about that middle: the same rotation, the new scale
+                            // factor, the place moved by the matching amount (OrdinaryEditController
+                            // ScaledAboutPresentationMiddle). The same as By numbers then Move.
+                            const double k0 = before.transform.ScaleFactor();
+                            const double ratio = k0 == 0.0 ? 1.0 : request.transform.ScaleFactor() / k0;
+                            const gp_XYZ middle = _roundScaleMiddle.XYZ();
+                            const gp_XYZ place = middle + (before.transform.TranslationPart() - middle) * ratio;
+                            exact.SetTranslationPart(gp_Vec(place));
+                            request.transform = exact;
+                            if (TransformDiffers(change.first->LocalTransformation(), exact)) {
+                                change.first->SetLocalTransformation(exact);
+                            }
+                            request.collectiveWorldDelta = exact * before.transform.Inverted();
                         }
                     } else if (activeMode == AIS_MM_Scaling) {
                         // M14-1 (build 12 matrix): a one-axis Scale handle rebuilds the solid,
@@ -4253,6 +4303,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         GeometrySnapTerminalNotification notification{*this};
         _handleDragRefusedThisTouch = false;
         _roundScaleAdmittedAtOrigin = false;
+        _roundScaleAboutMiddle = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         if (_manipulatorGestureActive && !_manipulator.IsNull()) {
             NoteGestureDropped("cancel", int(_manipulator->ActiveMode()),
