@@ -6069,6 +6069,9 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                     && (myDoc->CanDuplicateBooleanResult(source->second)
                         // R14F-3 (25 Nov): and a Tube made along a Path.
                         || myDoc->CanCopySpatialSweepAsPlainSolid(source->second)));
+            // Mirror preserves face materials even when there are none to transfer.
+            // Older repaints can leave a bare face label. Use the same copy rule
+            // here, after building the preview and again at Apply.
             profileRequests.push_back({source->second, 1, !profile.label.IsNull(),
                                        !enclosure.label.IsNull(), !enclosure.label.IsNull(),
                                        true, true, false, true, savedCutCopiedPlain});
@@ -6465,7 +6468,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 			aSourceLabels.push_back({aSource.label, 1, !aSource.profileOwner.object.profile.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
-                                        true, true, false, !aSource.sourceFaceFinishes.empty(),
+                                        true, true, false, true,
                                         aSource.sweepLoft.plainSavedCutCopy});
 		}
 		if (!myDoc->CanDuplicateGeometryDefinitions(aSourceLabels)) {
@@ -8148,7 +8151,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 				aSourceLabels.push_back({aSource.label, 1, !aSource.profileOwner.object.profile.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
-                                        true, true, false, !aSource.sourceFaceFinishes.empty(),
+                                        true, true, false, true,
                                         aSource.sweepLoft.plainSavedCutCopy});
 			}
 		} catch (...) {
