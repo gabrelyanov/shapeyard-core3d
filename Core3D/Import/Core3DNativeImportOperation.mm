@@ -2747,8 +2747,26 @@ void ImportOBJ(
     }
     // A zero-area triangle (a corner named twice, or three corners on one line) covers no surface: it is left out
     // instead of refusing the whole file (measure, 13 Dec 2026). A file left with no triangle says it has no shape.
+    // A face written twice (same corners, same facing; by position, since an OBJ often writes each face's corners
+    // apart) is kept once, as in the STL reader (Fable e365039e follow-up 6); a reversed copy is kept.
     std::vector<std::array<std::uint32_t, 3>> kept;
     kept.reserve(indexCount / 3);
+    std::set<std::array<double, 9>> seenFaces;
+    const auto firstTime = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+        const std::array<std::uint32_t, 3> corners{a, b, c};
+        std::size_t start = 0;
+        for (std::size_t corner = 1; corner < 3; ++corner) {
+            const gp_Pnt& p = points[corners[corner]];
+            const gp_Pnt& q = points[corners[start]];
+            if (std::make_tuple(p.X(), p.Y(), p.Z()) < std::make_tuple(q.X(), q.Y(), q.Z())) start = corner;
+        }
+        std::array<double, 9> key{};
+        for (std::size_t corner = 0; corner < 3; ++corner) {
+            const gp_Pnt& p = points[corners[(start + corner) % 3]];
+            key[corner * 3] = p.X(); key[corner * 3 + 1] = p.Y(); key[corner * 3 + 2] = p.Z();
+        }
+        return seenFaces.insert(key).second;
+    };
     for (std::size_t triangle = 0; triangle < indexCount / 3; ++triangle) {
         ThrowIfCancelled(state);
         const std::uint32_t a = indices[triangle * 3];
@@ -2759,6 +2777,7 @@ void ImportOBJ(
             gp_Vec(points[a], points[c]));
         if (!std::isfinite(cross.SquareMagnitude())
             || cross.SquareMagnitude() <= 1.0e-24) continue;
+        if (!firstTime(a, b, c)) continue;
         kept.push_back({a, b, c});
     }
     if (kept.empty()) {
