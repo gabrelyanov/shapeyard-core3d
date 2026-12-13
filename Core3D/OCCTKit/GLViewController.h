@@ -212,6 +212,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)debugRequestRender;
 //! R14F-5 check: ends a held handle drag the way touchesCancelled does. YES when it was resolved as a lift.
 - (BOOL)debugResolveCancelledRawTouch;
+//! R14F-5 check: a second finger goes down at a drawable point while the first may hold a handle
+//! drag; runs exactly the engine side of touchesBegan for a touch that is not the first.
+- (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point;
 - (void)debugSetDuplicateCommitMode:(NSInteger)mode;
 - (void)debugSetMaximumDisplayTraversalNodes:(NSUInteger)limit;
 - (void)debugSetMaximumLeafPresentations:(NSUInteger)limit;

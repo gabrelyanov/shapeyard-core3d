@@ -1178,6 +1178,76 @@ namespace core3d {
 		// (shared with the flat Bevel).
 		using plane_frames::SettlePlaneFramesForFile;
 
+		// A face can hold a lone point as well as its outlines: where a ball only
+		// touches a flat face, the cut leaves the ball's pole as such a point on the
+		// curved face. The document stores no point directly under a face, so a pull
+		// of a part like that was refused at Apply (cube minus sphere notch, CTO
+		// 12 Dec, C4). Leave those points out the way Join and Subtract already do
+		// (DropLooseBooleanPieces): rebuild only the faces, shells and solids above
+		// them, each built FORWARD at the origin and then given back its own
+		// orientation and placement.
+		TopoDS_Shape WithoutPointsOnFaces(
+			const TopoDS_Shape& shape, Standard_Integer& dropped) {
+			if (shape.IsNull() || shape.ShapeType() > TopAbs_FACE) return shape;
+			const Standard_Boolean isFace = shape.ShapeType() == TopAbs_FACE;
+			Standard_Boolean changed = Standard_False;
+			std::vector<TopoDS_Shape> kept;
+			for (TopoDS_Iterator child(shape, Standard_False, Standard_False);
+				child.More(); child.Next()) {
+				const TopoDS_Shape& value = child.Value();
+				if (isFace && value.ShapeType() == TopAbs_VERTEX) {
+					++dropped;
+					changed = Standard_True;
+					continue;
+				}
+				const TopoDS_Shape made = isFace
+					? value : WithoutPointsOnFaces(value, dropped);
+				if (!made.IsEqual(value)) changed = Standard_True;
+				kept.push_back(made);
+			}
+			if (!changed) return shape;
+			TopoDS_Shape copy = shape.EmptyCopied();
+			copy.Orientation(TopAbs_FORWARD);
+			copy.Location(TopLoc_Location());
+			BRep_Builder builder;
+			for (const TopoDS_Shape& value : kept) builder.Add(copy, value);
+			copy.Closed(shape.Closed());
+			copy.Orientable(shape.Orientable());
+			copy.Location(shape.Location());
+			copy.Orientation(shape.Orientation());
+			return copy;
+		}
+
+		// The cleaned shape is used only when it is still one valid solid of the
+		// same volume; otherwise the original goes on and is judged as before.
+		TopoDS_Shape WithoutLoosePointsOnFaces(const TopoDS_Shape& shape) noexcept {
+			try {
+				OCC_CATCH_SIGNALS
+				Standard_Integer dropped = 0;
+				const TopoDS_Shape cleaned = WithoutPointsOnFaces(shape, dropped);
+				if (dropped == 0 || cleaned.IsNull()) return shape;
+				Standard_Integer solids = 0;
+				for (TopExp_Explorer solid(cleaned, TopAbs_SOLID); solid.More();
+					solid.Next()) {
+					++solids;
+				}
+				GProp_GProps before;
+				GProp_GProps after;
+				BRepGProp::VolumeProperties(shape, before);
+				BRepGProp::VolumeProperties(cleaned, after);
+				const Standard_Real scale =
+					std::max(1.0, std::abs(before.Mass()));
+				if (solids != 1
+					|| std::abs(after.Mass() - before.Mass()) > 1.0e-6 * scale
+					|| !BRepCheck_Analyzer(cleaned, Standard_True).IsValid()) {
+					return shape;
+				}
+				return cleaned;
+			} catch (...) {
+				return shape;
+			}
+		}
+
 		// The saved file holds shapes in the binary format, and a few values come
 		// back from it changed only in sign (a -0 direction component reads as 0),
 		// which changes a face's fingerprint after a reopen. Keep the result exactly
@@ -2387,6 +2457,7 @@ namespace core3d {
 				return Standard_False;
 			}
 
+			candidateShape = WithoutLoosePointsOnFaces(candidateShape);
 			Standard_Integer fileStableWhy = 0;
 			if (!FileStableResult(candidateShape, fileStableWhy)) {
 #ifdef DEBUG
