@@ -1179,7 +1179,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 		if (!_manipulator.IsNull()
 			&& (_manipulatorGestureActive
 				|| _manipulator->HasActiveTransformation())) {
-			cancelInteraction();
+			// R14F-5: a Move/Scale drag still under the finger is kept, not thrown away.
+			if (settleHeldDrag() && hasUnresolvedEdit()) { return; }
 		}
 		AIS_ListOfInteractive objects;
 		myContext->DisplayedObjects(AIS_KOI_Shape, -1, objects);
@@ -2048,13 +2049,13 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 const bool savedCutCopiedPlain = (retained_solid::HasRecord(label)
                         && myDoc->CanBakeSavedCutForFaceEdit(label))
                     || (composite_recipe::HasRecord(label)
-                        && (myDoc->CanBakeBooleanResultForFaceEdit(label)
+                        && (myDoc->CanDuplicateBooleanResult(label)
                             || myDoc->CanCopySpatialSweepAsPlainSolid(label)));
 #if DEBUG
                 g_duplicatePlainBits = (retained_solid::HasRecord(label) ? 1 : 0)
                     | (myDoc->CanBakeSavedCutForFaceEdit(label) ? 2 : 0)
                     | (composite_recipe::HasRecord(label) ? 4 : 0)
-                    | (myDoc->CanBakeBooleanResultForFaceEdit(label) ? 8 : 0)
+                    | (myDoc->CanDuplicateBooleanResult(label) ? 8 : 0)
                     | (savedCutCopiedPlain ? 16 : 0);
 #endif
                 CORE3D_DUPLICATE_STEP(21);
@@ -2151,7 +2152,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         // Round 10 F11: the step is that width rounded UP to 0.1 mm, so a copy
         // of a 5.998 mm part lands 6 mm along, not at 180,998 mm.
         const double widthMillimetres = w * metersPerUnit * 1000.0;
-        const double stepMillimetres = std::max(1.0, std::ceil(widthMillimetres * 10.0 - 1e-6) / 10.0);
+        // Both bounds of a turned part can carry numerical noise. Snap widths
+        // within one millionth of a millimetre of a tenth to that tenth in
+        // every document unit, then keep the normal round-up and 1 mm floor.
+        constexpr double widthToleranceMM = 1e-6;
+        const double stepMillimetres = std::max(1.0,
+            std::ceil((widthMillimetres - widthToleranceMM) * 10.0) / 10.0);
         const double nudge = stepMillimetres / (1000.0 * metersPerUnit);
         if (!std::isfinite(nudge) || nudge <= 0.0
             || nudge > limits::kMaximumModelCoordinateMagnitude) { return; }
@@ -2843,7 +2849,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 		if (!_manipulator.IsNull()
 			&& (_manipulatorGestureActive
 				|| _manipulator->HasActiveTransformation())) {
-			cancelInteraction();
+			// R14F-5: a tool change under the finger keeps a Move/Scale drag that has
+			// moved (one Undo step) instead of throwing it away. Its publication repairs
+			// the gizmo for the old tool; the new tool is applied below as after a lift.
+			// An edit it leaves unresolved keeps the old tool (the caller's post-set
+			// equality check fails closed, as for the barriers above).
+			if (settleHeldDrag() && hasUnresolvedEdit()) { return; }
 		}
 		if (ManipulatorRequiresBRepModeling(type)
 			&& !SelectionSupportsBRepModeling(myContext, myDoc)
@@ -3698,6 +3709,9 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     // 1 = before the change check, 2 = before the per-part checks,
     // 3 = before the request is built, 4 = handed to the edit controller.
     static int sGestureFinishStage = 0;
+    // Set while a touch-up that changed nothing (a tap on a handle, a drag back to
+    // where it began) cancels: nothing shown was lost, so it is noted as detail 0.
+    static bool sGestureCancelUnchanged = false;
     // The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by
     // "+", read by the app's UI-test telemetry (no "-" in it). Main thread only.
     static char sGestureDropTrace[320] = "";
@@ -3817,6 +3831,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 					|| !presentation->Shape().IsEqual(cached->second);
 			}
 			if (!didChange) {
+				sGestureCancelUnchanged = true;
+				struct UnchangedReset final { ~UnchangedReset() noexcept { sGestureCancelUnchanged = false; } } aUnchangedReset;
 				cancelInteraction();
 				return;
 			}
@@ -3983,12 +3999,38 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         }
     }
 
+    bool ObjectInteractor::settleHeldDrag() {
+        // sGestureFinishStage != 0: called from inside finishInteraction (its edit
+        // controller's repair or publication); finishing again there would only be
+        // refused as Busy, so it is cancelled exactly as before.
+        if (sGestureFinishStage != 0 || hasUnresolvedEdit()
+            || !_manipulatorGestureActive || _manipulator.IsNull()
+            || !_manipulator->IsAttached() || !_manipulator->HasActiveMode()
+            || !_manipulator->HasActiveTransformation()) {
+            cancelInteraction();
+            return false;
+        }
+        const AIS_ManipulatorMode aMode = _manipulator->ActiveMode();
+        const bool isMove = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeMoveRotate
+            && (aMode == AIS_MM_Translation || aMode == AIS_MM_TranslationPlane);
+        const bool isScale = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeScale
+            && (aMode == AIS_MM_Scaling || aMode == AIS_MM_ScalingUniform);
+        if (!isMove && !isScale) {
+            cancelInteraction();
+            return false;
+        }
+        // Not a drop: the app's editor_gesture_dropped report ignores this site.
+        NoteGestureTrace("kept-on-cancel", int(aMode), 1);
+        finishInteraction();
+        return true;
+    }
+
     void ObjectInteractor::cancelInteraction() {
         GeometrySnapTerminalNotification notification{*this};
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         if (_manipulatorGestureActive && !_manipulator.IsNull()) {
             NoteGestureDropped("cancel", int(_manipulator->ActiveMode()),
-                               _manipulator->HasActiveTransformation() ? 1 : 0);
+                               !sGestureCancelUnchanged && _manipulator->HasActiveTransformation() ? 1 : 0);
         }
 		if (hasUnresolvedEdit()) {
 			_manipulatorGestureActive = false;

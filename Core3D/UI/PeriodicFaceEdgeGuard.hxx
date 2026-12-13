@@ -71,6 +71,7 @@ inline TopoDS_Shape GuardedSimplifyResult(const TopoDS_Shape& shape, const Stand
     unify.AllowInternalEdges(Standard_False);
     KeepPeriodicFaceEdges(unify, shape);
     unify.Build();
+    if (unify.Shape().IsNull()) return shape;
     return unify.Shape();
 }
 
