@@ -30,6 +30,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+//! The reason the newest touch's Move or Scale handle was refused at touch-down (1 several parts and
+//! one has a saved hole, 2 a one-way stretch of a swept part, 3 the round Scale handle on a holed
+//! part; 0 none), and clears it. Declared here so the app calls it directly: a build without it does
+//! not compile. Main thread only.
+FOUNDATION_EXTERN int ShapeyardTakeHandleDragRefusal(void);
+//! The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by "+", or "none". Read by
+//! the app's dropped-drag report. Main thread only.
+FOUNDATION_EXTERN const char *ShapeyardDebugGestureDropTrace(void);
+
 //! Native-only history witness. Providers cannot construct or serialize it.
 __attribute__((objc_subclassing_restricted))
 @interface Core3DModelingPlanHistory : NSObject
