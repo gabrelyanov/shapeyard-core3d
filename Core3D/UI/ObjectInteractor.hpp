@@ -223,6 +223,8 @@ namespace core3d {
         //! has a saved cut; 2 = a one-axis stretch of a sweep, loft or unbakeable saved cut;
         //! 3 = the round Scale handle on a holed part, centred off the part's origin).
         int handleDragRefusal() const;
+        //! The round Scale handle on exactly one part that has a saved hole.
+        bool isRoundScaleOfOneHoledPart() const;
         void finishInteraction();
         void cancelInteraction();
         //! R14F-5: something outside the touch ends a held handle drag (tool change, selection
@@ -246,6 +248,9 @@ namespace core3d {
         //! R14F-5 check: the next replay stops before its lift, the handle still held,
         //! so the check can end the drag itself (a touch UIKit cancels).
         void debugSetReplayLeavesGestureHeld(bool held) noexcept { _debugReplayLeavesGestureHeld = held; }
+        //! dc163dc4 review follow-up 1 check: the next replay moves the handles' centre along its X
+        //! axis by this fraction of the touch-down limit (1e-7 x the part's reach), as rounding would.
+        void debugSetNextReplayCentreNudge(double fractionOfLimit) noexcept { _debugNextReplayCentreNudge = fractionOfLimit; }
         //! A drawable pixel where hit detection finds this handle (mode as debugReplayGesture,
         //! axis ignored for the round Scale handle), walking out from the handles' centre on
         //! screen. Sets the replay's fixed camera first. false when no pixel finds it.
@@ -761,6 +766,12 @@ namespace core3d {
 		// Set when this touch's handle drag was refused at touch-down: the touch is
 		// used up (no camera turn) until the next touch-down.
 		bool _handleDragRefusedThisTouch = false;
+		// The round Scale handle on one part with a saved hole was admitted at touch-down as
+		// centred on the part's origin: the lift then stores exactly "same place, new scale".
+		bool _roundScaleAdmittedAtOrigin = false;
+#ifdef DEBUG
+		double _debugNextReplayCentreNudge = 0.0;
+#endif
 #ifdef DEBUG
         bool _debugGestureTraceActive = false;
         bool _debugReplayLeavesGestureHeld = false;

@@ -13411,6 +13411,12 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         && [GLController debugBeginSecondRawTouchAtDrawablePoint:point];
 }
 
+- (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit {
+    if (![NSThread isMainThread] || GLController.viewer == nullptr) { return; }
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor != nullptr) { interactor->debugSetNextReplayCentreNudge(fractionOfLimit); }
+}
+
 - (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
     axis:(NSInteger)axis {
     if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return nil; }

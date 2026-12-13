@@ -3472,8 +3472,20 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         return 0;
     }
 
+    bool ObjectInteractor::isRoundScaleOfOneHoledPart() const {
+        if (_manipulator.IsNull() || !_manipulator->HasActiveMode()
+            || _manipulatorType != PrimitiveManipulatorType::PrimitiveGizmoTypeScale
+            || _manipulator->ActiveMode() != AIS_MM_ScalingUniform) { return false; }
+        const Handle(Core3DManipulatorObjectSequence) objects = _manipulator->Objects();
+        if (objects.IsNull() || objects->Size() != 1) { return false; }
+        const auto source = _manipulatorSourceLabels.find(objects->First().get());
+        return source != _manipulatorSourceLabels.end() && !source->second.IsNull()
+            && retained_solid::HasRecord(source->second);
+    }
+
     bool ObjectInteractor::startTransformManipulator(const int theX, const int theY) {
         _handleDragRefusedThisTouch = false;
+        _roundScaleAdmittedAtOrigin = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
 		if (hasUnresolvedEdit()) { return false; }
 		if (ManipulatorRequiresBRepModeling(_manipulatorType)
@@ -3504,6 +3516,9 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                     _handleDragRefusedThisTouch = true;
                     return true;
                 }
+                // Not refused: for the round handle on one holed part that means its centre is
+                // the part's origin (reason 3), so the lift follows this decision.
+                _roundScaleAdmittedAtOrigin = isRoundScaleOfOneHoledPart();
                 _manipulator->StartTransform(theX, theY, myView, myContext);
 				_manipulatorGestureActive = true;
                 return true;
@@ -3729,6 +3744,19 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 return false;
             }
             _handleDragRefusedThisTouch = false;
+            _roundScaleAdmittedAtOrigin = false;
+            if (_debugNextReplayCentreNudge != 0.0) {
+                const Handle(Core3DManipulatorObjectSequence) objects = _manipulator->Objects();
+                if (!objects.IsNull() && objects->Size() >= 1) {
+                    const gp_XYZ origin = objects->First()->LocalTransformation().TranslationPart();
+                    const double reach = std::max(1.0, origin.Modulus());
+                    gp_Ax2 nudged = _manipulator->Position();
+                    nudged.SetLocation(gp_Pnt(origin).Translated(
+                        gp_Vec(nudged.XDirection()) * (_debugNextReplayCentreNudge * 1e-7 * reach)));
+                    _manipulator->SetPosition(nudged);
+                }
+                _debugNextReplayCentreNudge = 0.0;
+            }
             if (const int refusal = handleDragRefusal()) {
                 // The same touch-down refusal as startTransformManipulator: nothing moves,
                 // no samples, the outcome list says "refused".
@@ -3738,6 +3766,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 myContext->ClearDetected(Standard_False);
                 return true;
             }
+            _roundScaleAdmittedAtOrigin = isRoundScaleOfOneHoledPart();
             _manipulator->StartTransform(
                 points.front()[0], points.front()[1], myView, myContext);
             _manipulatorGestureActive = _manipulator->HasActiveTransformation();
@@ -3890,6 +3919,10 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         GeometrySnapTerminalNotification notification{*this};
         // A refused handle holds only for its own touch (Fable review follow-up 1).
         _handleDragRefusedThisTouch = false;
+        struct AdmittedReset final {
+            bool& admitted;
+            ~AdmittedReset() noexcept { admitted = false; }
+        } admittedReset{_roundScaleAdmittedAtOrigin};
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         sGestureFinishStage = 1;
         struct StageReset final { ~StageReset() noexcept { sGestureFinishStage = 0; } } aStageReset;
@@ -4107,7 +4140,21 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                         exact.SetScaleFactor(request.transform.ScaleFactor());
                         const gp_XYZ drift = request.transform.TranslationPart() - exact.TranslationPart();
                         const double reach = std::max(1.0, exact.TranslationPart().Modulus());
-                        if (drift.Modulus() <= 1e-7 * reach) { request.transform = exact; }
+                        // The lift follows the touch-down decision (dc163dc4 review follow-up 1):
+                        // a handle admitted there as origin-centred always stores exactly that,
+                        // however far the drag scaled the rounding offset.
+                        if (_roundScaleAdmittedAtOrigin || drift.Modulus() <= 1e-7 * reach) {
+                            request.transform = exact;
+                            // The part on screen takes the same exact place, so the host's check
+                            // that the screen matches the request (1e-7) holds however far the drag
+                            // scaled the rounding offset. The move is far below anything visible.
+                            if (TransformDiffers(change.first->LocalTransformation(), exact)) {
+                                change.first->SetLocalTransformation(exact);
+                            }
+                            // The whole-gesture change must give the stored transform from the old
+                            // one (PrepareCollectiveGroupOrigin compares them for a Scale).
+                            request.collectiveWorldDelta = exact * before.transform.Inverted();
+                        }
                     } else if (activeMode == AIS_MM_Scaling) {
                         // M14-1 (build 12 matrix): a one-axis Scale handle rebuilds the solid,
                         // as a size typed in By numbers does, but sent no map of old geometry
@@ -4205,6 +4252,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     void ObjectInteractor::cancelInteraction() {
         GeometrySnapTerminalNotification notification{*this};
         _handleDragRefusedThisTouch = false;
+        _roundScaleAdmittedAtOrigin = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         if (_manipulatorGestureActive && !_manipulator.IsNull()) {
             NoteGestureDropped("cancel", int(_manipulator->ActiveMode()),
