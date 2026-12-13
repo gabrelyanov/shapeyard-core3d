@@ -15076,11 +15076,6 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         GProp_GProps before, between;
         BRepGProp::VolumeProperties(source, before);
         BRepGProp::VolumeProperties(closed, between);
-#ifdef DEBUG
-        fprintf(stderr, "HOLE_RESIZE closed: faces source %d removed %d closed %d kept-lines %d redrew %d, volume %g -> %g, "
-                "holes %zu -> %zu\n", sourceFaces.Extent(), removed, closedFaces.Extent(), keptLines.IsNull() ? 0 : 1,
-                redrewLines ? 1 : 0, before.Mass(), between.Mass(), holes.size(), RoundHolesOfSolid(closed).size());
-#endif
         if (!(between.Mass() > before.Mass())
             || RoundHolesOfSolid(closed).size() + 1 != holes.size()) {
             // N3: a mouth closed by drawing crossed lines again that does not read back as one hole fewer
