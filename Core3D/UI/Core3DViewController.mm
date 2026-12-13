@@ -5759,13 +5759,17 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     }
     const std::string path(url.path.UTF8String);
     const double targetMeters = GLController.viewer->importTargetLengthMeters();
+    // The parts belong to the model that was open when the file was chosen: if the editor is closed or another
+    // project is loaded before they are ready, they are dropped (the app hears 0), never added to that other model.
+    const std::weak_ptr<core3d::Core3DViewer> startViewer = GLController.viewer;
+    const Handle(OcctDocument) startDocument = GLController.viewer->getDocument();
     __weak __typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const auto prepared = core3d::Core3DViewer::prepareImportedDocument(path, targetMeters, /*solidify*/ true);
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong __typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || !prepared) { completion(0, 0, 0); return; }
-            [strongSelf core3d_publishPreparedImportWhenTheEditorIsFree:prepared
+            [strongSelf core3d_publishPreparedImportWhenTheEditorIsFree:prepared viewer:startViewer document:startDocument
                 deadline:CFAbsoluteTimeGetCurrent() + kCore3DImportPublishWaitSeconds completion:completion];
         });
     });
@@ -5776,8 +5780,17 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
 // 0.2 s on the main queue) instead of being dropped. Past the wait, or when the editor is gone, the app hears 0
 // (its sentence "The file could not be added. Nothing changed.").
 - (void)core3d_publishPreparedImportWhenTheEditorIsFree:(std::shared_ptr<const core3d::PreparedImportedDocument>)prepared
+                                                 viewer:(std::weak_ptr<core3d::Core3DViewer>)startViewer
+                                               document:(Handle(OcctDocument))startDocument
                                                deadline:(CFAbsoluteTime)deadline
                                              completion:(void (^)(NSInteger, NSInteger, NSInteger))completion {
+    // A closed editor (its view no longer in a window, even if it is not freed yet) never takes the parts either.
+    const auto viewer = GLController.viewer;
+    if (!self.isViewLoaded || !self.view.window
+        || !viewer || viewer != startViewer.lock() || startDocument.IsNull() || viewer->getDocument() != startDocument) {
+        completion(0, 0, 0);
+        return;
+    }
     NSInteger gaps = 0, tooLarge = 0;
     BOOL busy = NO;
     const NSInteger inserted = [self core3d_publishPreparedImport:prepared partsWithGaps:&gaps
@@ -5787,7 +5800,8 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             __strong __typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) { completion(0, 0, 0); return; }
-            [strongSelf core3d_publishPreparedImportWhenTheEditorIsFree:prepared deadline:deadline completion:completion];
+            [strongSelf core3d_publishPreparedImportWhenTheEditorIsFree:prepared viewer:startViewer
+                document:startDocument deadline:deadline completion:completion];
         });
         return;
     }
