@@ -2649,8 +2649,9 @@ public:
     //! as PrepareBooleanResultForFaceEdit removes it for Push-pull. Read-only.
     Standard_Boolean CanBakeBooleanResultForFaceEdit(const TDF_Label& label) const noexcept;
 
-    //! Duplicate keeps the original record and maps each supported face finish
-    //! onto independent topology. Never authorizes baking a record for an edit.
+    //! The source keeps its Join, Cut or Overlap record. Duplicate makes a plain
+    //! solid and maps each supported face finish to its independent topology.
+    //! Never authorizes baking a record for an edit.
     Standard_Boolean CanDuplicateBooleanResult(const TDF_Label& label) const noexcept;
 
     //! Either of the two bakeable records above.

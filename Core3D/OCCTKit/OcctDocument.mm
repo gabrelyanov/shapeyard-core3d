@@ -18267,7 +18267,8 @@ Standard_Boolean OcctDocument::CanUseBooleanResultAsPlainSolid(
             if (!PairCaptureOriginalsAppearance(*this, label, appearance)) return Standard_False;
         } else {
             // Only Duplicate maps the face labels before opening its command.
-            // Admit just material-bearing faces of this result beside its record.
+            // A whole-part repaint can leave an unstyled face label behind.
+            // Keep checking that even a bare face belongs to this result.
             // CaptureDuplicateFaceFinishes checks the complete scalar material,
             // visibility and layers, then Duplicate checks the copied bindings.
             if (!CaptureWholeObjectScalarAppearance(myOcafDoc, label, appearance))
@@ -18280,10 +18281,24 @@ Standard_Boolean OcctDocument::CanUseBooleanResultAsPlainSolid(
                 const auto& child = children.Value(i);
                 if (child.IsEqual(record.label)) continue;
                 const auto face = XCAFDoc_ShapeTool::GetShape(child);
-                XCAFDoc_VisMaterialPBR material;
                 if (face.IsNull() || face.ShapeType() != TopAbs_FACE
-                    || shapes.IsNull() || !shapes->IsSubShape(label, face)
-                    || !TryPBRMaterialForLabel(child, material)) return Standard_False;
+                    || shapes.IsNull() || !shapes->IsSubShape(label, face)) return Standard_False;
+                if (!child.IsAttribute(XCAFDoc::VisMaterialRefGUID())) {
+                    // ClearPartSubshapeAppearance clears all of these together.
+                    // Never treat a broken material assignment as an empty face.
+                    if (child.IsAttribute(LocalPBRMaterialAttributeID())
+                        || child.IsAttribute(NormalTextureRecipeAttributeID())
+                        || child.IsAttribute(AutoPromotedEmissiveFactorAttributeID()))
+                        return Standard_False;
+                    for (int tag : {11, 12}) {
+                        const auto legacy = child.FindChild(tag, Standard_False);
+                        if (!legacy.IsNull() && legacy.IsAttribute(TDataStd_Integer::GetID()))
+                            return Standard_False;
+                    }
+                    continue;
+                }
+                XCAFDoc_VisMaterialPBR material;
+                if (!TryPBRMaterialForLabel(child, material)) return Standard_False;
             }
         }
 #if DEBUG
@@ -18531,6 +18546,9 @@ Standard_Boolean OcctDocument::CanDuplicateGeometryDefinitions(
             }
 
             core3d::pattern_recipe_clone::Source sourceRecipe;
+            // In a row also preserves face materials, but only asks for a
+            // plain copy after the stricter face-edit check has succeeded.
+            // Duplicate alone opts in for a painted, recorded Join.
             const bool plainSavedCutCopy = request.copiesSavedCutAsPlainSolid
                 && ((core3d::retained_solid::HasRecord(source)
                         && CanBakeSavedCutForFaceEdit(source))
@@ -25005,20 +25023,22 @@ Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root
         || !EnsureGeometryRepresentationForMutation(root)) return Standard_False;
     const auto shapes = XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
     if (shapes.IsNull()) return Standard_False;
-    // A part's own saved records (a Case's enclosure, a profile, sweep, loft, saved cut or bounded
+    // A part's own saved records (a Case's enclosure, a profile, sweep, loft, saved cut, Join or bounded
     // curve) live in child labels that hold a shape but are not faces of the part. They carry no
     // look; skip them instead of refusing, else a colour swatch on a Case did nothing (desk lamp
     // N03). Any other child that is not a face of the part still refuses.
     core3d::profile::Record profile; core3d::enclosure::Record enclosure;
     core3d::sweep_persistence::Record sweep; core3d::loft_persistence::Record loft;
     core3d::retained_solid::Record retained; core3d::bounded_curve::Record curve;
-    if (!core3d::profile::Read(myOcafDoc, root, profile) || !core3d::enclosure::Read(myOcafDoc, root, enclosure)
+    core3d::composite_recipe::Record composite;
+    if (!core3d::composite_recipe::Read(myOcafDoc, root, composite)
+        || !core3d::profile::Read(myOcafDoc, root, profile) || !core3d::enclosure::Read(myOcafDoc, root, enclosure)
         || !core3d::sweep_persistence::Read(myOcafDoc, root, sweep) || !core3d::loft_persistence::Read(myOcafDoc, root, loft)
         || !core3d::retained_solid::Read(myOcafDoc, root, retained) || !core3d::bounded_curve::Read(myOcafDoc, root, curve))
         return Standard_False;
     const auto isOwnRecord = [&](const TDF_Label& child) {
         for (const TDF_Label* record : {&profile.label, &enclosure.label, &sweep.label, &loft.label,
-                                        &retained.label, &curve.label})
+                                        &retained.label, &curve.label, &composite.label})
             if (!record->IsNull() && child.IsEqual(*record)) return true;
         return false;
     };
