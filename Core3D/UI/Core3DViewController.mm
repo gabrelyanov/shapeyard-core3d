@@ -13450,6 +13450,54 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         && [GLController debugBeginSecondRawTouchAtDrawablePoint:point];
 }
 
+- (NSArray<NSString *> *_Nullable)debugSavedFileInventory:(NSData *)data {
+    if (data.length == 0) { return nil; }
+    try {
+        Handle(TDocStd_Application) reader = new TDocStd_Application();
+        Core3DDefineSafeBinXCAFFormat(reader);
+        Handle(TDocStd_Document) opened;
+        std::istringstream input(std::string(static_cast<const char *>(data.bytes), data.length),
+                                 std::ios::in | std::ios::binary);
+        Core3DBeginSafeBinaryRead();
+        const PCDM_ReaderStatus status = reader->Open(input, opened);
+        if (status != PCDM_RS_OK || Core3DSafeBinaryReadWasRejected() || opened.IsNull()) {
+            if (!opened.IsNull()) { reader->Close(opened); }
+            return nil;
+        }
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        const auto describe = [&](const TDF_Label& label) {
+            TCollection_AsciiString entry;
+            TDF_Tool::Entry(label, entry);
+            for (TDF_AttributeIterator attributes(label); attributes.More(); attributes.Next()) {
+                const Handle(TDF_Attribute) attribute = attributes.Value();
+                std::ostringstream value;
+                value.precision(17);
+                if (const Handle(XCAFDoc_Location) location = Handle(XCAFDoc_Location)::DownCast(attribute);
+                    !location.IsNull()) {
+                    const gp_Trsf transform = location->Get().Transformation();
+                    for (int row = 1; row <= 3; ++row) {
+                        for (int column = 1; column <= 4; ++column) { value << transform.Value(row, column) << ' '; }
+                    }
+                } else {
+                    attribute->Dump(value);
+                }
+                std::string text = value.str();
+                std::replace(text.begin(), text.end(), '\n', ' ');
+                [lines addObject:[NSString stringWithFormat:@"%s|%s|%s", entry.ToCString(),
+                    attribute->DynamicType()->Name(), text.c_str()]];
+            }
+        };
+        describe(opened->GetData()->Root());
+        for (TDF_ChildIterator children(opened->GetData()->Root(), Standard_True); children.More(); children.Next()) {
+            describe(children.Value());
+        }
+        reader->Close(opened);
+        return lines;
+    } catch (...) {
+        return nil;
+    }
+}
+
 - (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit {
     if (![NSThread isMainThread] || GLController.viewer == nullptr) { return; }
     const auto interactor = GLController.viewer->getObjectInteractor();

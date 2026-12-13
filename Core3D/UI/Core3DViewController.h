@@ -2568,6 +2568,11 @@ __attribute__((objc_subclassing_restricted))
 //! fraction of the touch-down limit (1e-7 x the part's reach) off the part's origin, as rounding would.
 - (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit
     NS_SWIFT_NAME(debugSetNextReplayHandleCentreNudge(fractionOfLimit:));
+//! Fable review 4421ac51 follow-up 7 check: opens saved file bytes with the safe BinXCAF reader and lists
+//! every label as "entry|kind|value" lines, one per attribute (value: the attribute's Dump, or the 12
+//! numbers of an XCAFDoc_Location). nil when the bytes do not open. Reads only.
+- (NSArray<NSString *> *_Nullable)debugSavedFileInventory:(NSData *)data
+    NS_SWIFT_NAME(debugSavedFileInventory(_:));
 //! Review follow-up 2: a one-finger tap on a handle (mode as debugReplayGesture) through the
 //! viewport's own touch path (touch-down, lift, tap). nil when no pixel finds the handle; else
 //! the drawable "x" and "y" tapped.

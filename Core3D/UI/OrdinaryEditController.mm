@@ -238,7 +238,9 @@ bool MatricesEqual(const gp_Trsf& a, const gp_Trsf& b) {
 // as exactly that: the same rotation, a new scale factor, and the place moved by the matching amount
 // for a scale about the middle of the presentation's box (the box the handles are put at; a scale
 // about that point leaves it where it is, so the box after the change gives the same point). This is
-// the transform By numbers (new size) followed by Move (new place) stores.
+// the transform By numbers (new size) followed by Move (new place) stores. The rule admits this transform
+// from any caller that sends a presentation, not only the round handle; that is fine because it is the
+// same stored form as a Move after a Scale (Fable review 4421ac51 follow-up 6).
 bool ScaledAboutPresentationMiddle(const gp_Trsf& previous, const OrdinaryTransformChange& request) {
     if (request.presentation.IsNull()) { return false; }
     Bnd_Box box;

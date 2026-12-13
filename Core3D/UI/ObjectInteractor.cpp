@@ -4175,6 +4175,9 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                         exact.SetScaleFactor(request.transform.ScaleFactor());
                         const gp_XYZ drift = request.transform.TranslationPart() - exact.TranslationPart();
                         const double reach = std::max(1.0, exact.TranslationPart().Modulus());
+                        // A drag so short that the place moves less than 1e-7 x reach is also stored
+                        // here as "same place, new scale"; that is rounding, not a second rule
+                        // (Fable review 4421ac51 follow-up 5).
                         // The lift follows the touch-down decision (dc163dc4 review follow-up 1):
                         // a handle admitted there as origin-centred always stores exactly that,
                         // however far the drag scaled the rounding offset.
