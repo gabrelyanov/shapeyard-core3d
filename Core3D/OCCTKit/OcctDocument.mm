@@ -12783,7 +12783,8 @@ bool ReplayOriginalsGraphDetached(
 bool OriginalsInputsAsPlaced(
     const composite_recipe::Definition& graph,
     const std::vector<TopoDS_Shape>& sources,
-    std::vector<TopoDS_Shape>& placed, bool* isJoin = nullptr) noexcept;
+    std::vector<TopoDS_Shape>& placed, bool* isJoin = nullptr,
+    std::array<bool, 2>* earlierJoin = nullptr) noexcept;
 #if DEBUG
 bool DebugMergedJoinAsAWriterWould(
     const composite_recipe::Definition& graph,
@@ -14148,7 +14149,10 @@ static bool EveryFaceLiesOnOneOf(const TopoDS_Shape& solid, const std::vector<To
 // The parts whose lines a Join or Cut keeps, for one input (CTO 13 Dec 07:05, option b): a part that
 // is itself still an editable Join gives its two recorded parts, so the seam of that earlier Join is
 // not kept as if the person had drawn it. Only when every face of the part lies on one of them; any
-// doubt gives the part itself. One level only. In the part's own (stored) frame.
+// doubt gives the part itself. In the part's own (stored) frame. A recorded part that was itself an
+// earlier Boolean's result gives no lines at all (DEFAULT TAKEN c1, 13 Dec 10:3x): its seams sit
+// inside it and cannot be told from drawn lines, and keeping them all grows a long Join chain past
+// the 64 KB limit (the 12-post slab).
 static void PartsWhoseLinesStay(const Handle(TDocStd_Document)& document, const TDF_Label& label,
                                 const TopoDS_Shape& stored, std::vector<TopoDS_Shape>& out) {
     try {
@@ -14156,11 +14160,13 @@ static void PartsWhoseLinesStay(const Handle(TDocStd_Document)& document, const 
         core3d::composite_recipe::Record record;
         std::vector<TopoDS_Shape> parts;
         bool isJoin = false;
+        std::array<bool, 2> earlierJoin{false, false};
         if (!label.IsNull() && core3d::composite_recipe::Read(document, label, record) && record.value
             && core3d::part_boolean::owner::OriginalsInputsAsPlaced(
-                record.value->definition, record.value->sourceShapes, parts, &isJoin)
-            && isJoin && EveryFaceLiesOnOneOf(stored, parts)) {
-            out.insert(out.end(), parts.begin(), parts.end());
+                record.value->definition, record.value->sourceShapes, parts, &isJoin, &earlierJoin)
+            && isJoin && parts.size() == 2 && EveryFaceLiesOnOneOf(stored, parts)) {
+            for (std::size_t index = 0; index < 2; ++index)
+                if (!earlierJoin[index]) out.push_back(parts[index]);
             return;
         }
     } catch (...) {}
@@ -36394,9 +36400,11 @@ bool ReplayOriginalsGraphDetached(const composite_recipe::Definition& graph,
 // part already had" (CTO 12 Dec 20:20). False on any doubt.
 bool OriginalsInputsAsPlaced(const composite_recipe::Definition& graph,
                              const std::vector<TopoDS_Shape>& sources,
-                             std::vector<TopoDS_Shape>& placed, bool* isJoin) noexcept {
+                             std::vector<TopoDS_Shape>& placed, bool* isJoin,
+                             std::array<bool, 2>* earlierJoin) noexcept {
     placed.clear();
     if (isJoin) *isJoin = false;
+    if (earlierJoin) *earlierJoin = {false, false};
     try {
         if (graph.nodes.size() < 3) return false;
         const auto* base = std::get_if<composite_recipe::FeatureNode>(&graph.nodes[2].value);
@@ -36406,6 +36414,17 @@ bool OriginalsInputsAsPlaced(const composite_recipe::Definition& graph,
         for (std::size_t index = 0; index < 2; ++index) {
             const auto slot = definition.originals.inputs[index].shapeSlot;
             if (slot >= sources.size()) return false;
+            // A part that entered as an earlier Boolean's result: the capture admits a part with
+            // current history as an ordinary (frozen) input only when it is such a result, and
+            // records it with origin RetainedFeature.
+            if (earlierJoin)
+                for (const auto& node : graph.nodes)
+                    if (const auto* source = std::get_if<composite_recipe::SourceNode>(&node.value);
+                        source && source->shapeSlot == slot) {
+                        composite_recipe::OrdinarySourceRecipe ordinary;
+                        (*earlierJoin)[index] = composite_recipe::DecodeOrdinarySourceRecipe(source->recipe, ordinary)
+                            && ordinary.origin == composite_recipe::OrdinarySourceOrigin::RetainedFeature;
+                    }
             TopoDS_Shape frozen = sources[slot];
             if (definition.resultSet) {
                 std::vector<std::uint8_t> canonical;
