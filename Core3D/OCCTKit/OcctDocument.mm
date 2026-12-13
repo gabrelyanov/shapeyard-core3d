@@ -12783,7 +12783,7 @@ bool ReplayOriginalsGraphDetached(
 bool OriginalsInputsAsPlaced(
     const composite_recipe::Definition& graph,
     const std::vector<TopoDS_Shape>& sources,
-    std::vector<TopoDS_Shape>& placed) noexcept;
+    std::vector<TopoDS_Shape>& placed, bool* isJoin = nullptr) noexcept;
 #if DEBUG
 bool DebugMergedJoinAsAWriterWould(
     const composite_recipe::Definition& graph,
@@ -14123,6 +14123,50 @@ bool MergedJoinForReader(const TopoDS_Shape& rebuilt, const std::vector<TopoDS_S
 }
 
 // Shell on a Join / Cut / Overlap that keeps its parts (round 11 R11I-8, control C1a). See the header.
+// Every face of `solid` lies on a face of one of `parts` (by place, 1e-5 of the size): the parts
+// are in the solid's frame and nothing else made its faces.
+static bool EveryFaceLiesOnOneOf(const TopoDS_Shape& solid, const std::vector<TopoDS_Shape>& parts) {
+    Bnd_Box frame; BRepBndLib::Add(solid, frame);
+    for (const TopoDS_Shape& part : parts) BRepBndLib::Add(part, frame);
+    const double near = frame.IsVoid() ? 1.0e-6 : 1.0e-5 * std::sqrt(frame.SquareExtent());
+    TopTools_IndexedMapOfShape ownFaces;
+    TopExp::MapShapes(solid, TopAbs_FACE, ownFaces);
+    for (Standard_Integer index = 1; index <= ownFaces.Extent(); ++index) {
+        gp_Pnt inside;
+        if (!InteriorPointOfFace(TopoDS::Face(ownFaces(index)), inside, false)) return false;
+        bool onPart = false;
+        for (const TopoDS_Shape& part : parts) {
+            for (TopExp_Explorer face(part, TopAbs_FACE); face.More() && !onPart; face.Next())
+                onPart = PointOnFace(inside, TopoDS::Face(face.Current()), near);
+            if (onPart) break;
+        }
+        if (!onPart) return false;
+    }
+    return true;
+}
+
+// The parts whose lines a Join or Cut keeps, for one input (CTO 13 Dec 07:05, option b): a part that
+// is itself still an editable Join gives its two recorded parts, so the seam of that earlier Join is
+// not kept as if the person had drawn it. Only when every face of the part lies on one of them; any
+// doubt gives the part itself. One level only. In the part's own (stored) frame.
+static void PartsWhoseLinesStay(const Handle(TDocStd_Document)& document, const TDF_Label& label,
+                                const TopoDS_Shape& stored, std::vector<TopoDS_Shape>& out) {
+    try {
+        OCC_CATCH_SIGNALS
+        core3d::composite_recipe::Record record;
+        std::vector<TopoDS_Shape> parts;
+        bool isJoin = false;
+        if (!label.IsNull() && core3d::composite_recipe::Read(document, label, record) && record.value
+            && core3d::part_boolean::owner::OriginalsInputsAsPlaced(
+                record.value->definition, record.value->sourceShapes, parts, &isJoin)
+            && isJoin && EveryFaceLiesOnOneOf(stored, parts)) {
+            out.insert(out.end(), parts.begin(), parts.end());
+            return;
+        }
+    } catch (...) {}
+    out.push_back(stored);
+}
+
 Standard_Boolean OcctDocument::TidiedBooleanResultForShell(const TDF_Label& label, const TopoDS_Shape& solid,
     const std::vector<TopoDS_Face>& picked, TopoDS_Shape& tidied,
     std::vector<TopoDS_Face>& openings, std::vector<Standard_Size>& openingIndices) const noexcept {
@@ -14147,24 +14191,7 @@ Standard_Boolean OcctDocument::TidiedBooleanResultForShell(const TDF_Label& labe
         if (!core3d::composite_recipe::Read(myOcafDoc, label, record) || !record.value
             || !core3d::part_boolean::owner::OriginalsInputsAsPlaced(
                 record.value->definition, record.value->sourceShapes, sources)) return Standard_False;
-        {
-            Bnd_Box frame; BRepBndLib::Add(solid, frame);
-            for (const TopoDS_Shape& source : sources) BRepBndLib::Add(source, frame);
-            const double near = frame.IsVoid() ? 1.0e-6 : 1.0e-5 * std::sqrt(frame.SquareExtent());
-            TopTools_IndexedMapOfShape ownFaces;
-            TopExp::MapShapes(solid, TopAbs_FACE, ownFaces);
-            for (Standard_Integer index = 1; index <= ownFaces.Extent(); ++index) {
-                gp_Pnt inside;
-                if (!InteriorPointOfFace(TopoDS::Face(ownFaces(index)), inside, false)) return Standard_False;
-                bool onSource = false;
-                for (const TopoDS_Shape& source : sources) {
-                    for (TopExp_Explorer face(source, TopAbs_FACE); face.More() && !onSource; face.Next())
-                        onSource = PointOnFace(inside, TopoDS::Face(face.Current()), near);
-                    if (onSource) break;
-                }
-                if (!onSource) return Standard_False;
-            }
-        }
+        if (!EveryFaceLiesOnOneOf(solid, sources)) return Standard_False;
         TopoDS_Shape merged;
         if (!TidyJoinKeepingLooks(*this, solid, looks, merged, &sources) || merged.IsNull()
             || merged.ShapeType() != TopAbs_SOLID) return Standard_False;
@@ -14307,20 +14334,40 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
             // parts go in as they were, in the result's frame (scaled like the result). A kept part the
             // cutter does not touch is not tidied at all (Fable review b8c4dc8b item 3).
             if ((operation == 0 || (operation == 1 && removedShare > 1.0e-9)) && !pictured) {
+                // Built in their own try (Fable review 0a31a261 item 2): any fault here means no
+                // tidy, the result as built; it never refuses the Join or Cut.
                 std::vector<TopoDS_Shape> sources;
-                gp_Trsf sizeUp; sizeUp.SetScale(gp_Pnt(0, 0, 0), scale);
-                const auto inResultFrame = [&](const TopoDS_Shape& shape, const gp_Trsf& toTarget) {
-                    gp_Trsf whole = sizeUp; whole.Multiply(toTarget);
-                    return BRepBuilderAPI_Transform(shape, whole, Standard_True, Standard_True).Shape();
-                };
-                sources.push_back(inResultFrame(XCAFDoc_ShapeTool::GetShape(target), gp_Trsf()));
-                for (const auto& [toolStored, toolPlacement] : toolShapes) {
-                    gp_Trsf toolToTarget = targetPresentation->LocalTransformation().Inverted();
-                    toolToTarget.Multiply(toolPlacement);
-                    sources.push_back(inResultFrame(toolStored, toolToTarget));
-                }
+                bool sourcesBuilt = false;
+                try {
+                    OCC_CATCH_SIGNALS
+                    gp_Trsf sizeUp; sizeUp.SetScale(gp_Pnt(0, 0, 0), scale);
+                    const auto addInResultFrame = [&](const TDF_Label& label, const TopoDS_Shape& stored,
+                                                      const gp_Trsf& toTarget) {
+                        std::vector<TopoDS_Shape> kept;
+                        PartsWhoseLinesStay(myOcafDoc, label, stored, kept);
+                        gp_Trsf whole = sizeUp; whole.Multiply(toTarget);
+                        for (const TopoDS_Shape& part : kept) {
+                            BRepBuilderAPI_Transform moved(part, whole, Standard_True, Standard_True);
+                            if (!moved.IsDone() || moved.Shape().IsNull()) return false;
+                            sources.push_back(moved.Shape());
+                        }
+                        return true;
+                    };
+                    sourcesBuilt = addInResultFrame(target, XCAFDoc_ShapeTool::GetShape(target), gp_Trsf());
+                    for (std::size_t tool = 0; sourcesBuilt && tool < toolShapes.size(); ++tool) {
+                        gp_Trsf toolToTarget = targetPresentation->LocalTransformation().Inverted();
+                        toolToTarget.Multiply(toolShapes[tool].second);
+                        sourcesBuilt = addInResultFrame(tools[tool].first, toolShapes[tool].first, toolToTarget);
+                    }
+                } catch (...) { sourcesBuilt = false; }
+                const std::vector<TopoDS_Shape>* lines = &sources;
+#if DEBUG
+                // Diagnosis switch: the tidy as it was before the Split-line rule (every flat seam merged).
+                if (std::getenv("SHAPEYARD_DEBUG_TIDY_NO_SOURCES")) { lines = nullptr; sourcesBuilt = true; }
+#endif
                 TopoDS_Shape tidied;
-                if (TidyJoinKeepingLooks(*this, made[at].first, coloured[at], tidied, &sources)) {
+                if (sourcesBuilt
+                    && TidyJoinKeepingLooks(*this, made[at].first, coloured[at], tidied, lines)) {
                     Handle(AIS_Shape) tidyShown = new AIS_Shape(tidied);
                     tidyShown->SetLocalTransformation(placement);
                     made[at] = {tidied, tidyShown};
@@ -36347,8 +36394,9 @@ bool ReplayOriginalsGraphDetached(const composite_recipe::Definition& graph,
 // part already had" (CTO 12 Dec 20:20). False on any doubt.
 bool OriginalsInputsAsPlaced(const composite_recipe::Definition& graph,
                              const std::vector<TopoDS_Shape>& sources,
-                             std::vector<TopoDS_Shape>& placed) noexcept {
+                             std::vector<TopoDS_Shape>& placed, bool* isJoin) noexcept {
     placed.clear();
+    if (isJoin) *isJoin = false;
     try {
         if (graph.nodes.size() < 3) return false;
         const auto* base = std::get_if<composite_recipe::FeatureNode>(&graph.nodes[2].value);
@@ -36376,6 +36424,7 @@ bool OriginalsInputsAsPlaced(const composite_recipe::Definition& graph,
             if (materialized.IsNull()) return false;
             placed.push_back(materialized);
         }
+        if (isJoin) *isJoin = definition.operation == Operation::Union;
         return placed.size() == 2;
     } catch (...) { placed.clear(); return false; }
 }
