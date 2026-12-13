@@ -12097,8 +12097,16 @@ Standard_Boolean CaptureWholeObjectScalarAppearance(
     const Handle(TDocStd_Document)& document, const TDF_Label& label,
     OcctScalarAppearanceState& output) noexcept;
 
+bool IsPaintBinding(const TDF_Label& root, const TDF_Label& label, bool allowLocalMaterial);
+
+void RetirePaintBinding(const TDF_Label& label) {
+    label.ForgetAttribute(TDataStd_Name::GetID());
+    label.ForgetAttribute(TNaming_NamedShape::GetID());
+}
+
 bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
-    const TDF_Label& label, OcctScalarAppearanceState& output) noexcept {
+    const TDF_Label& label, OcctScalarAppearanceState& output,
+    TDF_LabelSequence* emptyFaces = nullptr) noexcept {
     output = {};
     try {
         const auto document = wrapper.Document();
@@ -12112,11 +12120,21 @@ bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
         TDF_LabelSequence children;
         XCAFDoc_ShapeTool::GetSubShapes(label, children);
         if (children.Length() > core3d::profile::MaximumLabels) return false;
+        // Only Edit originals can retire old, unstyled paint bindings in its
+        // own Apply command. Face edits and baking keep their strict gate.
+        if (emptyFaces) emptyFaces->Clear();
+        TopTools_IndexedMapOfShape faces;
         for (int index = 1; index <= children.Length(); ++index) {
-            if (!children.Value(index).IsEqual(record.label)) {
+            const auto& child = children.Value(index);
+            if (child.IsEqual(record.label)) continue;
+            if (!emptyFaces || record.value->definition.nodes.size() != 3
+                || !IsPaintBinding(label, child, false)) {
                 std::fprintf(stderr, "NCOM_A2_CAPTURE stage=foreign-subshape index=%d\n", index);
                 return false;
             }
+            if (faces.IsEmpty()) TopExp::MapShapes(record.current, TopAbs_FACE, faces);
+            if (!faces.Contains(XCAFDoc_ShapeTool::GetShape(child))) return false;
+            emptyFaces->Append(child);
         }
         const bool captured = CaptureWholeObjectScalarAppearance(document, label, output);
         if (!captured) std::fprintf(stderr, "NCOM_A2_CAPTURE stage=scalar-appearance\n");
@@ -12126,7 +12144,8 @@ bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
 
 bool OriginalsCurrent(const OcctDocument& document,
                       const ap::BooleanOriginalsCapture::State& state,
-                      core3d::composite_recipe::Record& record) noexcept {
+                      core3d::composite_recipe::Record& record,
+                      TDF_LabelSequence* emptyFaces = nullptr) noexcept {
     record = {};
     try {
         if (![NSThread isMainThread] || state.owner != &document
@@ -12144,11 +12163,13 @@ bool OriginalsCurrent(const OcctDocument& document,
         OcctSavedGroupState groups;
         OcctObjectVisibilityState visibility;
         OcctScalarAppearanceState appearance;
+        TDF_LabelSequence checked;
         std::string resultBytes;
         if (!document.CaptureSavedGroups(groups) || !groups.IsEqual(state.groups)
             || !document.CaptureObjectVisibilityStateForLabel(state.label, visibility)
             || !visibility.IsEqual(state.visibility)
-            || !PairCaptureOriginalsAppearance(document, state.label, appearance)
+            || !PairCaptureOriginalsAppearance(document, state.label, appearance,
+                emptyFaces ? emptyFaces : &checked)
             || !appearance.IsEqual(state.appearance)
             || !core3d::composite_recipe::Read(document.Document(), state.label, record)
             || !record.value || record.value->bytes != state.payload->bytes
@@ -16522,6 +16543,7 @@ OcctDocument::CaptureBooleanOriginalsState(
         core3d::part_boolean::OriginalsDefinition definition;
         const cr::FeatureNode* feature = nullptr;
         auto state = std::make_shared<ap::BooleanOriginalsCapture::State>();
+        TDF_LabelSequence emptyFaces;
         std::string resultBytes;
         if (myOcafDoc->HasOpenCommand()
             || !cr::Read(myOcafDoc, owner, record) || !record.value
@@ -16538,7 +16560,7 @@ OcctDocument::CaptureBooleanOriginalsState(
                 &definition.carrierMetersPerUnit, sizeof(double)) != 0
             || !CaptureSavedGroups(state->groups)
             || !CaptureObjectVisibilityStateForLabel(owner, state->visibility)
-            || !PairCaptureOriginalsAppearance(*this, owner, state->appearance))
+            || !PairCaptureOriginalsAppearance(*this, owner, state->appearance, &emptyFaces))
             return refuse(ap::PairRefusal::UnsupportedSource);
         state->owner = this; state->document = myOcafDoc;
         state->data = myOcafDoc->GetData(); state->context = context;
@@ -16935,6 +16957,7 @@ OcctDocument::CaptureBooleanOriginalsObservation(const TDF_Label& owner) const n
             return refuse(ap::PairRefusal::ForeignDocument);
         if (myOcafDoc->HasOpenCommand()) return refuse(ap::PairRefusal::StaleSource);
         auto state = std::make_shared<ap::BooleanOriginalsObservation::State>();
+        TDF_LabelSequence emptyFaces;
         state->owner = this;
         state->document = myOcafDoc;
         state->data = myOcafDoc->GetData();
@@ -16964,7 +16987,7 @@ OcctDocument::CaptureBooleanOriginalsObservation(const TDF_Label& owner) const n
             || !OriginalsFeature(record.value->definition)
             || !CaptureSavedGroups(state->groups)
             || !CaptureObjectVisibilityStateForLabel(owner, state->visibility)
-            || !PairCaptureOriginalsAppearance(*this, owner, state->appearance)
+            || !PairCaptureOriginalsAppearance(*this, owner, state->appearance, &emptyFaces)
             || !core3d::retained_part_boolean::ExactShapeBytes(
                 record.current, state->resultBytes)
             || !ObserveOriginalsRecord(*this, record, state->observation))
@@ -16995,7 +17018,7 @@ OcctDocument::CaptureBooleanOriginalsObservation(const TDF_Label& owner) const n
             || !CaptureSavedGroups(groups) || !groups.IsEqual(state->groups)
             || !CaptureObjectVisibilityStateForLabel(owner, visibility)
             || !visibility.IsEqual(state->visibility)
-            || !PairCaptureOriginalsAppearance(*this, owner, appearance)
+            || !PairCaptureOriginalsAppearance(*this, owner, appearance, &emptyFaces)
             || !appearance.IsEqual(state->appearance)
             || !cr::Read(myOcafDoc, owner, current) || !current.value
             || current.value->bytes != state->recordBytes
@@ -17070,7 +17093,8 @@ OcctDocument::ApplyBooleanOriginalsEdit(
             capture.commandConsumed = true;
         }
         cr::Record current;
-        if (!OriginalsCurrent(*this, capture, current))
+        TDF_LabelSequence emptyFaces;
+        if (!OriginalsCurrent(*this, capture, current, &emptyFaces))
             return refuse(ap::PairRefusal::StaleSource);
         if (!capture.context || !viewportWidth || !viewportHeight
             || !capture.context->isCurrent(viewportWidth, viewportHeight))
@@ -17107,6 +17131,10 @@ OcctDocument::ApplyBooleanOriginalsEdit(
         try {
             const auto shapes = XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
             if (shapes.IsNull()) throw Standard_Failure("missing shape tool");
+            // Replacing the Join would leave these bound to the old shape.
+            // Opening, cancelling and copying never write to the source.
+            for (int i = 1; i <= emptyFaces.Length(); ++i)
+                RetirePaintBinding(emptyFaces.Value(i));
             OcctScalarAppearanceState stagedMaterialAppearance;
             if (state.stageMaterial) {
                 const auto materials = XCAFDoc_DocumentTool::VisMaterialTool(
@@ -25021,11 +25049,13 @@ namespace {
 // binding. Once its last look is removed, that binding alone would block
 // Edit originals and every tool that checks the Join before changing it.
 // Leave legacy placement slots, named faces and any other metadata intact.
-bool IsEmptyPaintBinding(const TDF_Label& root, const TDF_Label& label) {
+bool IsPaintBinding(const TDF_Label& root, const TDF_Label& label, bool allowLocalMaterial) {
     if (label.Tag() <= 12 || !label.Father().IsEqual(root)) return false;
     for (TDF_AttributeIterator it(label); it.More(); it.Next()) {
         const auto& id = it.Value()->ID();
         if (id == TNaming_NamedShape::GetID()) continue;
+        if (allowLocalMaterial && (id == LocalPBRMaterialAttributeID()
+            || id == XCAFDoc::VisMaterialRefGUID())) continue;
         if (id != TDataStd_Name::GetID()) return false;
         const auto name = Handle(TDataStd_Name)::DownCast(it.Value());
         if (name.IsNull() || name->Get() != TCollection_ExtendedString("FACE")) return false;
@@ -25043,6 +25073,37 @@ bool IsEmptyPaintBinding(const TDF_Label& root, const TDF_Label& label) {
     return !pair.More();
 }
 } // namespace
+
+Standard_Boolean OcctDocument::SaveFacePaletteMaterials(
+    const std::vector<OcctPBRMaterialUpdate>& updates) {
+    if (!SaveObjectPBRMaterials(updates)) return Standard_False;
+    TDF_LabelMap checked, joined;
+    for (const auto& update : updates) {
+        const auto& label = update.label;
+        const auto root = label.Father();
+        // Same colour alone is insufficient. Require the very same local,
+        // texture-free material link, including all scalar authoring fields.
+        OcctScalarAppearanceState face, part;
+        if (!CaptureWholeObjectScalarAppearance(myOcafDoc, root, part) || !part.localPBR
+            || !CaptureWholeObjectScalarAppearance(myOcafDoc, label, face)
+            || !face.IsEqual(part) || !IsPaintBinding(root, label, true)) continue;
+        if (checked.Add(root)) {
+            core3d::composite_recipe::Record record;
+            if (core3d::composite_recipe::HasRecord(root)
+                && core3d::composite_recipe::Read(myOcafDoc, root, record)
+                && record.value && record.value->definition.nodes.size() == 3
+                && OriginalsFeature(record.value->definition)) joined.Add(root);
+        }
+        if (!joined.Contains(root)) continue;
+        const auto visual = XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());
+        if (visual.IsNull()) return Standard_False;
+        visual->UnSetShapeMaterial(label);
+        label.ForgetAttribute(LocalPBRMaterialAttributeID());
+        if (!IsPaintBinding(root, label, false)) return Standard_False;
+        RetirePaintBinding(label);
+    }
+    return Standard_True;
+}
 
 Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root) {
     if (myOcafDoc.IsNull() || !myOcafDoc->HasOpenCommand()
@@ -25098,10 +25159,9 @@ Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root
         }
         for (auto type : {XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_ColorCurv})
             colors->UnSetColor(label, type);
-        if (hasOriginals && !previous.IsNull() && IsEmptyPaintBinding(root, label)) {
+        if (hasOriginals && !previous.IsNull() && IsPaintBinding(root, label, false)) {
             // Same command as the repaint, so Undo restores the binding and its look together.
-            label.ForgetAttribute(TDataStd_Name::GetID());
-            label.ForgetAttribute(TNaming_NamedShape::GetID());
+            RetirePaintBinding(label);
         }
     }
     return Standard_True;

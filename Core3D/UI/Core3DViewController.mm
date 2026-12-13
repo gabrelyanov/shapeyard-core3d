@@ -5798,7 +5798,7 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
             if (label.IsNull()) { Core3DAbortCommandNoThrow(transaction); return; }
             updates.push_back({label, style.material, {}, {}});
         }
-        if (!doc->SaveObjectPBRMaterials(updates) || !transaction->CommitCommand()) {
+        if (!doc->SaveFacePaletteMaterials(updates) || !transaction->CommitCommand()) {
             Core3DAbortCommandNoThrow(transaction); return;
         }
     } catch (...) { Core3DAbortCommandNoThrow(transaction); return; }
