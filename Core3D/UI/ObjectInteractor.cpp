@@ -2049,13 +2049,13 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 const bool savedCutCopiedPlain = (retained_solid::HasRecord(label)
                         && myDoc->CanBakeSavedCutForFaceEdit(label))
                     || (composite_recipe::HasRecord(label)
-                        && (myDoc->CanBakeBooleanResultForFaceEdit(label)
+                        && (myDoc->CanDuplicateBooleanResult(label)
                             || myDoc->CanCopySpatialSweepAsPlainSolid(label)));
 #if DEBUG
                 g_duplicatePlainBits = (retained_solid::HasRecord(label) ? 1 : 0)
                     | (myDoc->CanBakeSavedCutForFaceEdit(label) ? 2 : 0)
                     | (composite_recipe::HasRecord(label) ? 4 : 0)
-                    | (myDoc->CanBakeBooleanResultForFaceEdit(label) ? 8 : 0)
+                    | (myDoc->CanDuplicateBooleanResult(label) ? 8 : 0)
                     | (savedCutCopiedPlain ? 16 : 0);
 #endif
                 CORE3D_DUPLICATE_STEP(21);
@@ -2152,7 +2152,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         // Round 10 F11: the step is that width rounded UP to 0.1 mm, so a copy
         // of a 5.998 mm part lands 6 mm along, not at 180,998 mm.
         const double widthMillimetres = w * metersPerUnit * 1000.0;
-        const double stepMillimetres = std::max(1.0, std::ceil(widthMillimetres * 10.0 - 1e-6) / 10.0);
+        // Both bounds of a turned part can carry numerical noise. Snap widths
+        // within one millionth of a millimetre of a tenth to that tenth in
+        // every document unit, then keep the normal round-up and 1 mm floor.
+        constexpr double widthToleranceMM = 1e-6;
+        const double stepMillimetres = std::max(1.0,
+            std::ceil((widthMillimetres - widthToleranceMM) * 10.0) / 10.0);
         const double nudge = stepMillimetres / (1000.0 * metersPerUnit);
         if (!std::isfinite(nudge) || nudge <= 0.0
             || nudge > limits::kMaximumModelCoordinateMagnitude) { return; }
