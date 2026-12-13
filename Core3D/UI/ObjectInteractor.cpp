@@ -3500,7 +3500,24 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         box.Get(x0, y0, z0, x1, y1, z1);
         middle = gp_Pnt((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5);
         const double reach = std::max({1.0, origin.Modulus(), middle.XYZ().Modulus()});
-        return centre.Distance(middle) <= 1e-7 * reach ? RoundScaleCentre::Middle : RoundScaleCentre::Neither;
+        if (centre.Distance(middle) > 1e-7 * reach) { return RoundScaleCentre::Neither; }
+        // A part in a saved group that has its own origin: the size about the middle was admitted
+        // and then failed at the commit (the part snapped back with no reason; review 4421ac51
+        // follow-up 4, run editor-20261213-175240-75287). Refused at touch-down instead (reason 3),
+        // as before option (c). Groups that cannot be read count as such a group.
+        const auto source = _manipulatorSourceLabels.find(object.get());
+        if (source == _manipulatorSourceLabels.end() || source->second.IsNull()) { return RoundScaleCentre::Neither; }
+        OcctSavedGroupState groups;
+        if (!myDoc->CaptureSavedGroups(groups)) { return RoundScaleCentre::Neither; }
+        const std::string entity = myDoc->EntityIdentifierForLabel(source->second);
+        for (const auto& group : groups.groups) {
+            if (!group.originPresent) { continue; }
+            for (const auto& member : group.members) {
+                if (member.IsEqual(source->second) || (!entity.empty()
+                    && myDoc->EntityIdentifierForLabel(member) == entity)) { return RoundScaleCentre::Neither; }
+            }
+        }
+        return RoundScaleCentre::Middle;
     }
 
     void ObjectInteractor::noteRoundScaleRoute() {

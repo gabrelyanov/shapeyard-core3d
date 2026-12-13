@@ -13450,8 +13450,10 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         && [GLController debugBeginSecondRawTouchAtDrawablePoint:point];
 }
 
+#ifdef DEBUG
 - (NSArray<NSString *> *_Nullable)debugSavedFileInventory:(NSData *)data {
-    if (data.length == 0) { return nil; }
+    // Main thread only: the safe-read rejection flag is shared (Fable review 81db7283).
+    if (![NSThread isMainThread] || data.length == 0) { return nil; }
     try {
         Handle(TDocStd_Application) reader = new TDocStd_Application();
         Core3DDefineSafeBinXCAFFormat(reader);
@@ -13483,8 +13485,13 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
                 }
                 std::string text = value.str();
                 std::replace(text.begin(), text.end(), '\n', ' ');
-                [lines addObject:[NSString stringWithFormat:@"%s|%s|%s", entry.ToCString(),
-                    attribute->DynamicType()->Name(), text.c_str()]];
+                // The kind carries the attribute's GUID, so two attributes of one type on one label stay
+                // apart; the ordinary edit counter (one more per edit) is named so a check can tell it.
+                char guid[Standard_GUID_SIZE_ALLOC];
+                attribute->ID().ToCString(guid);
+                const bool editCounter = attribute->ID() == Core3DOrdinaryEditCommandOwnerAttributeID();
+                [lines addObject:[NSString stringWithFormat:@"%s|%s@%s%s|%s", entry.ToCString(),
+                    attribute->DynamicType()->Name(), guid, editCounter ? " (edit counter)" : "", text.c_str()]];
             }
         };
         describe(opened->GetData()->Root());
@@ -13497,6 +13504,7 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         return nil;
     }
 }
+#endif
 
 - (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit {
     if (![NSThread isMainThread] || GLController.viewer == nullptr) { return; }
