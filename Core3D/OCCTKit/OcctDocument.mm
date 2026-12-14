@@ -4,6 +4,7 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include "SavedCutSourceEdit.hxx"
 #include "PartBooleanOwner.hxx"
 #include "PartBooleanBuild.hxx"
+#include "MeshSafeTransform.hxx"
 #include "PartBooleanCorrespondence.hxx"
 #include "PartBooleanRebuild.hxx"
 #include "RetainedRecipeAdmission.hxx"
@@ -14229,9 +14230,6 @@ static bool EveryFaceLiesOnOneOf(const TopoDS_Shape& solid, const std::vector<To
 // the 64 KB limit (the 12-post slab).
 static void PartsWhoseLinesStay(const Handle(TDocStd_Document)& document, const TDF_Label& label,
                                 const TopoDS_Shape& stored, std::vector<TopoDS_Shape>& out) {
-#if DEBUG
-    if (std::getenv("SHAPEYARD_DEBUG_NO_PARTS_UNWRAP")) { out.push_back(stored); return; }
-#endif
     try {
         OCC_CATCH_SIGNALS
         core3d::composite_recipe::Record record;
@@ -14254,9 +14252,6 @@ Standard_Boolean OcctDocument::TidiedBooleanResultForShell(const TDF_Label& labe
     const std::vector<TopoDS_Face>& picked, TopoDS_Shape& tidied,
     std::vector<TopoDS_Face>& openings, std::vector<Standard_Size>& openingIndices) const noexcept {
     tidied.Nullify(); openings.clear(); openingIndices.clear();
-#if DEBUG
-    if (std::getenv("SHAPEYARD_DEBUG_JOINED_SIDE_OFF")) return Standard_False;
-#endif
     try {
         OCC_CATCH_SIGNALS
         if (![NSThread isMainThread] || myOcafDoc.IsNull() || label.IsNull()
@@ -14378,7 +14373,7 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
             const Standard_Real scale = placement.ScaleFactor();
             if (std::abs(scale - 1.0) > 1.0e-12) {
                 gp_Trsf sizeUp; sizeUp.SetScale(gp_Pnt(0, 0, 0), scale);
-                BRepBuilderAPI_Transform sized(result, sizeUp, Standard_True, Standard_True);
+                core3d::MeshSafeTransform sized(result, sizeUp);
                 if (!sized.IsDone() || sized.Shape().IsNull()) { refusal = "invalid-result"; return Standard_False; }
                 result = sized.Shape();
                 if ((result.ShapeType() != TopAbs_SOLID && result.ShapeType() != TopAbs_COMPOUND)
@@ -14433,7 +14428,9 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
                         PartsWhoseLinesStay(myOcafDoc, label, stored, kept);
                         gp_Trsf whole = sizeUp; whole.Multiply(toTarget);
                         for (const TopoDS_Shape& part : kept) {
-                            BRepBuilderAPI_Transform moved(part, whole, Standard_True, Standard_False);
+                            // copyMesh must stay Standard_False: OCCT 7.8.0
+                            // BRepTools_TrsfModification::NewTriangulation writes past the normals.
+                            core3d::MeshSafeTransform moved(part, whole, core3d::MeshSafeTransform::Mesh::Drop);
                             if (!moved.IsDone() || moved.Shape().IsNull()) return false;
                             sources.push_back(moved.Shape());
                         }
@@ -14446,9 +14443,6 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
                         sourcesBuilt = addInResultFrame(tools[tool].first, toolShapes[tool].first, toolToTarget);
                     }
                 } catch (...) { sourcesBuilt = false; }
-#if DEBUG
-                if (std::getenv("SHAPEYARD_DEBUG_BATCH_TIDY_OFF")) sourcesBuilt = false;
-#endif
                 const std::vector<TopoDS_Shape>* lines = &sources;
 #if DEBUG
                 // Diagnosis switch: the tidy as it was before the Split-line rule (every flat seam merged).
