@@ -2761,6 +2761,13 @@ Standard_Integer RemoveCollapsedExportTriangles(
         const Standard_Integer nodeCount = mesh->NbNodes();
         std::vector<Poly_Triangle> kept;
         kept.reserve(static_cast<std::size_t>(count));
+        // CTO 14 Dec 19:08 (Rocket cone tips): a sliver whose three corners are
+        // distinct and in one line closes a T-junction: one side has edges A-M
+        // and M-B, the other side one triangle on A-B. Removing the sliver alone
+        // leaves those three edges open, so the triangle on A-B is split at M.
+        struct LineSliver { Standard_Integer a, b, m; Poly_Triangle triangle; };
+        std::vector<LineSliver> slivers;
+        Standard_Integer collapsedHere = 0;
         for (Standard_Integer index = 1; index <= count; ++index) {
             const Poly_Triangle triangle = mesh->Triangle(index);
             Standard_Integer n1 = 0, n2 = 0, n3 = 0;
@@ -2778,15 +2785,44 @@ Standard_Integer RemoveCollapsedExportTriangles(
             const bool collapsed = n1 == n2 || n1 == n3 || n2 == n3
                 || !(longest > 0.0) || shortest <= confusion
                 || !((b - a).Crossed(c - a).Modulus() > longest * 1e-10);
-            if (!collapsed) kept.push_back(triangle);
+            if (!collapsed) {
+                kept.push_back(triangle);
+                continue;
+            }
+            ++collapsedHere;
+            if (n1 != n2 && n1 != n3 && n2 != n3 && longest > 0.0 && shortest > confusion) {
+                // Corners distinct, none on another: the middle one is opposite the longest edge.
+                if (longest == ab) slivers.push_back({n1, n2, n3, triangle});
+                else if (longest == ac) slivers.push_back({n1, n3, n2, triangle});
+                else slivers.push_back({n2, n3, n1, triangle});
+            }
+        }
+        for (const LineSliver& sliver : slivers) {
+            bool split = false;
+            for (std::size_t k = 0; k < kept.size() && !split; ++k) {
+                Standard_Integer t[3];
+                kept[k].Get(t[0], t[1], t[2]);
+                for (int e = 0; e < 3 && !split; ++e) {
+                    const Standard_Integer u = t[e], v = t[(e + 1) % 3], w = t[(e + 2) % 3];
+                    if (!((u == sliver.a && v == sliver.b) || (u == sliver.b && v == sliver.a))) continue;
+                    if (w == sliver.m) continue;
+                    // u -> v keeps its winding: (u, m, w) and (m, v, w).
+                    kept[k] = Poly_Triangle(u, sliver.m, w);
+                    kept.push_back(Poly_Triangle(sliver.m, v, w));
+                    split = true;
+                }
+            }
+            // No triangle of this face on A-B (it lies on another face): keep the
+            // sliver, a closed file beats one with a hole.
+            if (!split) kept.push_back(sliver.triangle);
         }
         const auto keptCount = static_cast<Standard_Integer>(kept.size());
-        if (keptCount == count || keptCount == 0) continue;
+        if (collapsedHere == 0 || keptCount == 0) continue;
         mesh->ResizeTriangles(keptCount, Standard_False);
         for (Standard_Integer index = 1; index <= keptCount; ++index) {
             mesh->SetTriangle(index, kept[static_cast<std::size_t>(index - 1)]);
         }
-        removed += count - keptCount;
+        removed += collapsedHere;
     }
     return removed;
 }
