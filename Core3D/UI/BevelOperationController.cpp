@@ -1113,6 +1113,196 @@ TopoDS_Shape BevelledWithFlatSeamsRestored(
     }
 }
 
+//! Fix list A1, the lid (Fable diagnosis 30 Nov, N/OWNERS/base/
+//! FABLE-LID-DIAGNOSIS-20261130.md; first written as 877363fd, taken out in
+//! dcb7c2be until a general result check existed, CTO 30 Nov 22:08): a round
+//! whose landing line falls exactly on the smooth border where its support
+//! face runs on into the next face. On the 50 mm lid rounded 0.8 with a 0.6 mm
+//! inset, Bevel 0.2 on the two arcs of the inset wall lands exactly where the
+//! rim round meets the flat top (24.4 - 0.2 = 25 - 0.8). OCCT starts a round
+//! only where its first section lies strictly inside both faces
+//! (ChFi3d_Builder::StartSol); on a border the point is ON, never IN, so
+//! exactly that size is refused while a hair less starts. After such a refusal
+//! (fillet_failure::IsClearanceRefusal) the same edges are built once more a
+//! hair smaller: by 1/256 of the radius, at least 0.001 stored units and at
+//! most a fiftieth of the step the HintLine names (0.002 mm on a 0.1 mm step,
+//! so the size reads the same to two decimals). Called only after the builder
+//! has refused, so a round that builds today is never touched. The result is
+//! kept only when HairRoundIsPlausible says so; otherwise null and the old
+//! refusal stands.
+//!
+//! HairRoundIsPlausible, the general result check the CTO asked for (30 Nov
+//! 22:08 point 1). Every test must hold, else the retry is thrown away:
+//! (a) one valid solid (BRepCheck), counted with the caller's limits;
+//! (b) inside the old solid's bounds on every axis (allowance radius/100: a
+//!     round removes or fills along an edge, it never pushes a side out);
+//! (c) the volume goes down: the retry is only for rounds on outside edges;
+//!     a round on an inside edge adds material and is not retried;
+//! (d) what it removes is at most 2.5 x r^2 x the total length of the rounded
+//!     edges. Why 2.5: a round of radius r on an outside edge whose faces meet
+//!     at angle a removes (cot(a/2) - (pi - a)/2) x r^2 per unit length:
+//!     0.21 r^2 at 90 degrees, 1.24 r^2 at 45, 2.42 r^2 at 30. So the band
+//!     covers every edge down to 30 degrees, plus the corner patches, which
+//!     are smaller still. The wrong solid the seam lid made (223 mm3 lost on
+//!     38 mm of 0.2 rounds, band 3.8 mm3) is far outside it;
+//! (e) the same face count class: at least the old count minus the rounded
+//!     edges (a round may swallow the thin strip it lands on) and at most the
+//!     old count plus three per rounded edge (its round and two corner
+//!     patches).
+Standard_Boolean HairRoundIsPlausible(
+    const TopoDS_Shape& theSource,
+    const TopoDS_Shape& theResult,
+    const std::vector<TopoDS_Edge>& theEdges,
+    const Standard_Real theRadius) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theSource.IsNull() || theResult.IsNull() || theEdges.empty()
+            || !(theRadius > 0.0) || theResult.IsSame(theSource)) {
+            return Standard_False;
+        }
+        Bnd_Box aSourceBounds;
+        Bnd_Box aResultBounds;
+        BRepBndLib::AddOptimal(theSource, aSourceBounds,
+            Standard_False, Standard_False);
+        BRepBndLib::AddOptimal(theResult, aResultBounds,
+            Standard_False, Standard_False);
+        if (aSourceBounds.IsVoid() || aResultBounds.IsVoid()) {
+            return Standard_False;
+        }
+        Standard_Real aS[6];
+        Standard_Real aR[6];
+        aSourceBounds.Get(aS[0], aS[1], aS[2], aS[3], aS[4], aS[5]);
+        aResultBounds.Get(aR[0], aR[1], aR[2], aR[3], aR[4], aR[5]);
+        const Standard_Real aGrowth = theRadius / 100.0 + Precision::Confusion();
+        for (int anAxis = 0; anAxis < 3; ++anAxis) {
+            if (aR[anAxis] < aS[anAxis] - aGrowth
+                || aR[anAxis + 3] > aS[anAxis + 3] + aGrowth) {
+#ifdef DEBUG
+                std::fprintf(stderr,
+                    "BEVELHAIR thrown away (b) bounds: axis %d grows %.6g / %.6g (allowance %.6g)\n",
+                    anAxis, aS[anAxis] - aR[anAxis],
+                    aR[anAxis + 3] - aS[anAxis + 3], aGrowth);
+#endif
+                return Standard_False;
+            }
+        }
+        GProp_GProps aSourceProps;
+        GProp_GProps aResultProps;
+        BRepGProp::VolumeProperties(theSource, aSourceProps);
+        BRepGProp::VolumeProperties(theResult, aResultProps);
+        const Standard_Real aRemoved = aSourceProps.Mass() - aResultProps.Mass();
+        Standard_Real aLength = 0.0;
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            GProp_GProps anEdgeProps;
+            BRepGProp::LinearProperties(anEdge, anEdgeProps);
+            aLength += anEdgeProps.Mass();
+        }
+        const Standard_Real aBand = 2.5 * theRadius * theRadius * aLength;
+        if (!std::isfinite(aRemoved) || !std::isfinite(aBand)
+            || !(aRemoved > 0.0) || aRemoved > aBand) {
+#ifdef DEBUG
+            std::fprintf(stderr,
+                "BEVELHAIR thrown away (c/d) volume: removed %.6g, band 0..%.6g (edges %.6g long)\n",
+                aRemoved, aBand, aLength);
+#endif
+            return Standard_False;
+        }
+        TopTools_IndexedMapOfShape aSourceFaces;
+        TopTools_IndexedMapOfShape aResultFaces;
+        TopExp::MapShapes(theSource, TopAbs_FACE, aSourceFaces);
+        TopExp::MapShapes(theResult, TopAbs_FACE, aResultFaces);
+        const Standard_Integer anEdgeCount =
+            static_cast<Standard_Integer>(theEdges.size());
+        if (aResultFaces.Extent() < aSourceFaces.Extent() - anEdgeCount
+            || aResultFaces.Extent()
+                > aSourceFaces.Extent() + 3 * anEdgeCount) {
+#ifdef DEBUG
+            std::fprintf(stderr,
+                "BEVELHAIR thrown away (e) faces: %d -> %d for %d edges\n",
+                aSourceFaces.Extent(), aResultFaces.Extent(), anEdgeCount);
+#endif
+            return Standard_False;
+        }
+#ifdef DEBUG
+        std::fprintf(stderr,
+            "BEVELHAIR kept: removed %.6g (band %.6g), faces %d -> %d\n",
+            aRemoved, aBand, aSourceFaces.Extent(), aResultFaces.Extent());
+#endif
+        return Standard_True;
+    } catch (...) {
+        return Standard_False;
+    }
+}
+
+TopoDS_Shape RoundAHairInsideAnExactLanding(
+    const BRepFilletAPI_MakeFillet& theFailed,
+    const TopoDS_Shape& theShape,
+    const std::vector<TopoDS_Edge>& theEdges,
+    const Standard_Real theRadius,
+    const Standard_Real theNamedSizeStep,
+    const std::shared_ptr<std::atomic_bool>& theCancellation) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theShape.IsNull() || theEdges.empty() || theCancellation == nullptr
+            || theCancellation->load(std::memory_order_relaxed)
+            || !std::isfinite(theRadius)
+            || !fillet_failure::IsClearanceRefusal(theFailed)) {
+            return TopoDS_Shape();
+        }
+        constexpr Standard_Real kLeastHair = 1.0e-3;
+        Standard_Real aHair = std::max(theRadius / 256.0, kLeastHair);
+        if (std::isfinite(theNamedSizeStep)
+            && theNamedSizeStep > Precision::Confusion()) {
+            aHair = std::min(aHair,
+                std::max(kLeastHair, theNamedSizeStep / 50.0));
+        }
+        if (!(aHair < theRadius / 8.0)) {
+            return TopoDS_Shape();
+        }
+        const Standard_Real aRadius = theRadius - aHair;
+        if (fillet_reach::ReachesFarBorder(
+                theShape, theEdges, aRadius, Standard_False)) {
+            return TopoDS_Shape();
+        }
+        Handle(BevelCancellationIndicator) aProgress =
+            new BevelCancellationIndicator(theCancellation);
+        BRepFilletAPI_MakeFillet aRetry(theShape);
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            aRetry.Add(aRadius, anEdge);
+        }
+        aRetry.Build(aProgress->Start());
+#ifdef DEBUG
+        const Standard_Boolean aRetryDone = aRetry.IsDone();
+        const Standard_Integer aRetryFaulty =
+            aRetryDone ? 0 : aRetry.NbFaultyContours();
+        std::fprintf(stderr,
+            "BEVELHAIR round %.9g could not start, tried %.9g: done=%d contours=%d faulty=%d status=%d faultyVertices=%d\n",
+            theRadius, aRadius, aRetryDone ? 1 : 0,
+            static_cast<int>(aRetry.NbContours()),
+            static_cast<int>(aRetryFaulty),
+            aRetryFaulty > 0
+                ? static_cast<int>(
+                      aRetry.StripeStatus(aRetry.FaultyContour(1)))
+                : -1,
+            aRetryDone ? 0 : static_cast<int>(aRetry.NbFaultyVertices()));
+#endif
+        if (!aRetry.IsDone()
+            || theCancellation->load(std::memory_order_relaxed)) {
+            return TopoDS_Shape();
+        }
+        const TopoDS_Shape aResult =
+            PlainBevelResultWithoutWrapper(aRetry.Shape());
+        if (!HairRoundIsPlausible(theShape, aResult, theEdges, aRadius)) {
+            return TopoDS_Shape();
+        }
+        return aResult;
+    } catch (...) {
+        return TopoDS_Shape();
+    }
+}
+
 //! True when the same edges built at theValue (distance for a chamfer,
 //! radius for a round) give one valid solid, exactly as a preview checks it.
 //! theNodesBefore / theSolidsBefore are the counts of the parts the preview
@@ -2302,7 +2492,37 @@ private:
                         && RoundTogetherWithEarlierRounds(aSource.shape,
                                aSource.edges, aDistance, aRoundedTogether)) {
                         aCandidate = aRoundedTogether;
-                    } else if (!aBuilder.IsDone()) {
+                    }
+                    // Fix list A1, the lid: a round refused only because it
+                    // could not start is tried once a hair smaller (see
+                    // RoundAHairInsideAnExactLanding); kept only when it is
+                    // one valid solid within the limits that passes
+                    // HairRoundIsPlausible. Anything else refuses as before.
+                    TopoDS_Shape aHairInside;
+                    if (!aBuilder.IsDone() && aCandidate.IsNull()
+                        && !wasCancelled()) {
+                        aHairInside = RoundAHairInsideAnExactLanding(
+                            aBuilder, aSource.shape, aSource.edges, aDistance,
+                            theRequest.namedSizeStep, theRequest.cancellation);
+                        Standard_Size aHairNodes = 0;
+                        Standard_Size aHairSolids = 0;
+                        if (!aHairInside.IsNull()
+                            && (!IsValidSolidResult(aHairInside,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids,
+                                    aHairNodes, aHairSolids)
+                                || aHairSolids != 1)) {
+                            aHairInside.Nullify();
+                        }
+                        if (!aHairInside.IsNull()) {
+                            aCandidate = aHairInside;
+                        }
+                    }
+                    if (aBuilder.IsDone() || !aCandidate.IsNull()) {
+                        if (aCandidate.IsNull()) {
+                            aCandidate = PlainBevelResultWithoutWrapper(aBuilder.Shape());
+                        }
+                    } else {
                         // K11 (CTO 19 Nov 12:35): a round on one part also
                         // finds the largest size that builds, for the hint.
                         Standard_Real* aLargest =
@@ -2331,8 +2551,6 @@ private:
                                 aLargest, theRequest.namedSizeStep);
                         }
                         return aResult;
-                    } else {
-                        aCandidate = PlainBevelResultWithoutWrapper(aBuilder.Shape());
                     }
                 }
                 if (wasCancelled()) {
