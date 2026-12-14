@@ -2315,6 +2315,10 @@ void AppendSTLTriangle(
     triangles.push_back(std::move(triangle));
 }
 
+#ifdef DEBUG
+std::atomic<double> gCore3DNativeImportDebugLastOBJTriangleSortSeconds{0};
+#endif
+
 // A file that writes the same triangle twice (same three corners, same facing)
 // has every edge on four triangles, so Make solid refused the block (measure,
 // 13 Dec 2026). The copy adds no surface: keep the first, drop the rest. A
@@ -2752,6 +2756,9 @@ void ImportOBJ(
     std::vector<std::array<std::uint32_t, 3>> kept;
     kept.reserve(indexCount / 3);
     std::set<std::array<double, 9>> seenFaces;
+#ifdef DEBUG
+    const CFAbsoluteTime sortStarted = CFAbsoluteTimeGetCurrent();
+#endif
     const auto firstTime = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
         const std::array<std::uint32_t, 3> corners{a, b, c};
         std::size_t start = 0;
@@ -2780,6 +2787,9 @@ void ImportOBJ(
         if (!firstTime(a, b, c)) continue;
         kept.push_back({a, b, c});
     }
+#ifdef DEBUG
+    gCore3DNativeImportDebugLastOBJTriangleSortSeconds.store(CFAbsoluteTimeGetCurrent() - sortStarted);
+#endif
     if (kept.empty()) {
         throw NativeImportFailure(
             Core3DNativeImportErrorNoGeometry,
@@ -3386,3 +3396,9 @@ NSString *ErrorDescription(const NativeImportResult& result) {
 #endif
 
 @end
+
+#ifdef DEBUG
+double Core3DNativeImportDebugLastOBJTriangleSortSeconds(void) {
+    return gCore3DNativeImportDebugLastOBJTriangleSortSeconds.load();
+}
+#endif

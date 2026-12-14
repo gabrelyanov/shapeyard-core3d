@@ -6,6 +6,7 @@
 #include "../OCCTKit/OcctDocument.h"
 #include "../OCCTKit/PatternAllLabelAuthority.hxx"
 #include "../OCCTKit/EnclosurePersistence.hxx"
+#include "../OCCTKit/MeshSafeTransform.hxx"
 #include "../Scene/OcctSceneSnapshotBuilder.hpp"
 #import "../Viewport/Core3DSceneSnapshotFactory.hpp"
 
@@ -1614,7 +1615,9 @@ bool ApplyPrivateExportTransforms(
             scale.SetScale(gp_Pnt(0, 0, 0), factor);
             // CopyMesh preserves authored UVs and handles negative scale's
             // triangle winding/normals. BRep surfaces stay analytic for STEP.
-            BRepBuilderAPI_Transform transformed(original, scale, Standard_True, Standard_True);
+            // MeshSafeTransform: copyMesh must stay Standard_False elsewhere (OCCT 7.8.0
+            // BRepTools_TrsfModification::NewTriangulation writes past the normals).
+            core3d::MeshSafeTransform transformed(original, scale);
             ThrowIfCancelled(state);
             if (!transformed.IsDone() || transformed.Shape().IsNull()) { return false; }
             std::vector<std::pair<TDF_Label, TopoDS_Shape>> replacements;
@@ -1630,7 +1633,7 @@ bool ApplyPrivateExportTransforms(
                     // independent binding in this private export copy instead of
                     // asking the current root's modifier to resolve an old shape.
                     budgetCopiedMesh(previous);
-                    BRepBuilderAPI_Transform retained(previous, scale, Standard_True, Standard_True);
+                    core3d::MeshSafeTransform retained(previous, scale);
                     ThrowIfCancelled(state);
                     if (!retained.IsDone()) { return false; }
                     replacement = retained.Shape();
