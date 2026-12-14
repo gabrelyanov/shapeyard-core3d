@@ -10,6 +10,7 @@
 #include "OrdinaryEditController.hpp"
 #include "../OCCTKit/ReceiptRecord.hxx"
 #include "../OCCTKit/RetainedEdgeTreatmentBuild.hxx"
+#include "../OCCTKit/CylindricalCutDefinition.hxx"
 #include "../Scene/SceneSnapshot.hpp"
 #include "../Common/Core3DMobileResourceLimits.h"
 #ifdef DEBUG
@@ -1179,7 +1180,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 		if (!_manipulator.IsNull()
 			&& (_manipulatorGestureActive
 				|| _manipulator->HasActiveTransformation())) {
-			cancelInteraction();
+			// R14F-5: a Move/Scale drag still under the finger is kept, not thrown away.
+			if (settleHeldDrag() && hasUnresolvedEdit()) { return; }
 		}
 		AIS_ListOfInteractive objects;
 		myContext->DisplayedObjects(AIS_KOI_Shape, -1, objects);
@@ -2048,13 +2050,13 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 const bool savedCutCopiedPlain = (retained_solid::HasRecord(label)
                         && myDoc->CanBakeSavedCutForFaceEdit(label))
                     || (composite_recipe::HasRecord(label)
-                        && (myDoc->CanBakeBooleanResultForFaceEdit(label)
+                        && (myDoc->CanDuplicateBooleanResult(label)
                             || myDoc->CanCopySpatialSweepAsPlainSolid(label)));
 #if DEBUG
                 g_duplicatePlainBits = (retained_solid::HasRecord(label) ? 1 : 0)
                     | (myDoc->CanBakeSavedCutForFaceEdit(label) ? 2 : 0)
                     | (composite_recipe::HasRecord(label) ? 4 : 0)
-                    | (myDoc->CanBakeBooleanResultForFaceEdit(label) ? 8 : 0)
+                    | (myDoc->CanDuplicateBooleanResult(label) ? 8 : 0)
                     | (savedCutCopiedPlain ? 16 : 0);
 #endif
                 CORE3D_DUPLICATE_STEP(21);
@@ -2151,7 +2153,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         // Round 10 F11: the step is that width rounded UP to 0.1 mm, so a copy
         // of a 5.998 mm part lands 6 mm along, not at 180,998 mm.
         const double widthMillimetres = w * metersPerUnit * 1000.0;
-        const double stepMillimetres = std::max(1.0, std::ceil(widthMillimetres * 10.0 - 1e-6) / 10.0);
+        // Both bounds of a turned part can carry numerical noise. Snap widths
+        // within one millionth of a millimetre of a tenth to that tenth in
+        // every document unit, then keep the normal round-up and 1 mm floor.
+        constexpr double widthToleranceMM = 1e-6;
+        const double stepMillimetres = std::max(1.0,
+            std::ceil((widthMillimetres - widthToleranceMM) * 10.0) / 10.0);
         const double nudge = stepMillimetres / (1000.0 * metersPerUnit);
         if (!std::isfinite(nudge) || nudge <= 0.0
             || nudge > limits::kMaximumModelCoordinateMagnitude) { return; }
@@ -2843,7 +2850,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 		if (!_manipulator.IsNull()
 			&& (_manipulatorGestureActive
 				|| _manipulator->HasActiveTransformation())) {
-			cancelInteraction();
+			// R14F-5: a tool change under the finger keeps a Move/Scale drag that has
+			// moved (one Undo step) instead of throwing it away. Its publication repairs
+			// the gizmo for the old tool; the new tool is applied below as after a lift.
+			// An edit it leaves unresolved keeps the old tool (the caller's post-set
+			// equality check fails closed, as for the barriers above).
+			if (settleHeldDrag() && hasUnresolvedEdit()) { return; }
 		}
 		if (ManipulatorRequiresBRepModeling(type)
 			&& !SelectionSupportsBRepModeling(myContext, myDoc)
@@ -3380,6 +3392,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     }
 
     bool ObjectInteractor::transformManipulator(const int theX, const int theY) {
+		if (_handleDragRefusedThisTouch) { return true; }
 		if (hasUnresolvedEdit()) { return false; }
 		if (ManipulatorRequiresBRepModeling(_manipulatorType)
 			&& !ManipulatorObjectsSupportBRepModeling(
@@ -3420,7 +3433,64 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         return false;
     }
 
+    static void NoteGestureTrace(const char* site, int mode, int detail) noexcept;
+    static void NoteHandleDragRefusal(int reason) noexcept;
+
+    int ObjectInteractor::handleDragRefusal() const {
+        if (_manipulator.IsNull() || !_manipulator->HasActiveMode() || myDoc.IsNull()) { return 0; }
+        const bool isMove = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeMoveRotate;
+        const bool isScale = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeScale;
+        if (!isMove && !isScale) { return 0; }
+        const Handle(Core3DManipulatorObjectSequence) objects = _manipulator->Objects();
+        if (objects.IsNull()) { return 0; }
+        // A one-axis Scale handle rebuilds the solid; the edit controller refuses that for a
+        // sweep or loft (only its own rebuild may change it), so the part went back on release.
+        const bool stretches = isScale && _manipulator->ActiveMode() == AIS_MM_Scaling;
+        const bool several = objects->Size() > 1;
+        for (Core3DManipulatorObjectSequence::Iterator object(*objects); object.More(); object.Next()) {
+            const auto source = _manipulatorSourceLabels.find(object.Value().get());
+            if (source == _manipulatorSourceLabels.end() || source->second.IsNull()) { continue; }
+            const TDF_Label& label = source->second;
+            // The edit controller moves a part with a saved cut only on its own (one change
+            // per edit), so moving it together with other parts was thrown away on release.
+            if (several && retained_solid::HasRecord(label)) { return 1; }
+            // The round Scale handle on one holed part: its size is stored only as "same place,
+            // new scale", so a handle whose centre is off the part's origin could never be
+            // stored (the part went back on release). Refused here, reason 3.
+            if (isScale && !several && _manipulator->ActiveMode() == AIS_MM_ScalingUniform
+                && retained_solid::HasRecord(label)) {
+                const gp_Pnt centre = _manipulator->Position().Location();
+                const gp_XYZ origin = object.Value()->LocalTransformation().TranslationPart();
+                const double reach = std::max(1.0, origin.Modulus());
+                if ((centre.XYZ() - origin).Modulus() > 1e-7 * reach) { return 3; }
+            }
+            // A one-axis stretch of one holed part is stored by turning the hole into plain
+            // shape (finishInteraction, bakeSavedCut); a hole that cannot be turned is refused.
+            if (stretches && retained_solid::HasRecord(label)
+                && !myDoc->CanBakeSavedCutForFaceEdit(label)) { return 2; }
+            if (stretches) {
+                OcctObjectTransformState state;
+                if (myDoc->CaptureObjectTransformStateForLabel(label, state)
+                    && (!state.sweep.label.IsNull() || !state.loft.label.IsNull())) { return 2; }
+            }
+        }
+        return 0;
+    }
+
+    bool ObjectInteractor::isRoundScaleOfOneHoledPart() const {
+        if (_manipulator.IsNull() || !_manipulator->HasActiveMode()
+            || _manipulatorType != PrimitiveManipulatorType::PrimitiveGizmoTypeScale
+            || _manipulator->ActiveMode() != AIS_MM_ScalingUniform) { return false; }
+        const Handle(Core3DManipulatorObjectSequence) objects = _manipulator->Objects();
+        if (objects.IsNull() || objects->Size() != 1) { return false; }
+        const auto source = _manipulatorSourceLabels.find(objects->First().get());
+        return source != _manipulatorSourceLabels.end() && !source->second.IsNull()
+            && retained_solid::HasRecord(source->second);
+    }
+
     bool ObjectInteractor::startTransformManipulator(const int theX, const int theY) {
+        _handleDragRefusedThisTouch = false;
+        _roundScaleAdmittedAtOrigin = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
 		if (hasUnresolvedEdit()) { return false; }
 		if (ManipulatorRequiresBRepModeling(_manipulatorType)
@@ -3440,6 +3510,20 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                     cancelInteraction();
                     return false;
                 }
+                if (const int refusal = handleDragRefusal()) {
+                    // Refused before anything moves: the handle lets go, the camera does not
+                    // turn for this touch, and the app says why at the touch-up ("refused").
+                    NoteGestureTrace("refused", int(_manipulator->ActiveMode()), refusal);
+                    NoteHandleDragRefusal(refusal);
+                    _manipulator->DeactivateCurrentMode();
+                    myContext->ClearDetected(Standard_False);
+                    myContext->UpdateCurrentViewer();
+                    _handleDragRefusedThisTouch = true;
+                    return true;
+                }
+                // Not refused: for the round handle on one holed part that means its centre is
+                // the part's origin (reason 3), so the lift follows this decision.
+                _roundScaleAdmittedAtOrigin = isRoundScaleOfOneHoledPart();
                 _manipulator->StartTransform(theX, theY, myView, myContext);
 				_manipulatorGestureActive = true;
                 return true;
@@ -3513,6 +3597,73 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 }
             }
             return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool ObjectInteractor::debugFindHandlePixel(
+        const Standard_Integer mode, const Standard_Integer axis,
+        Standard_Integer& x, Standard_Integer& y) noexcept {
+        if (mode < 0 || mode > 3 || axis < 0 || axis > 2
+            || _manipulator.IsNull() || !_manipulator->IsAttached()
+            || myView.IsNull() || myContext.IsNull() || isManipulatorGestureActive()) {
+            return false;
+        }
+        try {
+            OCC_CATCH_SIGNALS
+            const AIS_ManipulatorMode modes[] = {
+                AIS_MM_Translation, AIS_MM_Rotation, AIS_MM_ScalingUniform, AIS_MM_Scaling};
+            const gp_Ax2 position = _manipulator->Position();
+            // The replay's fixed camera, so the pixel is the same on every device.
+            const double cameraSpan = 400.0;
+            myView->Camera()->SetProjectionType(Graphic3d_Camera::Projection_Orthographic);
+            myView->Camera()->SetEyeAndCenter(
+                position.Location().Translated(gp_Vec(cameraSpan, cameraSpan, cameraSpan)),
+                position.Location());
+            myView->Camera()->SetUp(gp_Dir(-1.0, -1.0, 2.0));
+            myView->Camera()->SetScale(cameraSpan);
+            myView->Redraw();
+            const gp_Dir directions[] = {
+                position.XDirection(), position.YDirection(), position.Direction()};
+            Standard_Integer cx = 0, cy = 0, ax = 0, ay = 0;
+            myView->Convert(position.Location().X(), position.Location().Y(),
+                            position.Location().Z(), cx, cy);
+            // Rotate: the ring lies in the plane of the next two axes; walk along the next one.
+            const gp_Pnt toward = position.Location().Translated(
+                gp_Vec(directions[mode == 1 ? (axis + 1) % 3 : axis]) * 10.0);
+            myView->Convert(toward.X(), toward.Y(), toward.Z(), ax, ay);
+            double dx = ax - cx, dy = ay - cy;
+            const double length = std::hypot(dx, dy);
+            if (mode == 2) { dx = 0; dy = 0; }
+            else if (length < 1e-6) { return false; }
+            else { dx /= length; dy /= length; }
+            // The round Scale handle sits at the centre: try rings of pixels around it.
+            std::vector<std::array<Standard_Integer, 2>> tries;
+            if (mode == 2) {
+                for (int r = 0; r <= 40; r += 2)
+                    for (int i = -r; i <= r; i += 2)
+                        for (const std::array<int, 2>& d : std::initializer_list<std::array<int, 2>>{
+                                 {i, -r}, {i, r}, {-r, i}, {r, i}})
+                            tries.push_back({cx + d[0], cy + d[1]});
+            } else {
+                for (int step = 0; step <= 600; ++step)
+                    tries.push_back({cx + Standard_Integer(std::lround(dx * step)),
+                                     cy + Standard_Integer(std::lround(dy * step))});
+            }
+            for (const auto& t : tries) {
+                const Standard_Integer px = t[0], py = t[1];
+                myContext->MoveTo(px, py, myView, Standard_False);
+                if (myContext->HasDetected() && myContext->DetectedInteractive() == _manipulator
+                    && _manipulator->HasActiveMode() && _manipulator->ActiveMode() == modes[mode]
+                    && (mode == 2 || _manipulator->ActiveAxisIndex() == axis)) {
+                    x = px; y = py;
+                    myContext->ClearDetected(Standard_False);
+                    return true;
+                }
+            }
+            myContext->ClearDetected(Standard_False);
+            return false;
         } catch (...) {
             return false;
         }
@@ -3597,6 +3748,30 @@ Standard_Boolean DuplicateFaceFinishesMatch(
             if (!_manipulator->DebugActivateGesture(modes[mode], axis)) {
                 return false;
             }
+            _handleDragRefusedThisTouch = false;
+            _roundScaleAdmittedAtOrigin = false;
+            if (_debugNextReplayCentreNudge != 0.0) {
+                const Handle(Core3DManipulatorObjectSequence) objects = _manipulator->Objects();
+                if (!objects.IsNull() && objects->Size() >= 1) {
+                    const gp_XYZ origin = objects->First()->LocalTransformation().TranslationPart();
+                    const double reach = std::max(1.0, origin.Modulus());
+                    gp_Ax2 nudged = _manipulator->Position();
+                    nudged.SetLocation(gp_Pnt(origin).Translated(
+                        gp_Vec(nudged.XDirection()) * (_debugNextReplayCentreNudge * 1e-7 * reach)));
+                    _manipulator->SetPosition(nudged);
+                }
+                _debugNextReplayCentreNudge = 0.0;
+            }
+            if (const int refusal = handleDragRefusal()) {
+                // The same touch-down refusal as startTransformManipulator: nothing moves,
+                // no samples, the outcome list says "refused".
+                NoteGestureTrace("refused", int(_manipulator->ActiveMode()), refusal);
+                NoteHandleDragRefusal(refusal);
+                _manipulator->DeactivateCurrentMode();
+                myContext->ClearDetected(Standard_False);
+                return true;
+            }
+            _roundScaleAdmittedAtOrigin = isRoundScaleOfOneHoledPart();
             _manipulator->StartTransform(
                 points.front()[0], points.front()[1], myView, myContext);
             _manipulatorGestureActive = _manipulator->HasActiveTransformation();
@@ -3698,9 +3873,17 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     // 1 = before the change check, 2 = before the per-part checks,
     // 3 = before the request is built, 4 = handed to the edit controller.
     static int sGestureFinishStage = 0;
+    // Set while a touch-up that changed nothing (a tap on a handle, a drag back to
+    // where it began) cancels: nothing shown was lost, so it is noted as detail 0.
+    static bool sGestureCancelUnchanged = false;
     // The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by
     // "+", read by the app's UI-test telemetry (no "-" in it). Main thread only.
     static char sGestureDropTrace[320] = "";
+    // The reason (1, 2 or 3, see handleDragRefusal) the newest touch's handle was refused at
+    // touch-down, 0 when none. The app takes it (and so clears it) at touch-down and at the
+    // touch-up, so a later trace entry or a full trace buffer can never drop the sentence.
+    // Main thread only.
+    static int sHandleDragRefusalReason = 0;
     static void NoteGestureTrace(const char* site, int mode, int detail) noexcept {
         char entry[48];
         snprintf(entry, sizeof entry, "%s:m%d:s%d:d%d", site, mode < 0 ? 99 : mode,
@@ -3713,6 +3896,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         if (sGestureDropTrace[0] != 0) { strcat(sGestureDropTrace, "+"); }
         strcat(sGestureDropTrace, entry);
     }
+    static void NoteHandleDragRefusal(int reason) noexcept { sHandleDragRefusalReason = reason; }
     static void NoteGestureDropped(const char* site, int mode, int detail) noexcept {
         os_log(OS_LOG_DEFAULT,
                "SHAPEYARD_GESTURE_DROPPED site=%{public}s mode=%d stage=%d detail=%d",
@@ -3724,6 +3908,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         NoteGestureTrace(site, mode, detail);
     }
     extern "C" __attribute__((visibility("default"), used))
+    int ShapeyardTakeHandleDragRefusal(void) {
+        const int reason = sHandleDragRefusalReason;
+        sHandleDragRefusalReason = 0;
+        return reason;
+    }
+    extern "C" __attribute__((visibility("default"), used))
     const char* ShapeyardDebugGestureDropTrace(void) {
         return sGestureDropTrace[0] != 0 ? sGestureDropTrace : "none";
     }
@@ -3732,6 +3922,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         // Declared before GestureStateReset: notification follows both the
         // history reconciliation and the active-gesture flag reset on exit.
         GeometrySnapTerminalNotification notification{*this};
+        // A refused handle holds only for its own touch (Fable review follow-up 1).
+        _handleDragRefusedThisTouch = false;
+        struct AdmittedReset final {
+            bool& admitted;
+            ~AdmittedReset() noexcept { admitted = false; }
+        } admittedReset{_roundScaleAdmittedAtOrigin};
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         sGestureFinishStage = 1;
         struct StageReset final { ~StageReset() noexcept { sGestureFinishStage = 0; } } aStageReset;
@@ -3817,6 +4013,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 					|| !presentation->Shape().IsEqual(cached->second);
 			}
 			if (!didChange) {
+				sGestureCancelUnchanged = true;
+				struct UnchangedReset final { ~UnchangedReset() noexcept { sGestureCancelUnchanged = false; } } aUnchangedReset;
 				cancelInteraction();
 				return;
 			}
@@ -3935,6 +4133,33 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                         rotation.delta = _manipulator->GestureTransformation();
                         request.rotationAroundPivot = rotation;
                         request.transform = rotation.delta * before.transform;
+                    } else if (activeMode == AIS_MM_ScalingUniform && changes.size() == 1
+                               && retained_solid::HasRecord(change.second)) {
+                        // C1 follow-up (5.35.7): the round Scale handle on one part with a saved
+                        // hole. The edit controller stores a saved cut's size only as "same place,
+                        // new scale" and compares exactly (OrdinaryEditController ~878); the handle
+                        // scales about its own centre, which is the part's origin up to rounding,
+                        // so the drag was refused at the lift and snapped back. Send the exact
+                        // "same place, new scale" when the handle's centre is the part's origin.
+                        gp_Trsf exact = before.transform;
+                        exact.SetScaleFactor(request.transform.ScaleFactor());
+                        const gp_XYZ drift = request.transform.TranslationPart() - exact.TranslationPart();
+                        const double reach = std::max(1.0, exact.TranslationPart().Modulus());
+                        // The lift follows the touch-down decision (dc163dc4 review follow-up 1):
+                        // a handle admitted there as origin-centred always stores exactly that,
+                        // however far the drag scaled the rounding offset.
+                        if (_roundScaleAdmittedAtOrigin || drift.Modulus() <= 1e-7 * reach) {
+                            request.transform = exact;
+                            // The part on screen takes the same exact place, so the host's check
+                            // that the screen matches the request (1e-7) holds however far the drag
+                            // scaled the rounding offset. The move is far below anything visible.
+                            if (TransformDiffers(change.first->LocalTransformation(), exact)) {
+                                change.first->SetLocalTransformation(exact);
+                            }
+                            // The whole-gesture change must give the stored transform from the old
+                            // one (PrepareCollectiveGroupOrigin compares them for a Scale).
+                            request.collectiveWorldDelta = exact * before.transform.Inverted();
+                        }
                     } else if (activeMode == AIS_MM_Scaling) {
                         // M14-1 (build 12 matrix): a one-axis Scale handle rebuilds the solid,
                         // as a size typed in By numbers does, but sent no map of old geometry
@@ -3946,6 +4171,14 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                         const auto map = maps.find(Handle(AIS_InteractiveObject)(change.first));
                         if (map != maps.end() && !request.shape.IsEqual(before.shape))
                             request.faceColourMap = map->second;
+                        // C1 follow-up (5.35.7): a one-axis stretch of one part with a saved hole
+                        // is stored the way the size boxes store it (HOLE-BOX-DIM): the hole stays
+                        // as plain shape at the new size in the same Undo step. It used to be
+                        // refused at the lift (controller-begin, invalid) and snap back.
+                        if (changes.size() == 1 && retained_solid::HasRecord(change.second)
+                            && !request.shape.IsEqual(before.shape)
+                            && myDoc->CanBakeSavedCutForFaceEdit(change.second))
+                            request.bakeSavedCut = true;
                     }
 #ifdef DEBUG
                     if (_debugGestureTraceActive && !_debugGestureTrace.empty()) {
@@ -3960,9 +4193,21 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 }
                 sGestureFinishStage = 4;
                 OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
+#if DEBUG
+                // Test builds: which admission rule refused it (its source line), as one more
+                // outcome entry ("refusal-line"; the app's report ignores it).
+                const auto refusalRecord = std::make_shared<cylindrical_cut::DebugRefusalRecord>();
+                const cylindrical_cut::DebugRefusalScope refusalScope(refusalRecord);
+#endif
                 auto lease = controller->beginTransform(requests, &failure);
                 if (!lease) {
                     NoteGestureDropped("controller-begin", int(activeMode), int(failure));
+#if DEBUG
+                    if (const char* why = refusalRecord->reason.load()) {
+                        const char* colon = strrchr(why, ':');
+                        NoteGestureTrace("refusal-line", int(activeMode), colon ? atoi(colon + 1) : 0);
+                    }
+#endif
                     // An uncertain begin retains authority; only a definitive
                     // rejection/no-op permits cancelling the transient preview.
                     if (!controller->blocksNormalWork()) { cancelInteraction(); }
@@ -3983,12 +4228,40 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         }
     }
 
+    bool ObjectInteractor::settleHeldDrag() {
+        // sGestureFinishStage != 0: called from inside finishInteraction (its edit
+        // controller's repair or publication); finishing again there would only be
+        // refused as Busy, so it is cancelled exactly as before.
+        if (sGestureFinishStage != 0 || hasUnresolvedEdit()
+            || !_manipulatorGestureActive || _manipulator.IsNull()
+            || !_manipulator->IsAttached() || !_manipulator->HasActiveMode()
+            || !_manipulator->HasActiveTransformation()) {
+            cancelInteraction();
+            return false;
+        }
+        const AIS_ManipulatorMode aMode = _manipulator->ActiveMode();
+        const bool isMove = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeMoveRotate
+            && (aMode == AIS_MM_Translation || aMode == AIS_MM_TranslationPlane);
+        const bool isScale = _manipulatorType == PrimitiveManipulatorType::PrimitiveGizmoTypeScale
+            && (aMode == AIS_MM_Scaling || aMode == AIS_MM_ScalingUniform);
+        if (!isMove && !isScale) {
+            cancelInteraction();
+            return false;
+        }
+        // Not a drop: the app's editor_gesture_dropped report ignores this site.
+        NoteGestureTrace("kept-on-cancel", int(aMode), 1);
+        finishInteraction();
+        return true;
+    }
+
     void ObjectInteractor::cancelInteraction() {
         GeometrySnapTerminalNotification notification{*this};
+        _handleDragRefusedThisTouch = false;
+        _roundScaleAdmittedAtOrigin = false;
         _geometryMoveSnap.reset(); syncGeometrySnapHighlight();
         if (_manipulatorGestureActive && !_manipulator.IsNull()) {
             NoteGestureDropped("cancel", int(_manipulator->ActiveMode()),
-                               _manipulator->HasActiveTransformation() ? 1 : 0);
+                               !sGestureCancelUnchanged && _manipulator->HasActiveTransformation() ? 1 : 0);
         }
 		if (hasUnresolvedEdit()) {
 			_manipulatorGestureActive = false;
@@ -4041,6 +4314,10 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 
     const bool ObjectInteractor::isManipulatorGestureActive() const {
         return _manipulatorGestureActive;
+    }
+
+    bool ObjectInteractor::isHandleDragRefusedThisTouch() const {
+        return _handleDragRefusedThisTouch;
     }
 
     const bool ObjectInteractor::isManipulatorInteractionActive() const {

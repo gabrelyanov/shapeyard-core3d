@@ -30,6 +30,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+//! The reason the newest touch's Move or Scale handle was refused at touch-down (1 several parts and
+//! one has a saved hole, 2 a one-way stretch of a swept part, 3 the round Scale handle on a holed
+//! part; 0 none), and clears it. Declared here so the app calls it directly: a build without it does
+//! not compile. Main thread only.
+FOUNDATION_EXTERN int ShapeyardTakeHandleDragRefusal(void);
+//! The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by "+", or "none". Read by
+//! the app's dropped-drag report. Main thread only.
+FOUNDATION_EXTERN const char *ShapeyardDebugGestureDropTrace(void);
+
 //! Native-only history witness. Providers cannot construct or serialize it.
 __attribute__((objc_subclassing_restricted))
 @interface Core3DModelingPlanHistory : NSObject
@@ -1916,6 +1925,16 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 //! Synchronous DEBUG fixture over real ordinary command ownership faults.
 - (NSDictionary<NSString *, NSNumber *> *_Nullable)debugProbeOrdinaryCommand:(NSInteger)mode;
 - (NSDictionary<NSString *, NSNumber *> *)debugOrdinaryCommandMarkerState;
+//! Join read side (CTO 11 Dec 01:10, "A step 1"): start (reset + enable) and read the process-wide
+//! audit of the read-side shape hashes (compared / differ at or below 64 KB; overAccepted /
+//! overRefused above it), and hash `byteCount` synthetic bytes outside and inside the read scope.
++ (void)debugStartJoinReadSideHashAudit;
+//! DEBUG canary for the read-side proofs: 0 off, 1 the 5.35.4 reader (no read side), 2 a writer
+//! without the 64 KB limit, 3 a broken read side. Tests set it back to 0 before they end.
++ (void)debugSetJoinReadSideMode:(NSInteger)mode NS_SWIFT_NAME(debugSetJoinReadSideMode(_:));
++ (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashAudit;
++ (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashSelfTestWithByteCount:(NSInteger)byteCount
+    NS_SWIFT_NAME(debugJoinReadSideHashSelfTest(byteCount:));
 - (NSDictionary<NSString *, NSNumber *> *_Nullable)debugProbeOrdinaryController:(NSInteger)mode;
 - (NSInteger)debugApplyViewerOrdinaryTransform:(NSInteger)mode paused:(BOOL)paused;
 - (NSInteger)debugReconcileViewerOrdinaryEdit;
@@ -2570,6 +2589,19 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 //! R14F-5 check: UIKit cancels the touch of the held drag (GLViewController touchesCancelled's
 //! own route). YES when the drag was resolved as a lift, NO when it was cancelled.
 - (BOOL)debugCancelRawTouchOfHeldGesture;
+//! R14F-5 check: a second finger goes down at a drawable point (GLViewController touchesBegan's own
+//! route for a touch that is not the first). NO when the viewer could not take it.
+- (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point
+    NS_SWIFT_NAME(debugBeginSecondRawTouch(atDrawablePoint:));
+//! dc163dc4 review follow-up 1 check: the next debugReplayGesture puts the handles' centre this
+//! fraction of the touch-down limit (1e-7 x the part's reach) off the part's origin, as rounding would.
+- (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit
+    NS_SWIFT_NAME(debugSetNextReplayHandleCentreNudge(fractionOfLimit:));
+//! Review follow-up 2: a one-finger tap on a handle (mode as debugReplayGesture) through the
+//! viewport's own touch path (touch-down, lift, tap). nil when no pixel finds the handle; else
+//! the drawable "x" and "y" tapped.
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
+    axis:(NSInteger)axis NS_SWIFT_NAME(debugTapHandleThroughTouchPath(mode:axis:));
 //! Current XCAF visual-material table size for ownership/GC regressions.
 - (NSInteger)debugVisualMaterialDefinitionCount;
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity;

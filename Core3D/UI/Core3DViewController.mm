@@ -9043,6 +9043,45 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     }
 }
 
++ (void)debugStartJoinReadSideHashAudit {
+    auto& audit = core3d::composite_recipe::ReadSideAudit();
+    audit.compared = 0; audit.differ = 0; audit.overAccepted = 0; audit.overRefused = 0;
+    audit.enabled = true;
+}
+
++ (void)debugSetJoinReadSideMode:(NSInteger)mode {
+    core3d::composite_recipe::ReadSideDebugMode() = (mode >= 0 && mode <= 3) ? int(mode) : 0;
+}
+
++ (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashAudit {
+    auto& audit = core3d::composite_recipe::ReadSideAudit();
+    return @{@"compared": @(audit.compared.load()), @"differ": @(audit.differ.load()),
+             @"overAccepted": @(audit.overAccepted.load()),
+             @"overRefused": @(audit.overRefused.load())};
+}
+
++ (NSDictionary<NSString *, NSNumber *> *)debugJoinReadSideHashSelfTestWithByteCount:(NSInteger)byteCount {
+    namespace cr = core3d::composite_recipe;
+    if (byteCount <= 0 || std::size_t(byteCount) > cr::MaximumReadSideHashBytes) return @{@"valid": @NO};
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(byteCount));
+    for (std::size_t index = 0; index < bytes.size(); ++index)
+        bytes[index] = std::uint8_t((index * 131u + 7u) & 0xFFu);
+    cr::Digest independent{}, outside{}, inside{}, today{};
+    CC_SHA256(bytes.data(), CC_LONG(bytes.size()), independent.data());
+    const bool todayOK = cr::Hash(bytes, today);
+    const bool outsideOK = cr::ReadSideShapeHash(bytes, outside);
+    bool insideOK = false;
+    {
+        const cr::ReadSideHashScope scope;
+        insideOK = cr::ReadSideShapeHash(bytes, inside);
+    }
+    return @{@"valid": @YES, @"todayAccepts": @(todayOK), @"outsideAccepts": @(outsideOK),
+             @"insideAccepts": @(insideOK),
+             @"outsideSameAsToday": @(outsideOK == todayOK && (!todayOK || outside == today)),
+             @"insideIsSHA256": @(insideOK && inside == independent),
+             @"scopeClosed": @(!cr::ReadSideHashActive())};
+}
+
 - (NSDictionary<NSString *, NSNumber *> *)debugOrdinaryCommandMarkerState {
     if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) {
         return @{@"valid": @NO};
@@ -13513,6 +13552,29 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
 - (BOOL)debugCancelRawTouchOfHeldGesture {
     return [NSThread isMainThread] && GLController != nil
         && [GLController debugResolveCancelledRawTouch];
+}
+
+- (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point {
+    return [NSThread isMainThread] && GLController != nil
+        && [GLController debugBeginSecondRawTouchAtDrawablePoint:point];
+}
+
+- (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit {
+    if (![NSThread isMainThread] || GLController.viewer == nullptr) { return; }
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor != nullptr) { interactor->debugSetNextReplayCentreNudge(fractionOfLimit); }
+}
+
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
+    axis:(NSInteger)axis {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return nil; }
+    [self setGizmoType:mode >= 2 ? PrimitiveGizmoTypeScale : PrimitiveGizmoTypeMoveRotate];
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor == nullptr) { return nil; }
+    Standard_Integer x = 0, y = 0;
+    if (!interactor->debugFindHandlePixel((Standard_Integer)mode, (Standard_Integer)axis, x, y)) { return nil; }
+    if (![GLController debugTapThroughTouchPathAtDrawablePoint:CGPointMake(x, y)]) { return nil; }
+    return @{@"x": @(x), @"y": @(y)};
 }
 
 - (NSNumber *_Nullable)debugDocumentMetersPerUnit {

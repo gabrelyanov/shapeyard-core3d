@@ -5,6 +5,7 @@
 
 #include "BevelOperationController.hpp"
 #include "CheckedBitsGuard.hxx"
+#include "PeriodicFaceEdgeGuard.hxx"
 #include "../OCCTKit/FilletFailureClassifier.hxx"
 #include "../OCCTKit/FilletReachGuard.hxx"
 #include "../OCCTKit/ProfilePersistence.hxx"
@@ -781,6 +782,7 @@ ChamferInput ChamferInputWithoutFlatSeams(
         aUnify.AllowInternalEdges(Standard_False);
         aUnify.SetAngularTolerance(kFlatSeamAngularTolerance);
         aUnify.KeepShapes(aKeep);
+        KeepPeriodicFaceEdges(aUnify, theShape);
         aUnify.Build();
         const TopoDS_Shape aMerged = aUnify.Shape();
         if (aMerged.IsNull()

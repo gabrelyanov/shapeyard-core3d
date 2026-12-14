@@ -218,8 +218,21 @@ namespace core3d {
     public:
         bool transformManipulator(int theX, int theY);
         bool startTransformManipulator(int theX, int theY);
+        //! Why a Move/Scale handle drag on this selection could never be stored, checked at
+        //! touch-down before anything moves (0 = it can be stored; 1 = several parts and one
+        //! has a saved cut; 2 = a one-axis stretch of a sweep, loft or unbakeable saved cut;
+        //! 3 = the round Scale handle on a holed part, centred off the part's origin).
+        int handleDragRefusal() const;
+        //! The round Scale handle on exactly one part that has a saved hole.
+        bool isRoundScaleOfOneHoledPart() const;
         void finishInteraction();
         void cancelInteraction();
+        //! R14F-5: something outside the touch ends a held handle drag (tool change, selection
+        //! change, the app going inactive). A Move arrow or Scale handle drag that has moved is
+        //! resolved as a lift (finishInteraction, every commit check still decides); the turn
+        //! ring, Mirror and every other case are cancelled as before. Never re-enters a finish
+        //! that is already running. true when the drag was handed to finishInteraction.
+        bool settleHeldDrag();
 #ifdef DEBUG
         //! Mode 0 Move, 1 Rotate, 2 uniform Scale, 3 axis Scale. Values are
         //! model-unit offsets, degrees, or scale factors; the first is start.
@@ -235,6 +248,14 @@ namespace core3d {
         //! R14F-5 check: the next replay stops before its lift, the handle still held,
         //! so the check can end the drag itself (a touch UIKit cancels).
         void debugSetReplayLeavesGestureHeld(bool held) noexcept { _debugReplayLeavesGestureHeld = held; }
+        //! dc163dc4 review follow-up 1 check: the next replay moves the handles' centre along its X
+        //! axis by this fraction of the touch-down limit (1e-7 x the part's reach), as rounding would.
+        void debugSetNextReplayCentreNudge(double fractionOfLimit) noexcept { _debugNextReplayCentreNudge = fractionOfLimit; }
+        //! A drawable pixel where hit detection finds this handle (mode as debugReplayGesture,
+        //! axis ignored for the round Scale handle), walking out from the handles' centre on
+        //! screen. Sets the replay's fixed camera first. false when no pixel finds it.
+        bool debugFindHandlePixel(Standard_Integer mode, Standard_Integer axis,
+                                  Standard_Integer& x, Standard_Integer& y) noexcept;
 #endif
         void setManipulatorType(PrimitiveManipulatorType type);
         //! Per-editor guided placement policy; ordinary editors default to rotation.
@@ -278,6 +299,9 @@ namespace core3d {
         const bool isManipulatorGestureActive() const;
         //! Legacy detected-mode state used by GL touch/tap suppression.
         const bool isManipulatorInteractionActive() const;
+        //! True from a handle refused at touch-down (handleDragRefusal) until that
+        //! touch lifts or is cancelled: the touch neither turns the camera nor picks.
+        bool isHandleDragRefusedThisTouch() const;
         const PrimitiveManipulatorType getManipulatorType() const;
 
         //! Publish an already-committed authoritative transform to the
@@ -739,6 +763,15 @@ namespace core3d {
 			MirrorPreviewState::Unavailable;
 		std::uint64_t _mirrorPreviewGeneration = 0;
 		bool _manipulatorGestureActive = false;
+		// Set when this touch's handle drag was refused at touch-down: the touch is
+		// used up (no camera turn) until the next touch-down.
+		bool _handleDragRefusedThisTouch = false;
+		// The round Scale handle on one part with a saved hole was admitted at touch-down as
+		// centred on the part's origin: the lift then stores exactly "same place, new scale".
+		bool _roundScaleAdmittedAtOrigin = false;
+#ifdef DEBUG
+		double _debugNextReplayCentreNudge = 0.0;
+#endif
 #ifdef DEBUG
         bool _debugGestureTraceActive = false;
         bool _debugReplayLeavesGestureHeld = false;

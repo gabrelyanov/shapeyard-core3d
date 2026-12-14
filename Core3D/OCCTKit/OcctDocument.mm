@@ -89,6 +89,7 @@ struct Cut475Scope {
 #include "RetainedSolidAttribute.hxx"
 #include "CompositeRecipeAttribute.hxx"
 #include "AuthoredParameterNativeOwner.hxx"
+#include "../UI/PeriodicFaceEdgeGuard.hxx"
 #if DEBUG
 #include "../UI/OrdinaryEditController.hpp"
 #endif
@@ -9421,6 +9422,9 @@ Standard_Boolean ValidateGeometryDocument(
     core3d::retained_edge_treatment::save_view::ValidationRoute route =
         core3d::retained_edge_treatment::save_view::ValidationRoute::Geometry)
 {
+    // A whole document is being checked (open, save): Join records over 64 KB written by a
+    // later version are read, not refused (CTO 11 Dec 01:10, "A step 1"). Nothing new is made here.
+    const core3d::composite_recipe::ReadSideHashScope readSide;
     try {
         OCC_CATCH_SIGNALS
         if (document.IsNull() || document->GetData().IsNull()
@@ -10293,7 +10297,9 @@ const std::shared_ptr<const InputSnapshot>& PromotionPlan::snapshot() const noex
 namespace {
 bool OrdinaryInputHash(const std::vector<std::uint8_t>& bytes,
                        core3d::retained_recipe::Digest& digest) noexcept {
-    return core3d::composite_recipe::Hash(bytes, digest);
+    // Today's capped hash (never inside a read scope here); ReadSideShapeHash lets the DEBUG
+    // canary "writer without the 64 KB limit" (proof (c)) lift the cap.
+    return core3d::composite_recipe::ReadSideShapeHash(bytes, digest);
 }
 
 template<class Value>
@@ -11391,9 +11397,10 @@ bool ReplayPlainProfileCut(
             cut.SetUseOBB(Standard_True); cut.SetCheckInverted(Standard_True);
             cut.Build();
             if (!cut.IsDone()) return false;
-            cut.SimplifyResult();
+            const TopoDS_Shape simplified = core3d::GuardedSimplifyResult(
+                cut.Shape(), core3d::plain_profile_cut::FuzzyValue);
             TopoDS_Shape canonical;
-            if (!PlainProfileCutCanonicalCandidate(cut.Shape(), canonical, visits))
+            if (!PlainProfileCutCanonicalCandidate(simplified, canonical, visits))
                 return false;
             const TopoDS_Shape oracle = BuildPlainProfileCutExpectedPrefix(
                 subject, holes, index, subjectToCarrier);
@@ -12603,7 +12610,7 @@ bool PairDefinition(const ap::PairCapture::State& state,
                         state.owner->Document(), persistedSource)
                     || !core3d::retained_part_boolean::ExactShapeBytes(
                         persistedSource, sourceBytes)
-                    || !core3d::composite_recipe::Hash(
+                    || !core3d::composite_recipe::ReadSideShapeHash(
                         std::vector<std::uint8_t>(sourceBytes.begin(), sourceBytes.end()),
                         geometry)
                     || !core3d::composite_recipe::Hash(recipes[index], recipe)
@@ -12642,7 +12649,7 @@ bool PairDefinition(const ap::PairCapture::State& state,
             if (effectiveShape.IsNull()
                 || !core3d::retained_part_boolean::ExactShapeBytes(
                     effectiveShape, effectiveBytes)
-                || !core3d::composite_recipe::Hash(
+                || !core3d::composite_recipe::ReadSideShapeHash(
                     std::vector<std::uint8_t>(
                         effectiveBytes.begin(), effectiveBytes.end()),
                     effective.commitments.geometry))
@@ -12746,7 +12753,7 @@ bool PairPersistenceSource(const TopoDS_Shape& source,
         std::string bytes;
         core3d::retained_recipe::Digest actual{};
         if (!core3d::retained_part_boolean::ExactShapeBytes(output, bytes)
-            || !core3d::composite_recipe::Hash(
+            || !core3d::composite_recipe::ReadSideShapeHash(
                 std::vector<std::uint8_t>(bytes.begin(), bytes.end()), actual)
             || actual != expected) {
             output.Nullify();
@@ -12870,6 +12877,10 @@ core3d::authored_parameter::PairCaptureReply OcctDocument::CaptureBooleanSources
                 labels[index], core3d::ordinary_input::Purpose::SolidModel);
             if (!admitted.ready()) {
                 BooleanCaptureDebugRefusal(index, "tool-input-not-ready");
+#if DEBUG
+                std::fprintf(stderr, "BOOLEAN_CAPTURE_TOOL_INPUT input=%zu refusal=%d\n",
+                    index, int(admitted.refusal));
+#endif
                 return PairCaptureRefused(PairRefusal::UnsupportedSource);
             }
             bool ordinary = false;
@@ -13976,6 +13987,7 @@ bool TidyJoinKeepingLooks(const OcctDocument& document, const TopoDS_Shape& resu
         ShapeUpgrade_UnifySameDomain unify(result, Standard_True, Standard_True, Standard_False);
         unify.AllowInternalEdges(Standard_False);
         if (!seams.IsEmpty()) unify.KeepShapes(seams);
+        core3d::KeepPeriodicFaceEdges(unify, result);
         unify.Build();
         const TopoDS_Shape merged = unify.Shape();
         if (merged.IsNull()) return false;
@@ -14336,6 +14348,42 @@ static Standard_Boolean DrillRoundHole(
     } catch (...) { output.Nullify(); refusal = "invalid-result"; return Standard_False; }
 }
 
+// The same reading of the centre line as DrillRoundHole's "through" rule: the first
+// way out after the start, then anything of the part further along.
+Standard_Boolean OcctDocument::ThroughHoleStopsShort(
+    const TDF_Label& label, const gp_Pnt& start, const gp_Dir& direction)
+    const noexcept {
+    try {
+        if (![NSThread isMainThread] || myOcafDoc.IsNull() || label.IsNull()
+            || label.Data() != myOcafDoc->GetData()) return Standard_False;
+        const TopoDS_Shape source = SingleSolidOf(DetachedCopy(XCAFDoc_ShapeTool::GetShape(label)));
+        if (source.IsNull() || source.ShapeType() != TopAbs_SOLID) return Standard_False;
+        Bnd_Box box; BRepBndLib::AddOptimal(source, box, Standard_False, Standard_False);
+        if (box.IsVoid()) return Standard_False;
+        const double reach = std::sqrt(box.SquareExtent());
+        if (!std::isfinite(reach) || !(reach > 0)) return Standard_False;
+        IntCurvesFace_ShapeIntersector crossings;
+        crossings.Load(source, Precision::Confusion());
+        crossings.Perform(gp_Lin(start, direction), -reach, reach);
+        const double eps = reach * 1e-6;
+        std::vector<std::pair<double, IntCurveSurface_TransitionOnCurve>> points;
+        for (Standard_Integer i = 1; i <= crossings.NbPnt(); ++i)
+            points.emplace_back(crossings.WParameter(i), crossings.Transition(i));
+        std::sort(points.begin(), points.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        double exit = -1;
+        for (const auto& point : points) {
+            if (point.first < -eps) continue;
+            if (exit < 0 && point.first > eps && point.second == IntCurveSurface_Out) {
+                exit = point.first;
+            } else if (exit >= 0 && point.first > exit + eps) {
+                return Standard_True;
+            }
+        }
+        return Standard_False;
+    } catch (...) { return Standard_False; }
+}
+
 Standard_Boolean OcctDocument::ApplyThroughHole(
     const TDF_Label& label, const Handle(AIS_Shape)& presentation,
     const gp_Pnt& start, const gp_Dir& direction, double radius, double depth,
@@ -14415,6 +14463,8 @@ Standard_Boolean OcctDocument::ApplyThroughHole(
 // testHolesRepeatsTheHoleOfAnOrdinaryCubeInARow..., testThreeHolesSideBySideInOneCubeAllDrill).
 // Diagnosis it follows: N/MODEL-ROUNDS/01-desk-lamp-build6/FABLE/HOLES.md
 #include <BRepAlgoAPI_Defeaturing.hxx>
+#include <BRepTools_ReShape.hxx>
+#include <TopoDS_Wire.hxx>
 
 namespace {
 struct RoundHoleOfSolid {
@@ -14708,6 +14758,55 @@ Standard_Boolean OcctDocument::BuildHoleRow(
     } catch (...) { output.Nullify(); refusal = "invalid-result"; return Standard_False; }
 }
 
+// On a round wall the Fuse below can leave a patch at the mouth even when its rim is free to
+// merge. If the mouths are whole inner wires, closing just removes those trims and the bore.
+// No new periodic edges are made and every other edge must survive with its original identity.
+static bool CloseHoleAtWholeRoundMouth(const TopoDS_Shape& source, const TopoDS_Shape& closed,
+    const TopTools_IndexedMapOfShape& removedFaces, const TopTools_IndexedMapOfShape& removedEdges,
+    const Standard_Integer expectedFaces, TopoDS_Shape& kept) {
+    BRepTools_ReShape edit;
+    edit.ModeConsiderLocation() = Standard_True;
+    bool roundMouth = false;
+    for (TopExp_Explorer it(source, TopAbs_FACE); it.More(); it.Next()) {
+        const TopoDS_Face& face = TopoDS::Face(it.Current());
+        if (removedFaces.Contains(face)) { edit.Remove(face); continue; }
+        for (TopExp_Explorer wire(face, TopAbs_WIRE); wire.More(); wire.Next()) {
+            bool rim = false, other = false;
+            for (TopExp_Explorer edge(wire.Current(), TopAbs_EDGE); edge.More(); edge.Next()) {
+                if (removedEdges.Contains(edge.Current())) rim = true;
+                else other = true;
+            }
+            if (!rim) continue;
+            // A rim crossing a Split or seam is part of an outer boundary. Never drop it.
+            if (other || wire.Current().IsSame(BRepTools::OuterWire(face))) return false;
+            roundMouth |= core3d::FaceIsOnPeriodicSurface(face);
+            edit.Remove(wire.Current());
+        }
+    }
+    if (!roundMouth) return false;
+    const TopoDS_Shape filled = SingleSolidOf(edit.Apply(source));
+    if (filled.IsNull() || filled.ShapeType() != TopAbs_SOLID
+        || !BRepCheck_Analyzer(filled, Standard_True).IsValid()) return false;
+    TopTools_IndexedMapOfShape faces, before, after;
+    TopExp::MapShapes(filled, TopAbs_FACE, faces);
+    if (faces.Extent() != expectedFaces) return false;
+    TopExp::MapShapes(source, TopAbs_EDGE, before);
+    TopExp::MapShapes(filled, TopAbs_EDGE, after);
+    if (after.Extent() != before.Extent() - removedEdges.Extent()) return false;
+    for (Standard_Integer i = 1; i <= before.Extent(); ++i)
+        if (after.Contains(before(i)) == removedEdges.Contains(before(i))) return false;
+    for (TopExp_Explorer edge(filled, TopAbs_EDGE); edge.More(); edge.Next())
+        if (edge.Current().Orientation() == TopAbs_INTERNAL || edge.Current().Orientation() == TopAbs_EXTERNAL)
+            return false;
+    GProp_GProps closedMass, filledMass;
+    BRepGProp::VolumeProperties(closed, closedMass);
+    BRepGProp::VolumeProperties(filled, filledMass);
+    if (!(closedMass.Mass() > 0)
+        || std::abs(filledMass.Mass() - closedMass.Mass()) > 1.0e-6 * closedMass.Mass()) return false;
+    kept = filled;
+    return true;
+}
+
 // Build 11 red S2F1 (CTO 23 Nov 12:04): closing a hole with Defeaturing also tidies the faces around it into one
 // where they lie in one plane, even across lines the hole never touched: the flat seams of a part Joined by the
 // retained route (that route keeps them; only the baked Join tidies), or a Split line beside the hole. R9-C1 then
@@ -14723,6 +14822,19 @@ static Standard_Boolean CloseHoleKeepingLines(
     try {
         OCC_CATCH_SIGNALS
         if (source.IsNull() || closed.IsNull() || removedFaces.IsEmpty() || expectedFaces < 1) return Standard_False;
+        TopTools_IndexedMapOfShape removedEdges, removedVertices;
+        for (Standard_Integer i = 1; i <= removedFaces.Extent(); ++i) {
+            TopExp::MapShapes(removedFaces(i), TopAbs_EDGE, removedEdges);
+            TopExp::MapShapes(removedFaces(i), TopAbs_VERTEX, removedVertices);
+        }
+        try {
+            OCC_CATCH_SIGNALS
+            if (CloseHoleAtWholeRoundMouth(source, closed, removedFaces, removedEdges, expectedFaces, kept))
+                return Standard_True;
+        } catch (...) {
+            // A failed wire inspection or reshape must still get the guarded Fuse below.
+            kept.Nullify();
+        }
         TopTools_ListOfShape arguments, tools;
         arguments.Append(source); tools.Append(closed);
         BRepAlgoAPI_Fuse fuse;
@@ -14735,11 +14847,6 @@ static Standard_Boolean CloseHoleKeepingLines(
         const TopoDS_Shape fused = SingleSolidOf(fuse.Shape());
         if (fused.IsNull() || fused.ShapeType() != TopAbs_SOLID) return Standard_False;
         // The part's own lines and corners, as the Fuse gave them back; the hole's wall and floor are not kept.
-        TopTools_IndexedMapOfShape removedEdges, removedVertices;
-        for (Standard_Integer i = 1; i <= removedFaces.Extent(); ++i) {
-            TopExp::MapShapes(removedFaces(i), TopAbs_EDGE, removedEdges);
-            TopExp::MapShapes(removedFaces(i), TopAbs_VERTEX, removedVertices);
-        }
         TopTools_MapOfShape keep;
         const auto keepImages = [&](const TopoDS_Shape& shape) {
             const TopTools_ListOfShape& images = fuse.Modified(shape);
@@ -14756,6 +14863,7 @@ static Standard_Boolean CloseHoleKeepingLines(
         ShapeUpgrade_UnifySameDomain unify(fused, Standard_True, Standard_True, Standard_False);
         unify.AllowInternalEdges(Standard_False);
         if (!keep.IsEmpty()) unify.KeepShapes(keep);
+        core3d::KeepPeriodicFaceEdges(unify, fused);
         unify.Build();
         const TopoDS_Shape merged = SingleSolidOf(unify.Shape());
         if (merged.IsNull() || merged.ShapeType() != TopAbs_SOLID
@@ -18132,6 +18240,16 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
 
 Standard_Boolean OcctDocument::CanBakeBooleanResultForFaceEdit(
     const TDF_Label& label) const noexcept {
+    return CanUseBooleanResultAsPlainSolid(label, false);
+}
+
+Standard_Boolean OcctDocument::CanDuplicateBooleanResult(
+    const TDF_Label& label) const noexcept {
+    return CanUseBooleanResultAsPlainSolid(label, true);
+}
+
+Standard_Boolean OcctDocument::CanUseBooleanResultAsPlainSolid(
+    const TDF_Label& label, bool copyFaceFinishes) const noexcept {
     try {
         OCC_CATCH_SIGNALS
         if (![NSThread isMainThread] || myOcafDoc.IsNull() || label.IsNull()
@@ -18164,26 +18282,65 @@ Standard_Boolean OcctDocument::CanBakeBooleanResultForFaceEdit(
             || !core3d::sweep_persistence::Read(myOcafDoc, label, sweep) || !sweep.label.IsNull()
             || !core3d::loft_persistence::Read(myOcafDoc, label, loft) || !loft.label.IsNull())
             return Standard_False;
-        // The same rule PrepareBooleanResultForFaceEdit applies before it
-        // removes the record, so an admitted Bevel is never refused at Apply.
         core3d::composite_recipe::Record record;
-        OcctScalarAppearanceState appearance;
+        const bool read = core3d::composite_recipe::Read(myOcafDoc, label, record)
+            && record.value && !record.label.IsNull();
 #if DEBUG
-        core3d::g_bakeSavedCutRefusal = "brecords";
-        if (core3d::composite_recipe::Read(myOcafDoc, label, record) && record.value && !record.label.IsNull())
-            core3d::g_bakeSavedCutRefusal = record.value->definition.nodes.size() != 3
+        core3d::g_bakeSavedCutRefusal = !read ? "bnorecord"
+            : record.value->definition.nodes.size() != 3
                 ? "bnodes" + std::to_string(record.value->definition.nodes.size())
                 : !OriginalsFeature(record.value->definition) ? "boriginals"
                 : record.label.IsAttribute(core3d::retained_edge_treatment::AttributeID()) ? "brecordedge"
-                : !PairCaptureOriginalsAppearance(*this, label, appearance) ? "bappearance" : "bok";
-        else core3d::g_bakeSavedCutRefusal = "bnorecord";
+                : "bappearance";
 #endif
-        return core3d::composite_recipe::Read(myOcafDoc, label, record)
-            && record.value && !record.label.IsNull()
-            && record.value->definition.nodes.size() == 3
-            && OriginalsFeature(record.value->definition)
-            && !record.label.IsAttribute(core3d::retained_edge_treatment::AttributeID())
-            && PairCaptureOriginalsAppearance(*this, label, appearance);
+        if (!read || record.value->definition.nodes.size() != 3
+            || !OriginalsFeature(record.value->definition)
+            || record.label.IsAttribute(core3d::retained_edge_treatment::AttributeID()))
+            return Standard_False;
+        OcctScalarAppearanceState appearance;
+        if (!copyFaceFinishes) {
+            // Keep the exact same gate as PrepareBooleanResultForFaceEdit.
+            if (!PairCaptureOriginalsAppearance(*this, label, appearance)) return Standard_False;
+        } else {
+            // Only Duplicate maps the face labels before opening its command.
+            // A whole-part repaint can leave an unstyled face label behind.
+            // Keep checking that even a bare face belongs to this result.
+            // CaptureDuplicateFaceFinishes checks the complete scalar material,
+            // visibility and layers, then Duplicate checks the copied bindings.
+            if (!CaptureWholeObjectScalarAppearance(myOcafDoc, label, appearance))
+                return Standard_False;
+            TDF_LabelSequence children;
+            XCAFDoc_ShapeTool::GetSubShapes(label, children);
+            if (children.Length() > core3d::profile::MaximumLabels) return Standard_False;
+            const auto shapes = XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
+            for (int i = 1; i <= children.Length(); ++i) {
+                const auto& child = children.Value(i);
+                if (child.IsEqual(record.label)) continue;
+                const auto face = XCAFDoc_ShapeTool::GetShape(child);
+                if (face.IsNull() || face.ShapeType() != TopAbs_FACE
+                    || shapes.IsNull() || !shapes->IsSubShape(label, face)) return Standard_False;
+                if (!child.IsAttribute(XCAFDoc::VisMaterialRefGUID())) {
+                    // ClearPartSubshapeAppearance clears all of these together.
+                    // Never treat a broken material assignment as an empty face.
+                    if (child.IsAttribute(LocalPBRMaterialAttributeID())
+                        || child.IsAttribute(NormalTextureRecipeAttributeID())
+                        || child.IsAttribute(AutoPromotedEmissiveFactorAttributeID()))
+                        return Standard_False;
+                    for (int tag : {11, 12}) {
+                        const auto legacy = child.FindChild(tag, Standard_False);
+                        if (!legacy.IsNull() && legacy.IsAttribute(TDataStd_Integer::GetID()))
+                            return Standard_False;
+                    }
+                    continue;
+                }
+                XCAFDoc_VisMaterialPBR material;
+                if (!TryPBRMaterialForLabel(child, material)) return Standard_False;
+            }
+        }
+#if DEBUG
+        core3d::g_bakeSavedCutRefusal = "bok";
+#endif
+        return Standard_True;
     } catch (...) {
         return Standard_False;
     }
@@ -18425,11 +18582,14 @@ Standard_Boolean OcctDocument::CanDuplicateGeometryDefinitions(
             }
 
             core3d::pattern_recipe_clone::Source sourceRecipe;
+            // In a row also preserves face materials, but only asks for a
+            // plain copy after the stricter face-edit check has succeeded.
+            // Duplicate alone opts in for a painted, recorded Join.
             const bool plainSavedCutCopy = request.copiesSavedCutAsPlainSolid
                 && ((core3d::retained_solid::HasRecord(source)
                         && CanBakeSavedCutForFaceEdit(source))
                     || (core3d::composite_recipe::HasRecord(source)
-                        && (CanBakeBooleanResultForFaceEdit(source)
+                        && (CanUseBooleanResultAsPlainSolid(source, request.preservesAuthoredFaceMaterials)
                             // R14F-3: a Tube made along a Path is copied plain too.
                             || CanCopySpatialSweepAsPlainSolid(source))));
             if (!core3d::pattern_recipe_clone::Capture(myOcafDoc, source, sourceRecipe,
@@ -21132,6 +21292,7 @@ OcctMeshSolidConversionResult OcctDocument::PrepareMeshSolidConversion(
         ShapeUpgrade_UnifySameDomain unify(solid,Standard_True,Standard_True,Standard_False);
         unify.SetLinearTolerance(tolerance);
         unify.SetAngularTolerance(1.e-7);
+        core3d::KeepPeriodicFaceEdges(unify, solid);
         unify.Build();
         TopoDS_Shape result;int solids=0;
         for (TopExp_Explorer it(unify.Shape(),TopAbs_SOLID);it.More();it.Next()) { result=it.Current();++solids; }
@@ -24892,26 +25053,56 @@ Standard_Boolean OcctDocument::ClearObjectVisualMaterial(
     return Standard_True;
 }
 
+namespace {
+// The face paint writer reserves tags 1...12 and makes one primitive FACE
+// binding. Once its last look is removed, that binding alone would block
+// Edit originals and every tool that checks the Join before changing it.
+// Leave legacy placement slots, named faces and any other metadata intact.
+bool IsEmptyPaintBinding(const TDF_Label& root, const TDF_Label& label) {
+    if (label.Tag() <= 12 || !label.Father().IsEqual(root)) return false;
+    for (TDF_AttributeIterator it(label); it.More(); it.Next()) {
+        const auto& id = it.Value()->ID();
+        if (id == TNaming_NamedShape::GetID()) continue;
+        if (id != TDataStd_Name::GetID()) return false;
+        const auto name = Handle(TDataStd_Name)::DownCast(it.Value());
+        if (name.IsNull() || name->Get() != TCollection_ExtendedString("FACE")) return false;
+    }
+    for (TDF_ChildIterator it(label, Standard_True); it.More(); it.Next())
+        if (it.Value().HasAttribute()) return false;
+    Handle(TNaming_NamedShape) binding;
+    if (!label.FindAttribute(TNaming_NamedShape::GetID(), binding) || binding.IsNull()
+        || binding->Evolution() != TNaming_PRIMITIVE) return false;
+    const auto face = binding->Get();
+    if (face.IsNull() || face.ShapeType() != TopAbs_FACE) return false;
+    TNaming_Iterator pair(binding);
+    if (!pair.More() || !pair.OldShape().IsNull() || !pair.NewShape().IsSame(face)) return false;
+    pair.Next();
+    return !pair.More();
+}
+} // namespace
+
 Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root) {
     if (myOcafDoc.IsNull() || !myOcafDoc->HasOpenCommand()
         || !IsEditableFreeSimpleDefinitionLabel(root)
         || !EnsureGeometryRepresentationForMutation(root)) return Standard_False;
     const auto shapes = XCAFDoc_DocumentTool::ShapeTool(myOcafDoc->Main());
     if (shapes.IsNull()) return Standard_False;
-    // A part's own saved records (a Case's enclosure, a profile, sweep, loft, saved cut or bounded
+    // A part's own saved records (a Case's enclosure, a profile, sweep, loft, saved cut, Join or bounded
     // curve) live in child labels that hold a shape but are not faces of the part. They carry no
     // look; skip them instead of refusing, else a colour swatch on a Case did nothing (desk lamp
     // N03). Any other child that is not a face of the part still refuses.
     core3d::profile::Record profile; core3d::enclosure::Record enclosure;
     core3d::sweep_persistence::Record sweep; core3d::loft_persistence::Record loft;
     core3d::retained_solid::Record retained; core3d::bounded_curve::Record curve;
-    if (!core3d::profile::Read(myOcafDoc, root, profile) || !core3d::enclosure::Read(myOcafDoc, root, enclosure)
+    core3d::composite_recipe::Record composite;
+    if (!core3d::composite_recipe::Read(myOcafDoc, root, composite)
+        || !core3d::profile::Read(myOcafDoc, root, profile) || !core3d::enclosure::Read(myOcafDoc, root, enclosure)
         || !core3d::sweep_persistence::Read(myOcafDoc, root, sweep) || !core3d::loft_persistence::Read(myOcafDoc, root, loft)
         || !core3d::retained_solid::Read(myOcafDoc, root, retained) || !core3d::bounded_curve::Read(myOcafDoc, root, curve))
         return Standard_False;
     const auto isOwnRecord = [&](const TDF_Label& child) {
         for (const TDF_Label* record : {&profile.label, &enclosure.label, &sweep.label, &loft.label,
-                                        &retained.label, &curve.label})
+                                        &retained.label, &curve.label, &composite.label})
             if (!record->IsNull() && child.IsEqual(*record)) return true;
         return false;
     };
@@ -24928,6 +25119,7 @@ Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root
     const auto visual = XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());
     const auto colors = XCAFDoc_DocumentTool::ColorTool(myOcafDoc->Main());
     if (visual.IsNull() || colors.IsNull()) return Standard_False;
+    const bool hasOriginals = composite.value && OriginalsFeature(composite.value->definition);
     for (Standard_Integer index = 1; index <= children.Length(); ++index) {
         const auto& label = children.Value(index);
         TDF_Label previous;
@@ -24943,6 +25135,11 @@ Standard_Boolean OcctDocument::ClearPartSubshapeAppearance(const TDF_Label& root
         }
         for (auto type : {XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_ColorCurv})
             colors->UnSetColor(label, type);
+        if (hasOriginals && !previous.IsNull() && IsEmptyPaintBinding(root, label)) {
+            // Same command as the repaint, so Undo restores the binding and its look together.
+            label.ForgetAttribute(TDataStd_Name::GetID());
+            label.ForgetAttribute(TNaming_NamedShape::GetID());
+        }
     }
     return Standard_True;
 }
@@ -26521,6 +26718,17 @@ bool ExactReceiptPresentationPreserved(const OcctExactLabelReceipt& before,
 }
 } // namespace
 
+#if DEBUG
+// DEBUG trace seam (boolean owner, 10 Dec): which check of CaptureExactFreeLabel said no.
+static Standard_Boolean ExactCaptureNo(int line) noexcept {
+    if (std::getenv("SHAPEYARD_ORIGINALS_PROOF_TRACE"))
+        std::fprintf(stderr, "EXACT_CAPTURE_NO line=%d\n", line);
+    return Standard_False;
+}
+#else
+static inline Standard_Boolean ExactCaptureNo(int) noexcept { return Standard_False; }
+#endif
+
 Standard_Boolean OcctDocument::CaptureExactFreeLabel(
     const TDF_Label& label, OcctExactLabelReceipt& receipt) const noexcept {
     receipt = {};
@@ -26530,7 +26738,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
         if (myOcafDoc.IsNull() || myOcafDoc->GetData().IsNull()
             || !IsEditableFreeSimpleDefinitionLabel(label)
             || !CaptureObjectVisibilityStateForLabel(label, captured.visibility))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         const auto& object = captured.visibility.object.object;
         const bool hasSweep = !object.sweep.label.IsNull();
         const bool hasEnclosure = !object.enclosure.label.IsNull();
@@ -26538,19 +26746,19 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
         bool hasTextRelief = false;
         std::vector<core3d::text_relief::persistence::Record> textReliefs;
         if (!core3d::text_relief::persistence::ReadAll(myOcafDoc, textReliefs))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         for (const auto& textRelief : textReliefs)
             if (textRelief.owner.IsEqual(label)) {
-                if (hasTextRelief) return Standard_False;
+                if (hasTextRelief) return ExactCaptureNo(__LINE__);
                 hasTextRelief = true;
             }
         bool hasBoundedCurve = false;
         std::vector<core3d::bounded_curve::Record> curveRecords;
         if (!core3d::bounded_curve::ReadAll(myOcafDoc, curveRecords))
-            return Standard_False;
+            return ExactCaptureNo(__LINE__);
         for (const auto& curveRecord : curveRecords)
             if (curveRecord.owner.IsEqual(label)) {
-                if (hasBoundedCurve) return Standard_False;
+                if (hasBoundedCurve) return ExactCaptureNo(__LINE__);
                 hasBoundedCurve = true;
             }
         if (hasEnclosure) {
@@ -26564,7 +26772,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
                 || !object.enclosure.IsCurrent(myOcafDoc, label)
                 || !core3d::enclosure::HasOnlyMetadataSubshapes(myOcafDoc, label)
                 || !CaptureWholeObjectScalarAppearance(
-                    myOcafDoc, label, captured.appearance)) return Standard_False;
+                    myOcafDoc, label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (hasTextRelief) {
             // The SYTR child is durable owner metadata, not subshape styling.
             // Its strict whole-document reader above already proved the child,
@@ -26572,7 +26780,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             if (hasSweep || hasLoft || hasBoundedCurve || object.retained.value
                 || !CaptureWholeObjectScalarAppearance(
                     myOcafDoc, label, captured.appearance))
-                return Standard_False;
+                return ExactCaptureNo(__LINE__);
         } else if (hasBoundedCurve) {
             // The C1 record child is durable owner metadata, not subshape
             // styling; the strict whole-document reader above already proved
@@ -26580,7 +26788,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             if (hasSweep || hasLoft || object.retained.value
                 || !CaptureWholeObjectScalarAppearance(
                     myOcafDoc, label, captured.appearance))
-                return Standard_False;
+                return ExactCaptureNo(__LINE__);
         } else if (hasSweep || hasLoft) {
             core3d::pattern_recipe_clone::Source source;
             if (hasSweep == hasLoft
@@ -26597,7 +26805,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
                         || !source.loft.IsEqual(object.loft)
                         || !source.sweep.label.IsNull()))
                 || !CaptureScalarAppearanceForSavedSweepRebuild(
-                    label, captured.appearance)) return Standard_False;
+                    label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (object.retained.value) {
             // A saved cut deliberately replaces the standalone
             // profile/enclosure metadata with its retained carrier. That
@@ -26607,7 +26815,7 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             // document/entity/definition IDs and units, so a set payload here
             // is the validated retained record for this exact label.
             if (!CaptureScalarAppearanceForSavedCut(
-                    label, captured.appearance)) return Standard_False;
+                    label, captured.appearance)) return ExactCaptureNo(__LINE__);
         } else if (!CaptureScalarAppearanceForMeshCopy(
                        label, captured.appearance)) {
             TDF_LabelSequence kids; XCAFDoc_ShapeTool::GetSubShapes(label, kids);
@@ -26622,11 +26830,11 @@ Standard_Boolean OcctDocument::CaptureExactFreeLabel(
             for (int i = 1; booleanRecord && i <= kids.Length(); ++i)
                 booleanRecord = kids.Value(i).IsEqual(composite.label);
             if (!booleanRecord || !CaptureWholeObjectScalarAppearance(
-                    myOcafDoc, label, captured.appearance)) return Standard_False;
+                    myOcafDoc, label, captured.appearance)) return ExactCaptureNo(__LINE__);
         }
         captured.documentData = myOcafDoc->GetData();
         captured.documentIdentifier = DocumentIdentifier();
-        if (captured.documentIdentifier.empty()) return Standard_False;
+        if (captured.documentIdentifier.empty()) return ExactCaptureNo(__LINE__);
         receipt = std::move(captured);
         return Standard_True;
     } catch (...) { receipt = {}; return Standard_False; }
@@ -34864,7 +35072,7 @@ struct OcafOwnerService::State final : DocumentPort {
             std::vector<std::uint8_t> graphBytes,identityBytes,metadataBytes,historyBytes,currentBytes;
             if(!composite_recipe::EncodeV3(definition,registry,sources,graphBytes)
                 ||graphBytes!=record.value->bytes||!composite_recipe::Hash(graphBytes,fence.graph)
-                ||!ExactBytes(record.current,currentBytes)||!composite_recipe::Hash(currentBytes,fence.output))return false;
+                ||!ExactBytes(record.current,currentBytes)||!composite_recipe::ReadSideShapeHash(currentBytes,fence.output))return false;
             AppendBytes(identityBytes,definition.owner.document);AppendBytes(identityBytes,definition.owner.entity);
             AppendBytes(identityBytes,definition.owner.definition);AppendBytes(identityBytes,definition.outputNode);
             for(const auto& node:definition.nodes){
@@ -34883,7 +35091,7 @@ struct OcafOwnerService::State final : DocumentPort {
                 if(source->shapeSlot>=record.value->sourceShapes.size())return false;
                 ReplayValue value;value.shape=ShapeKind::Solid;
                 if(!ExactBytes(record.value->sourceShapes[source->shapeSlot],value.detachedShape)
-                    ||!composite_recipe::Hash(value.detachedShape,value.geometry)
+                    ||!composite_recipe::ReadSideShapeHash(value.detachedShape,value.geometry)
                     ||value.geometry!=source->commitments.geometry
                     ||!composite_recipe::Hash(source->recipe.bytes,value.familyProof))return false;
                 sourceValues.push_back({source->node,std::move(value)});
@@ -35169,7 +35377,16 @@ bool ProofShapeBytes(const TopoDS_Shape& shape, std::vector<std::uint8_t>& outpu
     return ok;
 }
 bool HashBytes(const std::vector<std::uint8_t>& bytes, retained_recipe::Digest& digest) noexcept {
-    return !bytes.empty() && retained_solid::Hash(bytes, digest);
+    // Over 64 KB: refused as before, except while a whole document is being checked
+    // (composite_recipe::ReadSideHashScope, CTO 11 Dec 01:10 "A step 1").
+    if (bytes.size() > retained_solid::MaximumEnvelopeBytes)
+        return composite_recipe::ReadSideHashOverCap(bytes, digest);
+    const bool ok = !bytes.empty() && retained_solid::Hash(bytes, digest);
+#if DEBUG
+    composite_recipe::ReadSideAuditCompare(bytes, ok, digest);
+    composite_recipe::ReadSideDebugBreak(ok, digest);
+#endif
+    return ok;
 }
 void Append(std::vector<std::uint8_t>& destination, const retained_recipe::UUID& value) {
     destination.insert(destination.end(), value.begin(), value.end());
@@ -36301,6 +36518,11 @@ bool ValidateOriginalsRecord(const Handle(TDocStd_Document)& document,
         operation.featureBudget = &budget;
         retained_feature::ReplayResult replay;
         TopoDS_Shape output;
+        // A YES that needed the read side's uncapped hash is not remembered: a capped
+        // check of the same question (apply, readback) must still decide for itself.
+        auto& readSide = composite_recipe::ReadSideHashThreadState();
+        const bool usedBefore = readSide.usedUncapped;
+        readSide.usedUncapped = false;
         const bool proven = CanonicalSuffixDisplay(display)
             && record.value
             && ReplayOwnerGraphDetached(record.value->definition,
@@ -36308,7 +36530,9 @@ bool ValidateOriginalsRecord(const Handle(TDocStd_Document)& document,
             && ValidateOriginalsRecordContinued(
                 document, record, operation, output)
             && !output.IsNull();
-        if (proven && keyed) ProvenOriginalsMemo::Shared().remember(proofKey);
+        const bool usedUncapped = readSide.usedUncapped;
+        readSide.usedUncapped = usedBefore || usedUncapped;
+        if (proven && keyed && !usedUncapped) ProvenOriginalsMemo::Shared().remember(proofKey);
 #if DEBUG
         if (std::getenv("SHAPEYARD_ORIGINALS_PROOF_TRACE"))
             std::fprintf(stderr, "ORIGINALS_PROOF memo=%s proven=%d ms=%.1f\n",

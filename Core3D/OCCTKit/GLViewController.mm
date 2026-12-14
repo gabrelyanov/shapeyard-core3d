@@ -1561,6 +1561,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     CGPoint _pinchPreviousCenter;
     UITapGestureRecognizer *_tapRecognizer;
     BOOL _suppressTapSelectionForManipulatorInteraction;
+    BOOL _tapOnRefusedHandle;
     // A tap that began on a move arrow while taps select through the arrows:
     // resolved once the raw touch and the arrows' own gesture have ended.
     BOOL _pendingTapBehindManipulator;
@@ -1571,6 +1572,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     CGPoint _primaryTouchDownPoint;
     BOOL _primaryTouchTravelled;
     BOOL _visibleRawR2BevelOwnsChamferTool;
+    // R14F-5: the first finger, when it went down on a handle and holds its drag. Other
+    // fingers neither restart nor end that drag; it ends when this touch lifts or is cancelled.
+    UITouch *_heldHandleTouch;
 }
 
 - (void)dealloc {
@@ -1802,8 +1806,11 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         && _viewer->getShapeInteractor() != nullptr
         && _viewer->getShapeInteractor()->hasActiveBevel();
     if (hadActiveInteraction && _viewer != nullptr) {
-        _viewer->CancelInteraction(0, 0);
+        // R14F-5: the app going inactive (a system gesture) or the view going away keeps a
+        // Move/Scale drag that has moved as one Undo step; anything else is cancelled as before.
+        (void)_viewer->SettleInteraction(0, 0);
     }
+    _heldHandleTouch = nil;
     if (hadUnresolvedMirrorObjects) {
 		const std::shared_ptr<ObjectInteractor> aMirrorInteractor =
 			_viewer->getObjectInteractor();
@@ -2811,46 +2818,112 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 		_rawCancelResolvedAsLift = NO;
 		_rawTouchRendering = YES;
 		_suppressTapSelectionForManipulatorInteraction = NO;
+		_tapOnRefusedHandle = NO;
 		_pendingTapBehindManipulator = NO;
 		_primaryTouchTravelled = NO;
 		UITouch *aFirstTouch = [theTouches anyObject];
 		_primaryTouchDownPoint = aFirstTouch != nil
 			? [aFirstTouch locationInView:self.view] : CGPointZero;
+		_heldHandleTouch = nil;
 		[[self viewportView] beginInteractiveRendering];
 	}
 
     UITouch *aTouch = [theTouches anyObject];
     if (aTouch != NULL) {
         const CGPoint point = [self drawablePointForPoint:[aTouch locationInView:self.view]];
-#ifdef DEBUG
-        [self debugTraceNativeFaceTap:point stage:@"touch-begin"];
-#endif
-        if (didBeginPrimaryInteraction
-            && _delegate
-            && [_delegate respondsToSelector:
-                @selector(viewer:willBeginPrimaryInteractionAtDrawablePoint:drawableSize:)]) {
-            [_delegate viewer:self
-                willBeginPrimaryInteractionAtDrawablePoint:point
-                                             drawableSize:self.drawableSize];
+        [self beginRawTouchAtDrawablePoint:point primary:didBeginPrimaryInteraction];
+        if (didBeginPrimaryInteraction && _viewer != nullptr
+            && _viewer->getObjectInteractor() != nullptr
+            && _viewer->getObjectInteractor()->isManipulatorGestureActive()) {
+            _heldHandleTouch = aTouch;
         }
-        _tapRecognizer.cancelsTouchesInView = YES;
-        _viewer->StartRotation((int)point.x, (int)point.y);
-#ifdef DEBUG
-        [self debugTraceNativeFaceTap:point stage:@"after-touch-begin"];
-#endif
-        const std::shared_ptr<ObjectInteractor> anInteractor =
-            _viewer->getObjectInteractor();
-        _suppressTapSelectionForManipulatorInteraction =
-            anInteractor != nullptr
-            && anInteractor->isManipulatorInteractionActive();
-        if (_suppressTapSelectionForManipulatorInteraction) {
-            // The raw touch-up resolves both transforms and operation handles
-            // such as mirror planes. Keep the recognizer from cancelling that
-            // lifecycle; tapHandler still suppresses ordinary selection.
-            _tapRecognizer.cancelsTouchesInView = NO;
-        }
-        [self requestRender];
     }
+}
+
+/// The engine side of touchesBegan for one touch at a drawable point.
+/// R14F-5: a finger added while a handle drag is held (a second finger that will start a
+/// pinch or a two-finger pan) leaves that drag alone. It used to hit-test again at the
+/// new finger and restart the handle from where the part was then, so the lift found
+/// "nothing changed" and the part snapped back, or the handle lost its mode and the drag
+/// was never stored. The held drag still ends at its own lift, or as a lift when UIKit
+/// cancels the touches (resolveCancelledRawTouchAtDrawablePoint).
+- (void)beginRawTouchAtDrawablePoint:(CGPoint)point primary:(BOOL)primary
+{
+    if (_viewer == nullptr) {
+        return;
+    }
+    const std::shared_ptr<ObjectInteractor> anInteractor =
+        _viewer->getObjectInteractor();
+    if (!primary && anInteractor != nullptr
+        && anInteractor->isManipulatorGestureActive()) {
+        return;
+    }
+#ifdef DEBUG
+    [self debugTraceNativeFaceTap:point stage:@"touch-begin"];
+#endif
+    if (primary
+        && _delegate
+        && [_delegate respondsToSelector:
+            @selector(viewer:willBeginPrimaryInteractionAtDrawablePoint:drawableSize:)]) {
+        [_delegate viewer:self
+            willBeginPrimaryInteractionAtDrawablePoint:point
+                                         drawableSize:self.drawableSize];
+    }
+    _tapRecognizer.cancelsTouchesInView = YES;
+    _viewer->StartRotation((int)point.x, (int)point.y);
+#ifdef DEBUG
+    [self debugTraceNativeFaceTap:point stage:@"after-touch-begin"];
+#endif
+    _suppressTapSelectionForManipulatorInteraction =
+        anInteractor != nullptr
+        && anInteractor->isManipulatorInteractionActive();
+    if (anInteractor != nullptr && anInteractor->isHandleDragRefusedThisTouch()) {
+        _tapOnRefusedHandle = YES;
+    }
+    if (_suppressTapSelectionForManipulatorInteraction) {
+        // The raw touch-up resolves both transforms and operation handles
+        // such as mirror planes. Keep the recognizer from cancelling that
+        // lifecycle; tapHandler still suppresses ordinary selection.
+        _tapRecognizer.cancelsTouchesInView = NO;
+    }
+    [self requestRender];
+}
+
+#ifdef DEBUG
+- (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point
+{
+    if (![NSThread isMainThread] || _isPreviewMode) {
+        return NO;
+    }
+    [self beginRawTouchAtDrawablePoint:point primary:NO];
+    return YES;
+}
+
+// A one-finger tap through the viewport's own touch path: touch-down (StartRotation and the
+// tap decisions), the lift (FinishInteraction) and the tap (resolveTapAtDrawablePoint).
+- (BOOL)debugTapThroughTouchPathAtDrawablePoint:(CGPoint)point
+{
+    if (![NSThread isMainThread] || _isPreviewMode || _viewer == nullptr) {
+        return NO;
+    }
+    _suppressTapSelectionForManipulatorInteraction = NO;
+    _tapOnRefusedHandle = NO;
+    _pendingTapBehindManipulator = NO;
+    _primaryTouchTravelled = NO;
+    [self beginRawTouchAtDrawablePoint:point primary:YES];
+    _viewer->FinishInteraction((int)point.x, (int)point.y);
+    [self resolveTapAtDrawablePoint:point];
+    _tapRecognizer.cancelsTouchesInView = YES;
+    return YES;
+}
+#endif
+
+/// R14F-5: whether the held handle drag belongs to another finger than these touches.
+- (BOOL)heldHandleTouchIsNotIn:(NSSet<UITouch *> *)touches
+{
+    return _heldHandleTouch != nil && ![touches containsObject:_heldHandleTouch]
+        && _viewer != nullptr && _viewer->getObjectInteractor() != nullptr
+        && _viewer->getObjectInteractor()->isManipulatorGestureActive();
 }
 
 - (void)endRawPrimaryInteractionIfNeededCancelled:(BOOL)cancelled {
@@ -2892,7 +2965,19 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         _primaryTouchTravelled = hypot(aNow.x - _primaryTouchDownPoint.x,
                                        aNow.y - _primaryTouchDownPoint.y) > 6.0;
     }
-    if ((aTouch != NULL) && theEvent.allTouches.count == 1) {
+    // R14F-5: while a handle drag is held, only its own finger moves it, also with a
+    // second finger down; other fingers moving do nothing here.
+    BOOL aFollowsHeldHandle = NO;
+    if (_heldHandleTouch != nil && _viewer != nullptr
+        && _viewer->getObjectInteractor() != nullptr
+        && _viewer->getObjectInteractor()->isManipulatorGestureActive()) {
+        if (![theTouches containsObject:_heldHandleTouch]) {
+            return;
+        }
+        aTouch = _heldHandleTouch;
+        aFollowsHeldHandle = YES;
+    }
+    if ((aTouch != NULL) && (aFollowsHeldHandle || theEvent.allTouches.count == 1)) {
         const CGPoint point = [self drawablePointForPoint:[aTouch locationInView:self.view]];
         _viewer->Rotation((int)point.x, (int)point.y);
         [self requestRender];
@@ -2915,7 +3000,12 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     [super touchesEnded:touches withEvent:event];
 
     UITouch *aTouch = [touches anyObject];
-    if (!_isPreviewMode && aTouch != NULL) {
+    // R14F-5: another finger lifting does not end the held handle drag; its own finger does.
+    const BOOL aKeepsHeldHandle = [self heldHandleTouchIsNotIn:touches];
+    if (_heldHandleTouch != nil && [touches containsObject:_heldHandleTouch]) {
+        aTouch = _heldHandleTouch;
+    }
+    if (!_isPreviewMode && aTouch != NULL && !aKeepsHeldHandle) {
         const CGPoint point = [self drawablePointForPoint:[aTouch locationInView:self.view]];
         _viewer->FinishInteraction((int)point.x, (int)point.y);
         [self requestRender];
@@ -2927,6 +3017,9 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 #endif
 	}
 	[_rawViewportTouches minusSet:touches];
+	if (!aKeepsHeldHandle) {
+		_heldHandleTouch = nil;
+	}
 	[self endRawPrimaryInteractionIfNeededCancelled:NO];
 	[self resolvePendingTapBehindManipulatorIfSettled];
 
@@ -2975,6 +3068,14 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 -(void) touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event{
     [super touchesCancelled:touches withEvent:event];
 	_pendingTapBehindManipulator = NO;
+    UITouch *aTouch = [touches anyObject];
+    // R14F-5: UIKit took only another finger; the held handle drag goes on with its own
+    // (nothing was taken from it, so the probe below records nothing).
+    const BOOL aKeepsHeldHandle = [self heldHandleTouchIsNotIn:touches];
+    if (aKeepsHeldHandle) {
+        [_rawViewportTouches minusSet:touches];
+        return;
+    }
 	if (_viewer != nullptr && _viewer->getObjectInteractor() != nullptr
 		&& _viewer->getObjectInteractor()->isManipulatorGestureActive()) {
 		// R14F-5 probe: the system or a gesture recognizer took the touch away.
@@ -2982,8 +3083,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 			(int)_cancelTouches);
 		ShapeyardDebugNoteGestureTrace("touchescancelled", 99, (int)_cancelTouches);
 	}
-
-    UITouch *aTouch = [touches anyObject];
+    _heldHandleTouch = nil;
     if (!_isPreviewMode && aTouch != NULL) {
         const CGPoint point = [self drawablePointForPoint:[aTouch locationInView:self.view]];
         if ([self resolveCancelledRawTouchAtDrawablePoint:point]) {
@@ -3322,12 +3422,23 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 
 - (void)tapHandler:(UITapGestureRecognizer *)tapRecognizer
 {
+    [self resolveTapAtDrawablePoint:
+        [self drawablePointForPoint:[tapRecognizer locationInView:self.view]]];
+}
+
+- (void)resolveTapAtDrawablePoint:(CGPoint)aTapPoint
+{
+    if (_tapOnRefusedHandle) {
+        // The touch began on a handle the engine refused (handleDragRefusal): the editor says
+        // why; the tap picks nothing, so the part stays selected (Fable review follow-up 2).
+        _tapOnRefusedHandle = NO;
+        _suppressTapSelectionForManipulatorInteraction = NO;
+        return;
+    }
     if (_suppressTapSelectionForManipulatorInteraction) {
         _suppressTapSelectionForManipulatorInteraction = NO;
         if (!_primaryTouchTravelled && [self tapMaySelectBehindManipulator]) {
-            _pendingTapBehindManipulatorPoint =
-                [self drawablePointForPoint:
-                    [tapRecognizer locationInView:self.view]];
+            _pendingTapBehindManipulatorPoint = aTapPoint;
             _pendingTapBehindManipulator = YES;
             [self resolvePendingTapBehindManipulatorIfSettled];
         }
@@ -3355,8 +3466,6 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         return;
     }
 
-    const CGPoint aTapPoint =
-        [self drawablePointForPoint:[tapRecognizer locationInView:self.view]];
 	if (!_isConstructorMode) {
 #ifdef DEBUG
         [self debugTraceNativeFaceTap:aTapPoint stage:@"before-delegate"];
@@ -3767,7 +3876,14 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         // Validation and readiness checks above intentionally precede every
         // cancellation so malformed or premature requests are side-effect
         // free.
-        objectInteractor->cancelInteraction();
+        // R14F-5: a Move/Scale drag still under the finger is kept (one Undo
+        // step). An edit it leaves unresolved refuses the change as Busy.
+        if (objectInteractor->settleHeldDrag()
+            && _viewer->hasUnresolvedEdit()) {
+            [self checkSelections];
+            [self requestRender];
+            return Core3DSelectionTypeChangeResultBusy;
+        }
         if (currentType == PrimitiveGizmoTypeChamfer) {
             if (!shapeInteractor->resetWireframeTemplateShape()) {
                 [self checkSelections];

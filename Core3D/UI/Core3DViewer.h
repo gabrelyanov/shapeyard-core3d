@@ -616,6 +616,13 @@ namespace core3d {
     bool applyThroughHole(const std::string& entity, const gp_Pnt& worldPoint,
         const gp_Dir& worldDirection, double radius, double depth,
         std::string& refusal) noexcept;
+    //! True when a "Through" hole there would stop at its first way out with more of the
+    //! part straight behind it (a hollow). World coordinates; read-only.
+    bool throughHoleStopsShort(const std::string& entity, const gp_Pnt& worldPoint,
+        const gp_Dir& worldDirection) noexcept;
+    //! True when two of the faces picked in Face mode (all on one part) share an edge:
+    //! the reason Shell is not offered for them. Read-only.
+    bool selectedFacesShareEdge() noexcept;
     //! Round holes of a part read from its solid, world coordinates and document units:
     //! [px, py, pz, dx, dy, dz, radius, depth] each (depth 0: through).
     std::vector<std::vector<double>> roundHoles(const std::string& entity) noexcept;
@@ -769,7 +776,10 @@ namespace core3d {
         void Rotation(int theX, int theY);
         void FinishInteraction(int theX, int theY);
         void CancelInteraction(int theX, int theY);
-        
+        //! R14F-5: as CancelInteraction, but a held Move/Scale drag that has moved is kept
+        //! (ObjectInteractor::settleHeldDrag). true when it was resolved as a lift.
+        bool SettleInteraction(int theX, int theY);
+
         const bool hitTest(const int x, const int y) const;
 
         void deselectAll();
