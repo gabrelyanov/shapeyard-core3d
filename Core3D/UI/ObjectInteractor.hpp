@@ -225,6 +225,9 @@ namespace core3d {
         int handleDragRefusal() const;
         //! The round Scale handle on exactly one part that has a saved hole.
         bool isRoundScaleOfOneHoledPart() const;
+        enum class RoundScaleCentre { Origin, Middle, Neither };
+        RoundScaleCentre roundScaleCentreRoute(const Handle(AIS_InteractiveObject)& object, gp_Pnt& middle) const;
+        void noteRoundScaleRoute();
         void finishInteraction();
         void cancelInteraction();
         //! R14F-5: something outside the touch ends a held handle drag (tool change, selection
@@ -769,6 +772,10 @@ namespace core3d {
 		// The round Scale handle on one part with a saved hole was admitted at touch-down as
 		// centred on the part's origin: the lift then stores exactly "same place, new scale".
 		bool _roundScaleAdmittedAtOrigin = false;
+		// CTO 09:10 13 Dec, option (c): the round handle on one holed part sat at the middle of
+		// the part's box at touch-down; the lift stores the size about that middle.
+		bool _roundScaleAboutMiddle = false;
+		gp_Pnt _roundScaleMiddle;
 #ifdef DEBUG
 		double _debugNextReplayCentreNudge = 0.0;
 #endif
