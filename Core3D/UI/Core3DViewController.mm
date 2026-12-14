@@ -10264,6 +10264,26 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         result[[NSString stringWithUTF8String:row.first.c_str()]]=@(row.second);
     return result;
 }
+- (NSDictionary<NSString *, id> *)debugBakeRulesForEntity:(NSString *)entity {
+    if (!NSThread.isMainThread || !GLController || !GLController.viewer || ![entity isKindOfClass:NSString.class]
+        || entity.length > 128) return @{};
+    try {
+        const Handle(OcctDocument) owner = GLController.viewer->getDocument();
+        if (owner.IsNull() || owner->Document().IsNull() || owner->Document()->HasOpenCommand()) return @{};
+        TDF_LabelSequence roots;
+        XCAFDoc_DocumentTool::ShapeTool(owner->Document()->Main())->GetFreeShapes(roots);
+        for (int i = 1; i <= roots.Length() && i <= 50000; ++i) {
+            if (owner->EntityIdentifierForLabel(roots.Value(i)) != (entity.UTF8String ?: "")) continue;
+            TDF_Label record;
+            const bool bevel = owner->BooleanResultRecordForBake(roots.Value(i), record);
+            core3d::g_bakeSavedCutRefusal.clear();
+            const bool tidy = owner->CanBakeBooleanResultForFaceEdit(roots.Value(i));
+            return @{@"bevel": @(bevel), @"tidy": @(tidy),
+                     @"tidyRefusal": [NSString stringWithUTF8String:core3d::g_bakeSavedCutRefusal.c_str()] ?: @""};
+        }
+    } catch (...) {}
+    return @{};
+}
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity {
     if(!NSThread.isMainThread||!GLController||!GLController.viewer||![entity isKindOfClass:NSString.class]||entity.length>128)return @{};
     try {
