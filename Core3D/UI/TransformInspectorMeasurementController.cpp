@@ -2968,10 +2968,14 @@ TransformInspectorMeasurementController::commitPosition(
                 return anOutcome;
             }
             TopoDS_Shape drilled = resizedBase.Shape();
-            Bnd_Box resizedBox;
+            Bnd_Box resizedBox, savedBox;
             BRepBndLib::AddOptimal(drilled, resizedBox, Standard_False, Standard_False);
+            BRepBndLib::AddOptimal(retainedPlacement.value->base, savedBox, Standard_False, Standard_False);
             for (const auto& hole : holes) {
-                if (!SavedHoleFitsInside(resizedBox, hole.tool)) {
+                // Follow-up 1 of FABLE-REVIEW-07eacac7: the Hole tool can make a hole across a side wall (a notch
+                // on purpose). Only a hole that lay wholly inside the part before is held to the new size; a notch
+                // keeps resizing as before, judged by the builder alone.
+                if (SavedHoleFitsInside(savedBox, hole.tool) && !SavedHoleFitsInside(resizedBox, hole.tool)) {
                     // A hole would cross the side wall at the new size: nothing changes.
                     anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
                     return anOutcome;
