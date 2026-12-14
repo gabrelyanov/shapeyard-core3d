@@ -1187,6 +1187,22 @@ __attribute__((objc_subclassing_restricted))
 + (NSDictionary<NSString *, id> *_Nullable)
     debugAnalyticBooleanPlanarPCurves:(double)metersPerUnit
     NS_SWIFT_NAME(debugAnalyticBooleanPlanarPCurves(metersPerUnit:));
+//! Seat (CTO 14 Dec, slice 1: flat on flat). Moves `entity` so its flat face `face` lies on the flat face
+//! `targetFace` of `target`, faces touching with opposed normals and `gap` (scene units) between them, the centre
+//! of `face` on the world point (x, y, z) of the target face. apply NO: live preview only (no history, the part's
+//! drawing moves; clearSeatPreview puts it back). apply YES: one Undo step. NO with a refusal code on failure:
+//! "not-flat" (pick 1), "target-not-flat" (pick 2), "same-part", "point-off-face", "busy", "invalid".
+- (BOOL)seatEntity:(NSString *)entity
+              face:(uint32_t)face
+        ontoEntity:(NSString *)target
+              face:(uint32_t)targetFace
+            pointX:(double)x y:(double)y z:(double)z
+               gap:(double)gap
+             apply:(BOOL)apply
+           refusal:(NSString *_Nullable *_Nullable)refusal
+    NS_SWIFT_NAME(seat(entity:face:onto:face:pointX:y:z:gap:apply:refusal:));
+//! Puts a Seat preview back where the part was. YES when there was none or it was cleared.
+- (BOOL)clearSeatPreview NS_SWIFT_NAME(clearSeatPreview());
 //! DEBUG checks: the route the last Hole size took on the main thread: "ring" (a smaller through hole filled by its
 //! ring), "close-and-drill", "widen" or "refused". Empty in Release builds.
 + (NSString *)debugLastHoleResizeRoute NS_SWIFT_NAME(debugLastHoleResizeRoute());

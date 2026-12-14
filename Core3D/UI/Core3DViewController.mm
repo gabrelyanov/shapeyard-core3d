@@ -5502,6 +5502,19 @@ core3d_visibleRawR2RoundFailureObservation {
 }
 
 #if DEBUG
+- (BOOL)seatEntity:(NSString *)entity face:(uint32_t)face ontoEntity:(NSString *)target face:(uint32_t)targetFace
+            pointX:(double)x y:(double)y z:(double)z gap:(double)gap apply:(BOOL)apply
+           refusal:(NSString *_Nullable *_Nullable)refusal {
+    // Seat slice 1: not built yet (red-first checks, 14 Dec).
+    (void)entity; (void)face; (void)target; (void)targetFace; (void)x; (void)y; (void)z; (void)gap; (void)apply;
+    if (refusal) *refusal = @"not-built";
+    return NO;
+}
+
+- (BOOL)clearSeatPreview {
+    return YES;
+}
+
 + (NSString *)debugLastHoleResizeRoute {
     const std::string route = Core3DDebugLastHoleResizeRoute();
     return [NSString stringWithUTF8String:route.c_str()] ?: @"";
