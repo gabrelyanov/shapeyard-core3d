@@ -5715,6 +5715,103 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     }
 }
 
+- (NSInteger)insertSolidPartsFromImportedDocumentAtURL:(NSURL *)url {
+    return [self insertSolidPartsFromImportedDocumentAtURL:url partsWithGaps:NULL];
+}
+
+- (NSInteger)insertSolidPartsFromImportedDocumentAtURL:(NSURL *)url partsWithGaps:(NSInteger *)partsWithGaps {
+    if (partsWithGaps) *partsWithGaps = 0;
+    if (!NSThread.isMainThread || !url.isFileURL || !GLController.viewer) return 0;
+    int inserted = 0, gaps = 0;
+    const auto result = GLController.viewer->insertPartsFromImportedDocument(
+        std::string(url.path.UTF8String ?: ""), inserted, /*solidify*/ true, &gaps);
+    if (result != core3d::OrdinaryEditResult::Committed || inserted <= 0) return 0;
+    if (partsWithGaps) *partsWithGaps = gaps;
+    [self sendNotifyUIState:UIStateChangingHistory];
+    return inserted;
+}
+
+// How long ready parts wait for a tool the user opened meanwhile to close (then the file is not added).
+static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
+
+// CTO 27 Nov 04:10 item (1): the slow half (reading the document and making closed parts solid) runs on a
+// background queue with no viewer state; the parts are added on the main thread as one creation.
+- (NSInteger)core3d_publishPreparedImport:(const std::shared_ptr<const core3d::PreparedImportedDocument> &)prepared
+                            partsWithGaps:(NSInteger *)partsWithGaps
+                            partsTooLarge:(NSInteger *)partsTooLarge
+                                     busy:(BOOL *)busy {
+    if (partsWithGaps) *partsWithGaps = 0;
+    if (partsTooLarge) *partsTooLarge = 0;
+    if (busy) *busy = NO;
+    if (!NSThread.isMainThread || !prepared || !GLController.viewer) return 0;
+    int inserted = 0, gaps = 0, tooLarge = 0;
+    const auto result = GLController.viewer->publishPreparedImport(prepared, inserted, &gaps, &tooLarge);
+    if (busy) *busy = result == core3d::OrdinaryEditResult::Busy;
+    if (result != core3d::OrdinaryEditResult::Committed || inserted <= 0) return 0;
+    if (partsWithGaps) *partsWithGaps = gaps;
+    if (partsTooLarge) *partsTooLarge = tooLarge;
+    [self sendNotifyUIState:UIStateChangingHistory];
+    return inserted;
+}
+
+- (void)insertSolidPartsOffTheMainThreadFromImportedDocumentAtURL:(NSURL *)url
+                                                       completion:(void (^)(NSInteger, NSInteger, NSInteger))completion {
+    if (!completion) return;
+    if (!NSThread.isMainThread || !url.isFileURL || !url.path.UTF8String || !GLController.viewer) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(0, 0, 0); });
+        return;
+    }
+    const std::string path(url.path.UTF8String);
+    const double targetMeters = GLController.viewer->importTargetLengthMeters();
+    // The parts belong to the model that was open when the file was chosen: if the editor is closed or another
+    // project is loaded before they are ready, they are dropped (the app hears 0), never added to that other model.
+    const std::weak_ptr<core3d::Core3DViewer> startViewer = GLController.viewer;
+    const Handle(OcctDocument) startDocument = GLController.viewer->getDocument();
+    __weak __typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        const auto prepared = core3d::Core3DViewer::prepareImportedDocument(path, targetMeters, /*solidify*/ true);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !prepared) { completion(0, 0, 0); return; }
+            [strongSelf core3d_publishPreparedImportWhenTheEditorIsFree:prepared viewer:startViewer document:startDocument
+                deadline:CFAbsoluteTimeGetCurrent() + kCore3DImportPublishWaitSeconds completion:completion];
+        });
+    });
+}
+
+// The import runs in the background, so the user may open another tool (Push-pull, Hole, a Move) before the parts
+// are ready; the engine then answers Busy. The parts wait and are added as soon as that tool closes (tried every
+// 0.2 s on the main queue) instead of being dropped. Past the wait, or when the editor is gone, the app hears 0
+// (its sentence "The file could not be added. Nothing changed.").
+- (void)core3d_publishPreparedImportWhenTheEditorIsFree:(std::shared_ptr<const core3d::PreparedImportedDocument>)prepared
+                                                 viewer:(std::weak_ptr<core3d::Core3DViewer>)startViewer
+                                               document:(Handle(OcctDocument))startDocument
+                                               deadline:(CFAbsoluteTime)deadline
+                                             completion:(void (^)(NSInteger, NSInteger, NSInteger))completion {
+    // A closed editor (its view no longer in a window, even if it is not freed yet) never takes the parts either.
+    const auto viewer = GLController.viewer;
+    if (!self.isViewLoaded || !self.view.window
+        || !viewer || viewer != startViewer.lock() || startDocument.IsNull() || viewer->getDocument() != startDocument) {
+        completion(0, 0, 0);
+        return;
+    }
+    NSInteger gaps = 0, tooLarge = 0;
+    BOOL busy = NO;
+    const NSInteger inserted = [self core3d_publishPreparedImport:prepared partsWithGaps:&gaps
+                                                    partsTooLarge:&tooLarge busy:&busy];
+    if (inserted <= 0 && busy && CFAbsoluteTimeGetCurrent() < deadline) {
+        __weak __typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong __typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) { completion(0, 0, 0); return; }
+            [strongSelf core3d_publishPreparedImportWhenTheEditorIsFree:prepared viewer:startViewer
+                document:startDocument deadline:deadline completion:completion];
+        });
+        return;
+    }
+    completion(inserted, inserted > 0 ? gaps : 0, inserted > 0 ? tooLarge : 0);
+}
+
 -(void)core3d_updateSelectedFacesWithPBR:(Core3DPBRMaterial*)pbr
                                 preset:(Core3DMaterial*)preset
                                  color:(Core3DColor*)color {
@@ -5802,7 +5899,7 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
             if (label.IsNull()) { Core3DAbortCommandNoThrow(transaction); return; }
             updates.push_back({label, style.material, {}, {}});
         }
-        if (!doc->SaveObjectPBRMaterials(updates) || !transaction->CommitCommand()) {
+        if (!doc->SaveFacePaletteMaterials(updates) || !transaction->CommitCommand()) {
             Core3DAbortCommandNoThrow(transaction); return;
         }
     } catch (...) { Core3DAbortCommandNoThrow(transaction); return; }
@@ -13511,6 +13608,14 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     return [self core3d_documentUndoCount];
 }
 
+- (double)debugImportSolidTimeCapSeconds {
+    return core3d::Core3DViewer::importSolidTimeCapSeconds();
+}
+
+- (void)debugSetImportSolidTimeCapSeconds:(double)seconds {
+    core3d::Core3DViewer::setImportSolidTimeCapSeconds(seconds);
+}
+
 - (NSArray<NSDictionary<NSString *, NSNumber *> *> *_Nullable)
     debugReplayGesture:(NSInteger)mode axis:(NSInteger)axis
     values:(NSArray<NSNumber *> *)values {
@@ -13590,6 +13695,80 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
 - (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point {
     return [NSThread isMainThread] && GLController != nil
         && [GLController debugBeginSecondRawTouchAtDrawablePoint:point];
+}
+
+#ifdef DEBUG
+- (NSArray<NSString *> *_Nullable)debugSavedFileInventory:(NSData *)data {
+    // Main thread only: the safe-read rejection flag is shared (Fable review 81db7283).
+    if (![NSThread isMainThread] || data.length == 0) { return nil; }
+    try {
+        Handle(TDocStd_Application) reader = new TDocStd_Application();
+        Core3DDefineSafeBinXCAFFormat(reader);
+        Handle(TDocStd_Document) opened;
+        std::istringstream input(std::string(static_cast<const char *>(data.bytes), data.length),
+                                 std::ios::in | std::ios::binary);
+        Core3DBeginSafeBinaryRead();
+        const PCDM_ReaderStatus status = reader->Open(input, opened);
+        if (status != PCDM_RS_OK || Core3DSafeBinaryReadWasRejected() || opened.IsNull()) {
+            if (!opened.IsNull()) { reader->Close(opened); }
+            return nil;
+        }
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        const auto describe = [&](const TDF_Label& label) {
+            TCollection_AsciiString entry;
+            TDF_Tool::Entry(label, entry);
+            for (TDF_AttributeIterator attributes(label); attributes.More(); attributes.Next()) {
+                const Handle(TDF_Attribute) attribute = attributes.Value();
+                std::ostringstream value;
+                value.precision(17);
+                if (const Handle(XCAFDoc_Location) location = Handle(XCAFDoc_Location)::DownCast(attribute);
+                    !location.IsNull()) {
+                    const gp_Trsf transform = location->Get().Transformation();
+                    for (int row = 1; row <= 3; ++row) {
+                        for (int column = 1; column <= 4; ++column) { value << transform.Value(row, column) << ' '; }
+                    }
+                } else {
+                    attribute->Dump(value);
+                }
+                std::string text = value.str();
+                std::replace(text.begin(), text.end(), '\n', ' ');
+                // The kind carries the attribute's GUID, so two attributes of one type on one label stay
+                // apart; the ordinary edit counter (one more per edit) is named so a check can tell it.
+                char guid[Standard_GUID_SIZE_ALLOC];
+                attribute->ID().ToCString(guid);
+                const bool editCounter = attribute->ID() == Core3DOrdinaryEditCommandOwnerAttributeID();
+                [lines addObject:[NSString stringWithFormat:@"%s|%s@%s%s|%s", entry.ToCString(),
+                    attribute->DynamicType()->Name(), guid, editCounter ? " (edit counter)" : "", text.c_str()]];
+            }
+        };
+        describe(opened->GetData()->Root());
+        for (TDF_ChildIterator children(opened->GetData()->Root(), Standard_True); children.More(); children.Next()) {
+            describe(children.Value());
+        }
+        reader->Close(opened);
+        return lines;
+    } catch (...) {
+        return nil;
+    }
+}
+#endif
+
+- (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit {
+    if (![NSThread isMainThread] || GLController.viewer == nullptr) { return; }
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor != nullptr) { interactor->debugSetNextReplayCentreNudge(fractionOfLimit); }
+}
+
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
+    axis:(NSInteger)axis {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return nil; }
+    [self setGizmoType:mode >= 2 ? PrimitiveGizmoTypeScale : PrimitiveGizmoTypeMoveRotate];
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor == nullptr) { return nil; }
+    Standard_Integer x = 0, y = 0;
+    if (!interactor->debugFindHandlePixel((Standard_Integer)mode, (Standard_Integer)axis, x, y)) { return nil; }
+    if (![GLController debugTapThroughTouchPathAtDrawablePoint:CGPointMake(x, y)]) { return nil; }
+    return @{@"x": @(x), @"y": @(y)};
 }
 
 - (NSNumber *_Nullable)debugDocumentMetersPerUnit {

@@ -111,6 +111,9 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include <Poly_Triangulation.hxx>
 #include <StdPrs_ToolTriangulatedShape.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
+#include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepLProp_SLProps.hxx>
@@ -2894,6 +2897,26 @@ bool Core3DViewer::applyThroughHole(const std::string& entity, const gp_Pnt& wor
         redrawDocument();
         return true;
     }catch(...){refusal="invalid-result";return false;}
+}
+
+bool Core3DViewer::throughHoleStopsShort(const std::string& entity, const gp_Pnt& worldPoint,
+    const gp_Dir& worldDirection) noexcept {
+    if(![NSThread isMainThread]||myContext.IsNull()||myDoc.IsNull()||entity.empty())return false;
+    try{
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation;TDF_Label label;
+        if(!FindEntityPresentation(myContext,myDoc,entity,presentation,label))return false;
+        const gp_Trsf toWorld=presentation->LocalTransformation();
+        if(!(std::abs(toWorld.ScaleFactor())>0))return false;
+        const gp_Trsf toLocal=toWorld.Inverted();
+        return myDoc->ThroughHoleStopsShort(label,worldPoint.Transformed(toLocal),
+            worldDirection.Transformed(toLocal));
+    }catch(...){return false;}
+}
+
+bool Core3DViewer::selectedFacesShareEdge() noexcept {
+    if(![NSThread isMainThread]||!_shapeInteractor)return false;
+    return _shapeInteractor->selectedFacesShareEdge();
 }
 
 std::vector<std::vector<double>> Core3DViewer::roundHoles(const std::string& entity) noexcept {
@@ -12066,67 +12089,298 @@ OrdinaryEditResult Core3DViewer::publishCreatedPrimitives(
 // app-created import document (the native importer's BinXCAF result) are added to the open
 // model as ONE ordinary creation: one Undo removes them all; names are kept; a colour is kept
 // as its nearest named colour; lengths are scaled when the two documents' units differ.
-OrdinaryEditResult Core3DViewer::insertPartsFromImportedDocument(const std::string& path,
-                                                                 int& inserted) noexcept {
-    inserted = 0;
-    if (![NSThread isMainThread] || path.empty() || myDoc.IsNull() || !canBeginCommittedEdit())
-        return OrdinaryEditResult::Busy;
-    Handle(OcctDocument) source = new OcctDocument();
-    std::vector<OrdinaryCreationRequest> requests;
+
+namespace {
+// Job 4 (22 Nov): "+" Import makes each closed triangle part of an STL or OBJ one solid, by the same steps as
+// Make solid (OcctDocument::PrepareMeshSolidConversion: one flat face per triangle, sewn into one closed shell,
+// made a solid, faces in one plane merged), read straight from the part's triangles where the part is placed.
+// Its own budget: the editable-mesh capture stops at 4096 triangles, and the app's own Fine STLs pass that.
+enum class ImportedSolidResult { Made, Open, TooLarge, Failed };
+constexpr std::size_t kImportedSolidTriangleBudget = 20000;
+// CTO 27 Nov 04:10 item (1), step 1: a limit across the whole file too (3 parts at the per-part limit). Parts are
+// made solid in file order while the running total stays inside it; every later part comes in as a mesh, as a part
+// over the per-part limit does, and both are counted so the app can say why (CTO 07:05: not a refusal).
+constexpr std::size_t kImportedSolidTotalTriangleBudget = 60000;
+// Step 3: a time cap across the whole file as a backstop (a slow device, many parts just inside the limits).
+// Above the ~9 s the full 60000-triangle budget takes on the iPad simulator, so the budget alone decides there.
+constexpr double kImportedSolidDefaultTimeCapSeconds = 12.0;
+std::atomic<double> gImportedSolidTimeCapSeconds{kImportedSolidDefaultTimeCapSeconds};
+std::size_t ImportedMeshTriangleCount(const TopoDS_Shape& shape) noexcept {
+    std::size_t count = 0;
     try {
-        if (!source->OpenPrivateExportSnapshot(path, Message_ProgressRange()))
-            return OrdinaryEditResult::Invalid;
+        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+            TopLoc_Location location;
+            const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(it.Current()), location);
+            if (!mesh.IsNull()) count += std::size_t(std::max(0, mesh->NbTriangles()));
+        }
+    } catch (...) {}
+    return count;
+}
+ImportedSolidResult MakeImportedMeshSolid(const TopoDS_Shape& shape, TopoDS_Shape& solidOut) noexcept {
+    solidOut.Nullify();
+    try {
+        OCC_CATCH_SIGNALS
+        std::vector<std::array<gp_Pnt, 3>> triangles;
+        Bnd_Box extent;
+        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) {
+            const TopoDS_Face& face = TopoDS::Face(it.Current());
+            TopLoc_Location location;
+            const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(face, location);
+            if (mesh.IsNull()) return ImportedSolidResult::Failed;
+            if (triangles.size() + std::size_t(std::max(0, mesh->NbTriangles())) > kImportedSolidTriangleBudget)
+                return ImportedSolidResult::TooLarge;
+            const gp_Trsf placed = location.Transformation();
+            const bool reversed = face.Orientation() == TopAbs_REVERSED;
+            for (int index = 1; index <= mesh->NbTriangles(); ++index) {
+                int a = 0, b = 0, c = 0;
+                mesh->Triangle(index).Get(a, b, c);
+                std::array<gp_Pnt, 3> p{mesh->Node(a).Transformed(placed), mesh->Node(b).Transformed(placed),
+                                        mesh->Node(c).Transformed(placed)};
+                if (reversed) std::swap(p[1], p[2]);
+                for (const auto& point : p) extent.Add(point);
+                triangles.push_back(p);
+            }
+        }
+        if (triangles.size() < 4 || extent.IsVoid()) return ImportedSolidResult::Failed;
+        const double diagonal = std::sqrt(extent.SquareExtent());
+        if (!std::isfinite(diagonal) || diagonal <= 1.e-9) return ImportedSolidResult::Failed;
+        const double tolerance = std::max(1.e-7, diagonal * 1.e-6);
+        BRepBuilderAPI_Sewing sewing(tolerance, Standard_True, Standard_True, Standard_True, Standard_False);
+        std::size_t added = 0;
+        for (const auto& p : triangles) {
+            // Zero-area slivers carry no surface; their edges collapse within the sewing tolerance.
+            if (gp_Vec(p[0], p[1]).Crossed(gp_Vec(p[0], p[2])).Magnitude() <= tolerance * tolerance) continue;
+            BRepBuilderAPI_MakePolygon polygon(p[0], p[1], p[2], Standard_True);
+            if (!polygon.IsDone()) return ImportedSolidResult::Failed;
+            BRepBuilderAPI_MakeFace made(polygon.Wire(), Standard_True);
+            if (!made.IsDone()) return ImportedSolidResult::Failed;
+            sewing.Add(made.Face());
+            ++added;
+        }
+        if (added < 4) return ImportedSolidResult::Failed;
+        sewing.Perform();
+        if (sewing.NbFreeEdges() != 0 || sewing.NbMultipleEdges() != 0) return ImportedSolidResult::Open;
+        TopoDS_Shell shell;
+        int shells = 0;
+        for (TopExp_Explorer it(sewing.SewedShape(), TopAbs_SHELL); it.More(); it.Next()) {
+            if (!BRep_Tool::IsClosed(it.Current())) return ImportedSolidResult::Open;
+            shell = TopoDS::Shell(it.Current());
+            ++shells;
+        }
+        // Several closed bodies in one part stay a mesh, as before (no one-solid answer for them yet).
+        if (shells != 1) return shells == 0 ? ImportedSolidResult::Open : ImportedSolidResult::Failed;
+        BRepBuilderAPI_MakeSolid made(shell);
+        if (!made.IsDone()) return ImportedSolidResult::Failed;
+        TopoDS_Solid solid = made.Solid();
+        if (!BRepLib::OrientClosedSolid(solid)) return ImportedSolidResult::Failed;
+        ShapeUpgrade_UnifySameDomain unify(solid, Standard_True, Standard_True, Standard_False);
+        unify.SetLinearTolerance(tolerance);
+        unify.SetAngularTolerance(1.e-7);
+        unify.Build();
+        TopoDS_Shape result;
+        int solids = 0;
+        for (TopExp_Explorer it(unify.Shape(), TopAbs_SOLID); it.More(); it.Next()) { result = it.Current(); ++solids; }
+        if (solids != 1 || result.IsNull() || result.Orientation() != TopAbs_FORWARD
+            || !BRepCheck_Analyzer(result, Standard_True).IsValid()) return ImportedSolidResult::Failed;
+        GProp_GProps props;
+        BRepGProp::VolumeProperties(result, props);
+        if (!std::isfinite(props.Mass()) || props.Mass() <= 0) return ImportedSolidResult::Failed;
+        solidOut = result;
+        return ImportedSolidResult::Made;
+    } catch (...) { solidOut.Nullify(); return ImportedSolidResult::Failed; }
+}
+}
+
+struct PreparedImportedDocument {
+    struct Part {
+        TopoDS_Shape shape;  // what is added: the solid made from a closed triangle part, or the part as read
+        OcctGeometryRepresentation representation = OcctGeometryRepresentation::BRep;
+        TopoDS_Shape asBeforeShape;  // the part as read (meshes stay meshes), for the "as before" fallback
+        OcctGeometryRepresentation asBeforeRepresentation = OcctGeometryRepresentation::BRep;
+        std::optional<Quantity_NameOfColor> color;
+        std::optional<TCollection_ExtendedString> name;
+    };
+    std::vector<Part> parts;
+    int partsWithGaps = 0;
+    int partsTooLarge = 0;  // over the per-part or the whole-file triangle limit: they stay meshes
+    bool solidify = false;
+    bool anySolidified = false;
+    double targetMeters = 0.001;  // the open model's unit the parts were scaled to
+};
+
+std::shared_ptr<const PreparedImportedDocument> Core3DViewer::prepareImportedDocument(const std::string& path,
+    double targetMeters, bool solidify) noexcept {
+    if (path.empty()) return nullptr;
+    try {
+        auto prepared = std::make_shared<PreparedImportedDocument>();
+        prepared->solidify = solidify;
+        // A private document of its own (as the native import and export operations open theirs off the main
+        // thread): nothing here reads or changes the open model, its viewer or its AIS context.
+        Handle(OcctDocument) source = new OcctDocument();
+        if (!source->OpenPrivateExportSnapshot(path, Message_ProgressRange())) return nullptr;
         struct Close { Handle(OcctDocument) doc; ~Close() { if (!doc.IsNull()) doc->ClosePrivateExportSnapshot(); } } close{source};
         const auto document = source->Document();
-        if (document.IsNull()) return OrdinaryEditResult::Invalid;
+        if (document.IsNull()) return nullptr;
         const auto shapes = XCAFDoc_DocumentTool::ShapeTool(document->Main());
         const auto colors = XCAFDoc_DocumentTool::ColorTool(document->Main());
-        if (shapes.IsNull()) return OrdinaryEditResult::Invalid;
+        if (shapes.IsNull()) return nullptr;
         // XCAF length units in metres; a document without one (legacy) is in millimetres.
-        double sourceMeters = 0.001, targetMeters = 0.001;
+        double sourceMeters = 0.001;
         if (!XCAFDoc_DocumentTool::GetLengthUnit(document, sourceMeters) || !(sourceMeters > 0)) sourceMeters = 0.001;
-        if (myDoc->Document().IsNull() || !XCAFDoc_DocumentTool::GetLengthUnit(myDoc->Document(), targetMeters)
-            || !(targetMeters > 0)) targetMeters = 0.001;
-        const double scale = sourceMeters > 0 && targetMeters > 0 && std::isfinite(sourceMeters / targetMeters)
-            ? sourceMeters / targetMeters : 1.0;
+        if (!(targetMeters > 0) || !std::isfinite(targetMeters)) targetMeters = 0.001;
+        const double scale = std::isfinite(sourceMeters / targetMeters) ? sourceMeters / targetMeters : 1.0;
+        prepared->targetMeters = targetMeters;
+        const auto scaled = [&](const TopoDS_Shape& part, TopoDS_Shape& out) {
+            out = part;
+            if (std::abs(scale - 1.0) <= 1e-12) return true;
+            gp_Trsf scaling;
+            scaling.SetScale(gp::Origin(), scale);
+            // Copy the triangles too: a triangle-only part (STL, OBJ) is otherwise left at its
+            // file size in an inch or metre project (Fable review 17 Nov, K18).
+            // MeshSafeTransform: copyMesh must stay Standard_False elsewhere (OCCT 7.8.0
+            // BRepTools_TrsfModification::NewTriangulation writes past the normals).
+            core3d::MeshSafeTransform transformed(part, scaling);
+            if (!transformed.IsDone() || transformed.Shape().IsNull()) return false;
+            out = transformed.Shape();
+            return true;
+        };
         TDF_LabelSequence roots;
         shapes->GetFreeShapes(roots);
-        if (roots.IsEmpty() || roots.Length() > 256) return OrdinaryEditResult::Invalid;
+        if (roots.IsEmpty() || roots.Length() > 256) return nullptr;
+        std::size_t solidifiedTriangles = 0;  // stays <= kImportedSolidTotalTriangleBudget
+        // Step 3: the time cap is checked before each part after the first made solid; the part being made when
+        // it passes is finished (it is inside the per-part limit), the later ones stay meshes.
+        const auto solidifyStarted = std::chrono::steady_clock::now();
+        const double solidifyTimeCap = importSolidTimeCapSeconds();
+        bool solidifyAttempted = false;
         for (int index = 1; index <= roots.Length(); ++index) {
             const TDF_Label label = roots.Value(index);
-            TopoDS_Shape shape = XCAFDoc_ShapeTool::GetShape(label);
+            const TopoDS_Shape shape = XCAFDoc_ShapeTool::GetShape(label);
             if (shape.IsNull()) continue;
-            if (std::abs(scale - 1.0) > 1e-12) {
-                gp_Trsf scaling;
-                scaling.SetScale(gp::Origin(), scale);
-                // Copy the triangles too: a triangle-only part (STL, OBJ) is otherwise left at its
-                // file size in an inch or metre project (Fable review 17 Nov, K18).
-                // MeshSafeTransform: OCCT 7.8.0 NewTriangulation writes past the normals otherwise.
-                core3d::MeshSafeTransform scaled(shape, scaling);
-                if (!scaled.IsDone() || scaled.Shape().IsNull()) return OrdinaryEditResult::Invalid;
-                shape = scaled.Shape();
-            }
-            OrdinaryCreationRequest request;
-            request.presentation = new AIS_ColoredShape(shape);
-            myContext->ApplyDefaultMaterial(request.presentation);
-            request.representation = source->StoredGeometryRepresentationForLabel(label);
-            if (request.representation != OcctGeometryRepresentation::TriangleMesh)
-                request.representation = OcctGeometryRepresentation::BRep;
+            auto representation = source->StoredGeometryRepresentationForLabel(label);
+            if (representation != OcctGeometryRepresentation::TriangleMesh)
+                representation = OcctGeometryRepresentation::BRep;
+            PreparedImportedDocument::Part part;
             Quantity_Color color;
             if (!colors.IsNull() && (colors->GetColor(label, XCAFDoc_ColorSurf, color)
                                      || colors->GetColor(label, XCAFDoc_ColorGen, color)))
-                request.color = color.Name();
+                part.color = color.Name();
             Handle(TDataStd_Name) named;
             if (label.FindAttribute(TDataStd_Name::GetID(), named) && !named.IsNull()
                 && named->Get().Length() > 0 && named->Get().Length() <= 128)
-                request.name = named->Get();
-            requests.push_back(std::move(request));
+                part.name = named->Get();
+            if (!scaled(shape, part.asBeforeShape)) return nullptr;
+            part.asBeforeRepresentation = representation;
+            part.shape = part.asBeforeShape;
+            part.representation = representation;
+            const std::size_t triangles = solidify && representation == OcctGeometryRepresentation::TriangleMesh
+                ? ImportedMeshTriangleCount(shape) : 0;
+            const bool pastTimeCap = solidifyAttempted && std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - solidifyStarted).count() > solidifyTimeCap;
+            if (solidify && representation == OcctGeometryRepresentation::TriangleMesh
+                && (triangles > kImportedSolidTriangleBudget
+                    || triangles > kImportedSolidTotalTriangleBudget - solidifiedTriangles || pastTimeCap)) {
+                ++prepared->partsTooLarge;
+            } else if (solidify && representation == OcctGeometryRepresentation::TriangleMesh) {
+                solidifyAttempted = true;
+                solidifiedTriangles += triangles;
+                TopoDS_Shape solid;
+                const auto made = MakeImportedMeshSolid(shape, solid);
+                // CTO 27 Nov 04:10: a part whose surface has a gap comes in as a mesh, as it did before Job 4
+                // (it used to refuse the whole file); the closed parts of the same file still become solids.
+                if (made == ImportedSolidResult::Open) ++prepared->partsWithGaps;
+                if (made == ImportedSolidResult::TooLarge) ++prepared->partsTooLarge;
+                // Too many triangles, or several bodies in one part: it comes in as a mesh, as before.
+                if (made == ImportedSolidResult::Made) {
+                    if (!scaled(solid, part.shape)) return nullptr;
+                    part.representation = OcctGeometryRepresentation::BRep;
+                    prepared->anySolidified = true;
+                }
+            }
+            prepared->parts.push_back(std::move(part));
         }
-    } catch (...) { return OrdinaryEditResult::Invalid; }
-    if (requests.empty()) return OrdinaryEditResult::Invalid;
-    const auto result = publishCreatedPrimitives(requests);
-    if (result == OrdinaryEditResult::Committed) inserted = int(requests.size());
+        if (prepared->parts.empty()) return nullptr;
+        return prepared;
+    } catch (...) { return nullptr; }
+}
+
+double Core3DViewer::importSolidTimeCapSeconds() noexcept {
+    return gImportedSolidTimeCapSeconds.load(std::memory_order_relaxed);
+}
+
+void Core3DViewer::setImportSolidTimeCapSeconds(double seconds) noexcept {
+    gImportedSolidTimeCapSeconds.store(std::isfinite(seconds) && seconds >= 0 ? seconds
+        : kImportedSolidDefaultTimeCapSeconds, std::memory_order_relaxed);
+}
+
+double Core3DViewer::importTargetLengthMeters() const noexcept {
+    double targetMeters = 0.001;
+    try {
+        if (myDoc.IsNull() || myDoc->Document().IsNull()
+            || !XCAFDoc_DocumentTool::GetLengthUnit(myDoc->Document(), targetMeters) || !(targetMeters > 0))
+            targetMeters = 0.001;
+    } catch (...) { targetMeters = 0.001; }
+    return targetMeters;
+}
+
+OrdinaryEditResult Core3DViewer::publishPreparedImport(const std::shared_ptr<const PreparedImportedDocument>& prepared,
+    int& inserted, int* partsWithGaps, int* partsTooLarge) noexcept {
+    inserted = 0;
+    if (partsWithGaps) *partsWithGaps = 0;
+    if (partsTooLarge) *partsTooLarge = 0;
+    if (![NSThread isMainThread] || myDoc.IsNull() || !canBeginCommittedEdit()) return OrdinaryEditResult::Busy;
+    if (!prepared || prepared->parts.empty()) return OrdinaryEditResult::Invalid;
+    // The parts were scaled to the unit of the model open when the import began; since they may wait for a tool
+    // to close, a model in another unit opened meanwhile must not get them at the wrong size.
+    const double targetMeters = importTargetLengthMeters();
+    if (!(std::abs(targetMeters - prepared->targetMeters) <= 1e-9 * targetMeters)) return OrdinaryEditResult::Invalid;
+    // Each request gets its own presentation: a refused first attempt must not leave anything shared behind.
+    const auto requestsFor = [&](bool asBefore, std::vector<OrdinaryCreationRequest>& requests) {
+        requests.clear();
+        try {
+            for (const auto& part : prepared->parts) {
+                OrdinaryCreationRequest request;
+                request.presentation = new AIS_ColoredShape(asBefore ? part.asBeforeShape : part.shape);
+                myContext->ApplyDefaultMaterial(request.presentation);
+                request.representation = asBefore ? part.asBeforeRepresentation : part.representation;
+                if (part.color) request.color = *part.color;
+                if (part.name) request.name = *part.name;
+                requests.push_back(std::move(request));
+            }
+        } catch (...) { requests.clear(); return false; }
+        return !requests.empty();
+    };
+    std::vector<OrdinaryCreationRequest> requests;
+    if (!requestsFor(false, requests)) return OrdinaryEditResult::Invalid;
+    auto result = publishCreatedPrimitives(requests);
+#if DEBUG
+    if (prepared->anySolidified)
+        std::fprintf(stderr, "Job4 import solid publish=%d parts=%zu\n", int(result), requests.size());
+#endif
+    // Job 4: the same parts as they were before the one-solid step (meshes stay meshes), used when a part made
+    // solid cannot be added (the app's own Fine Sweep band STL, R2-O03, measure-20261123-002308-17936): the file
+    // then comes in as it did before Job 4 instead of not at all.
+    if (result != OrdinaryEditResult::Committed && prepared->anySolidified) {
+        if (!requestsFor(true, requests)) return OrdinaryEditResult::Invalid;
+        result = publishCreatedPrimitives(requests);
+    }
+    if (result == OrdinaryEditResult::Committed) {
+        inserted = int(requests.size());
+        if (partsWithGaps) *partsWithGaps = prepared->partsWithGaps;
+        if (partsTooLarge) *partsTooLarge = prepared->partsTooLarge;
+    }
     return result;
+}
+
+OrdinaryEditResult Core3DViewer::insertPartsFromImportedDocument(const std::string& path,
+    int& inserted, bool solidify, int* partsWithGaps) noexcept {
+    inserted = 0;
+    if (partsWithGaps) *partsWithGaps = 0;
+    if (![NSThread isMainThread] || path.empty() || myDoc.IsNull() || !canBeginCommittedEdit())
+        return OrdinaryEditResult::Busy;
+    const auto prepared = prepareImportedDocument(path, importTargetLengthMeters(), solidify);
+    if (!prepared) return OrdinaryEditResult::Invalid;
+    return publishPreparedImport(prepared, inserted, partsWithGaps);
 }
 
 namespace {

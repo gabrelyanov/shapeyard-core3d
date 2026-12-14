@@ -287,6 +287,9 @@ namespace core3d {
             FaceOperationSourceProof& proof) const noexcept;
         Standard_Boolean toggleDetectedShellOpening() noexcept;
         Standard_Boolean canBeginShellSelection() const noexcept;
+        //! True when the Face-mode selection is two or more faces of one part and two of
+        //! them share an edge (the openings Shell refuses). Read-only.
+        Standard_Boolean selectedFacesShareEdge() const noexcept;
         Standard_Boolean beginShellSelection() noexcept;
         Standard_Boolean captureShellOpenings(const std::string& entityIdentifier,
             const std::vector<ShellOpeningSelector>& selectors,

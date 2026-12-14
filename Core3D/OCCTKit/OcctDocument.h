@@ -1080,12 +1080,12 @@ struct OcctGeometryDuplicationRequest
     // native promotion guard is retained; false keeps every composite owner
     // on the established fail-closed path.
     bool preservesAnalyticBooleanRecipe = false;
-    // Repeat copies supported authored face finishes onto new subshape labels.
+    // The copy tool maps supported face finishes onto new subshape labels.
     // Charge those labels as well as the whole-part appearance before copying.
     bool preservesAuthoredFaceMaterials = false;
     // Duplicate, Mirror, In a row, In a circle: a part whose standalone saved
     // Hole could be baked is copied as a plain solid; the source keeps its resizable Hole record.
-    // Also an ordinary saved Join/Cut/Overlap (CanBakeBooleanResultForFaceEdit):
+    // Also an ordinary saved Join/Cut/Overlap (CanDuplicateBooleanResult):
     // the copy is a plain solid of the same shape, the source keeps its recipe.
     bool copiesSavedCutAsPlainSolid = false;
 };
@@ -2035,6 +2035,13 @@ public:
         const TDF_Label& label, const Handle(AIS_Shape)& presentation,
         const gp_Pnt& start, const gp_Dir& direction, double radius, double depth,
         std::string& refusal) noexcept;
+    //! True when a "Through" hole from `start` along `direction` (part coordinates) would
+    //! stop where it first comes out of the material while more of the same part lies
+    //! straight behind it (a hollow, or a gap): the rule the Hole cuts by, read on the
+    //! hole's centre line. Read-only; false for anything the reading cannot tell.
+    Standard_EXPORT Standard_Boolean ThroughHoleStopsShort(
+        const TDF_Label& label, const gp_Pnt& start, const gp_Dir& direction)
+        const noexcept;
     //! Round holes of a part, read from its stored solid: a Hole needs no record to be
     //! found (a Hole on a joined, cut or painted part is plain geometry). One entry per
     //! hole, part coordinates: [px, py, pz, dx, dy, dz, radius, depth]; the point is on the
@@ -2364,6 +2371,10 @@ public:
         const std::vector<Handle(AIS_Shape)>&) noexcept;
     Standard_Boolean SaveObjectPBRMaterials(
         const std::vector<OcctPBRMaterialUpdate>& updates);
+    //! Face palette only. Restoring a Join's own material clears the override
+    //! in the same paint command, leaving the saved inputs editable.
+    Standard_Boolean SaveFacePaletteMaterials(
+        const std::vector<OcctPBRMaterialUpdate>& updates);
     //! DEBUG seam for exercising aggregate occurrence limits with small valid
     //! images. Values above the production 128 MiB ceiling reset to the
     //! production ceiling.
@@ -2649,8 +2660,8 @@ public:
     //! as PrepareBooleanResultForFaceEdit removes it for Push-pull. Read-only.
     Standard_Boolean CanBakeBooleanResultForFaceEdit(const TDF_Label& label) const noexcept;
 
-    //! The source keeps its Join, Cut or Overlap record. Duplicate makes a plain
-    //! solid and maps each supported face finish to its independent topology.
+    //! The source keeps its Join, Cut or Overlap record. Copy tools make a plain
+    //! solid and map each supported face finish to its independent topology.
     //! Never authorizes baking a record for an edit.
     Standard_Boolean CanDuplicateBooleanResult(const TDF_Label& label) const noexcept;
 
