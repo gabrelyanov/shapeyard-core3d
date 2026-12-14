@@ -33,6 +33,10 @@
 #if DEBUG
 #include "../OCCTKit/DetachedPlanarSweepProbe.hxx"
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepLib_ToolTriangulatedShape.hxx>
+#include <BRepPrimAPI_MakeSphere.hxx>
+#include <BRepPrimAPI_MakeTorus.hxx>
+#include "../OCCTKit/MeshSafeTransform.hxx"
 #include <StlAPI_Writer.hxx>
 #endif
 #if DEBUG
@@ -10209,6 +10213,51 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         GLController.viewer->debugLastFrameInstances(),GLController.viewer->debugLastFrameUsed()];
 }
 
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformProbe {
+    int overrun = 0, checked = 0, wrong = 0, sourceKept = 1, done = 1;
+    try {
+        const TopoDS_Shape shapes[2] = {BRepPrimAPI_MakeSphere(10.0).Shape(), BRepPrimAPI_MakeTorus(12.0, 4.0).Shape()};
+        gp_Trsf trsf;
+        trsf.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), M_PI / 6);
+        trsf.SetScaleFactor(0.72);
+        for (const TopoDS_Shape& shape : shapes) {
+            BRepMesh_IncrementalMesh(shape, 0.05, Standard_False, 0.2);
+            std::vector<std::pair<TopoDS_Face, std::vector<gp_Vec3f>>> before;
+            for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
+                const TopoDS_Face face = TopoDS::Face(faces.Current());
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(face, location);
+                if (mesh.IsNull()) { done = 0; continue; }
+                BRepLib_ToolTriangulatedShape::ComputeNormals(face, mesh); // what the viewer does for a shown part
+                if (mesh->HasNormals() && mesh->NbTriangles() > mesh->NbNodes()) ++overrun;
+                std::vector<gp_Vec3f> normals;
+                for (int node = 1; node <= mesh->NbNodes(); ++node) { gp_Vec3f n; mesh->Normal(node, n); normals.push_back(n); }
+                before.emplace_back(face, std::move(normals));
+            }
+            core3d::MeshSafeTransform moved(shape, trsf);
+            if (!moved.IsDone()) { done = 0; continue; }
+            for (const auto& [face, normals] : before) {
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) source = BRep_Tool::Triangulation(face, location);
+                if (source.IsNull() || !source->HasNormals() || source->NbNodes() != (int)normals.size()) sourceKept = 0;
+                const TopoDS_Shape result = moved.ModifiedShape(face);
+                if (result.IsNull()) { done = 0; continue; }
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(result), location);
+                if (mesh.IsNull() || !mesh->HasNormals() || mesh->NbNodes() != (int)normals.size()) { ++wrong; continue; }
+                for (int node = 1; node <= mesh->NbNodes(); ++node) {
+                    gp_Dir want(normals[node - 1].x(), normals[node - 1].y(), normals[node - 1].z());
+                    want.Transform(trsf);
+                    gp_Vec3f got; mesh->Normal(node, got);
+                    ++checked;
+                    if (std::abs(got.x() - want.X()) > 1e-5 || std::abs(got.y() - want.Y()) > 1e-5
+                        || std::abs(got.z() - want.Z()) > 1e-5) ++wrong;
+                }
+            }
+        }
+    } catch (const Standard_Failure&) { done = 0; }
+    return @{@"overrunFaces": @(overrun), @"checkedNormals": @(checked), @"wrongNormals": @(wrong),
+             @"sourceKept": @(sourceKept), @"done": @(done)};
+}
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for(const auto& row:core3d::detached_loft_cut_probe::Run())
