@@ -2911,8 +2911,10 @@ namespace core3d {
 				applyStage = 2;
 				// M15-1 (CTO 1 Dec): a bevelled Case's kept-Bevel record is dropped in
 				// this same command; it only rebuilds the shape it made.
+				const TopoDS_Face& picked = _extrusion.selectedFace;
+				OcctDocument::ExtrusionPaint paint{picked, {}};
 				const Standard_Boolean prepared =
-					myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label)
+					myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label, &paint)
 					&& myDoc->DropKeptEdgeTreatmentForFaceEdit(_extrusion.label);
 				if (prepared) applyStage = 3;
 				if (!prepared
@@ -2923,8 +2925,10 @@ namespace core3d {
 				}
 				applyStage = 8;
 				gp_Pln pickedPlane;
-				const TopoDS_Face& picked = _extrusion.selectedFace;
-				if (_extrusion.splitReferenceEdge < 0 && !colouredFaces.empty()
+				const bool split = _extrusion.splitReferenceEdge >= 0;
+				TopoDS_Face expectedPaint;
+				if (split) expectedPaint = picked;
+				if (!split && !colouredFaces.empty()
 					&& TryFaceOperationPlane(picked, pickedPlane)) {
 					gp_Dir outward = pickedPlane.Axis().Direction();
 					if (picked.Orientation() == TopAbs_REVERSED) {
@@ -2964,6 +2968,7 @@ namespace core3d {
 						if (!placed.IsNull()
 							&& placed.ShapeType() == TopAbs_FACE) {
 							moved.emplace_back(TopoDS::Face(placed), material);
+							expectedPaint = moved.back().first;
 						}
 					}
 					const auto grown = myDoc->GrownFaceLooks(
@@ -2983,6 +2988,10 @@ namespace core3d {
 						Standard_True)) {
 					throw Standard_Failure(
 						"Unable to replace extrusion result geometry");
+				}
+				if (paint.material.localPBR && !myDoc->CheckExtrusionPaint(
+						_extrusion.label, expectedPaint, paint.material, split)) {
+					throw Standard_Failure("Unable to keep the painted Cut face");
 				}
 				// Lamp S6-F3 (20 Nov): an unnamed Case is shown as "Case 1" only while it holds its
 				// Case record, which this edit replaces; the shown name is stored in the same step.

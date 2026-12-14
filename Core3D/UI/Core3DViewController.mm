@@ -33,6 +33,10 @@
 #if DEBUG
 #include "../OCCTKit/DetachedPlanarSweepProbe.hxx"
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepLib_ToolTriangulatedShape.hxx>
+#include <BRepPrimAPI_MakeSphere.hxx>
+#include <BRepPrimAPI_MakeTorus.hxx>
+#include "../OCCTKit/MeshSafeTransform.hxx"
 #include <StlAPI_Writer.hxx>
 #endif
 #if DEBUG
@@ -5761,8 +5765,11 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     const double targetMeters = GLController.viewer->importTargetLengthMeters();
     // The parts belong to the model that was open when the file was chosen: if the editor is closed or another
     // project is loaded before they are ready, they are dropped (the app hears 0), never added to that other model.
+    // Neither is owned (Fable 0398542e follow-up 1): an owning copy in these blocks could make the background thread
+    // let go of the last reference and tear the document down off the main thread when the editor closes mid-import.
+    // The document's address is only compared, never used, and only while the same viewer is still alive.
     const std::weak_ptr<core3d::Core3DViewer> startViewer = GLController.viewer;
-    const Handle(OcctDocument) startDocument = GLController.viewer->getDocument();
+    const void* const startDocument = GLController.viewer->getDocument().get();
     __weak __typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const auto prepared = core3d::Core3DViewer::prepareImportedDocument(path, targetMeters, /*solidify*/ true);
@@ -5781,13 +5788,14 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
 // (its sentence "The file could not be added. Nothing changed.").
 - (void)core3d_publishPreparedImportWhenTheEditorIsFree:(std::shared_ptr<const core3d::PreparedImportedDocument>)prepared
                                                  viewer:(std::weak_ptr<core3d::Core3DViewer>)startViewer
-                                               document:(Handle(OcctDocument))startDocument
+                                               document:(const void*)startDocument
                                                deadline:(CFAbsoluteTime)deadline
                                              completion:(void (^)(NSInteger, NSInteger, NSInteger))completion {
     // A closed editor (its view no longer in a window, even if it is not freed yet) never takes the parts either.
     const auto viewer = GLController.viewer;
     if (!self.isViewLoaded || !self.view.window
-        || !viewer || viewer != startViewer.lock() || startDocument.IsNull() || viewer->getDocument() != startDocument) {
+        || !viewer || viewer != startViewer.lock() || !startDocument
+        || static_cast<const void*>(viewer->getDocument().get()) != startDocument) {
         completion(0, 0, 0);
         return;
     }
@@ -10306,11 +10314,149 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         GLController.viewer->debugLastFrameInstances(),GLController.viewer->debugLastFrameUsed()];
 }
 
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformProbe {
+    // Every case is checked in world space, face by face in walk order (OCCT's rebuild keeps it):
+    // the normal of each point of a result face must be the source normal moved by the transform,
+    // and the point itself must sit where the transform puts it.
+    int overrun = 0, checked = 0, wrong = 0, missing = 0, wrongPoints = 0, sourceKept = 1, done = 1;
+    int rowFacesMoved = -1, rowSharedMeshes = -1, zeroDone = 0, zeroKept = 0;
+    try {
+        const TopoDS_Shape ball = BRepPrimAPI_MakeSphere(10.0).Shape();
+        const TopoDS_Shape ring = BRepPrimAPI_MakeTorus(12.0, 4.0).Shape();
+        for (const TopoDS_Shape& shape : {ball, ring}) {
+            BRepMesh_IncrementalMesh(shape, 0.05, Standard_False, 0.2);
+            for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
+                const TopoDS_Face face = TopoDS::Face(faces.Current());
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(face, location);
+                if (mesh.IsNull()) { done = 0; continue; }
+                BRepLib_ToolTriangulatedShape::ComputeNormals(face, mesh); // what the viewer does for a shown part
+                if (mesh->HasNormals() && mesh->NbTriangles() > mesh->NbNodes()) ++overrun;
+            }
+        }
+        // A ball copied In a row three times: three faces at three places share one mesh.
+        TopoDS_Compound row; BRep_Builder builder; builder.MakeCompound(row);
+        for (int i = 0; i < 3; ++i) {
+            gp_Trsf step; step.SetTranslation(gp_Vec(30.0 * i, 0, 0));
+            builder.Add(row, ball.Moved(TopLoc_Location(step)));
+        }
+        gp_Trsf turnSmaller;
+        turnSmaller.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), M_PI / 6);
+        turnSmaller.SetScaleFactor(0.72);
+        gp_Trsf mirror; mirror.SetMirror(gp_Ax2(gp_Pnt(1, 2, 3), gp_Dir(1, 1, 0)));
+        gp_Trsf negative; negative.SetScale(gp_Pnt(0, 0, 0), -1.3);
+        const std::pair<TopoDS_Shape, gp_Trsf> cases[] = {
+            {ball, turnSmaller}, {ring, turnSmaller}, {row, turnSmaller}, {ring, mirror}, {ball, negative}};
+        for (const auto& [shape, trsf] : cases) {
+            struct Before { TopLoc_Location location; Handle(Poly_Triangulation) mesh; std::vector<gp_Vec3f> normals; gp_Pnt first; };
+            std::vector<Before> before;
+            for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
+                Before entry;
+                entry.mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), entry.location);
+                if (entry.mesh.IsNull() || !entry.mesh->HasNormals()) { done = 0; continue; }
+                for (int node = 1; node <= entry.mesh->NbNodes(); ++node) {
+                    gp_Vec3f n; entry.mesh->Normal(node, n); entry.normals.push_back(n);
+                }
+                entry.first = entry.mesh->Node(1).Transformed(entry.location.Transformation());
+                before.push_back(std::move(entry));
+            }
+            core3d::MeshSafeTransform moved(shape, trsf);
+            if (!moved.IsDone()) { done = 0; continue; }
+            if (shape.IsSame(row)) {
+                rowFacesMoved = moved.FacesMovedHere();
+                std::vector<Handle(Poly_Triangulation)> meshes;
+                for (TopExp_Explorer faces(moved.Shape(), TopAbs_FACE); faces.More(); faces.Next()) {
+                    TopLoc_Location location;
+                    const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                    if (std::find(meshes.begin(), meshes.end(), mesh) == meshes.end()) meshes.push_back(mesh);
+                }
+                rowSharedMeshes = static_cast<int>(meshes.size());
+            }
+            size_t index = 0;
+            for (TopExp_Explorer faces(moved.Shape(), TopAbs_FACE); faces.More(); faces.Next(), ++index) {
+                if (index >= before.size()) { done = 0; break; }
+                const Before& source = before[index];
+                if (!source.mesh->HasNormals() || source.mesh->NbNodes() != (int)source.normals.size()) sourceKept = 0;
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                if (mesh.IsNull() || !mesh->HasNormals() || mesh->NbNodes() != (int)source.normals.size()) { ++missing; continue; }
+                const gp_Pnt wantFirst = source.first.Transformed(trsf);
+                if (mesh->Node(1).Transformed(location.Transformation()).Distance(wantFirst) > 1e-6) ++wrongPoints;
+                for (int node = 1; node <= mesh->NbNodes(); ++node) {
+                    const gp_Vec3f& n = source.normals[node - 1];
+                    gp_Dir want(n.x(), n.y(), n.z());
+                    want.Transform(source.location.Transformation());
+                    want.Transform(trsf);
+                    gp_Vec3f g; mesh->Normal(node, g);
+                    gp_Dir got(g.x(), g.y(), g.z());
+                    got.Transform(location.Transformation());
+                    ++checked;
+                    if (got.Angle(want) > 1e-4) ++wrong;
+                }
+            }
+            if (index != before.size()) done = 0;
+        }
+        // Review cfebdbf0 follow-up 1: a stored normal of zero length stays zero and the move is still done.
+        const TopoDS_Shape small = BRepPrimAPI_MakeSphere(8.0).Shape();
+        BRepMesh_IncrementalMesh(small, 0.05, Standard_False, 0.2);
+        TopExp_Explorer smallFaces(small, TopAbs_FACE);
+        TopLoc_Location smallLocation;
+        const Handle(Poly_Triangulation) smallMesh =
+            BRep_Tool::Triangulation(TopoDS::Face(smallFaces.Current()), smallLocation);
+        if (smallMesh.IsNull()) { done = 0; }
+        else {
+            BRepLib_ToolTriangulatedShape::ComputeNormals(TopoDS::Face(smallFaces.Current()), smallMesh);
+            smallMesh->SetNormal(1, gp_Vec3f(0.0f, 0.0f, 0.0f));
+            core3d::MeshSafeTransform moved(small, turnSmaller);
+            zeroDone = moved.IsDone() ? 1 : 0;
+            if (moved.IsDone()) {
+                TopExp_Explorer resultFaces(moved.Shape(), TopAbs_FACE);
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh =
+                    BRep_Tool::Triangulation(TopoDS::Face(resultFaces.Current()), location);
+                if (!mesh.IsNull() && mesh->HasNormals() && mesh->NbNodes() > 1) {
+                    gp_Vec3f first, second; mesh->Normal(1, first); mesh->Normal(2, second);
+                    zeroKept = (first.x() == 0.0f && first.y() == 0.0f && first.z() == 0.0f
+                                && second.SquareModulus() > 0.5f) ? 1 : 0;
+                }
+            }
+        }
+    } catch (const Standard_Failure&) { done = 0; }
+    return @{@"overrunFaces": @(overrun), @"checkedNormals": @(checked), @"wrongNormals": @(wrong),
+             @"facesWithoutNormals": @(missing), @"wrongPoints": @(wrongPoints),
+             @"rowFacesMoved": @(rowFacesMoved), @"rowSharedMeshes": @(rowSharedMeshes),
+             @"zeroNormalDone": @(zeroDone), @"zeroNormalKept": @(zeroKept),
+             @"sourceKept": @(sourceKept), @"done": @(done)};
+}
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformTotals {
+    const core3d::MeshSafeTransform::Totals totals = core3d::MeshSafeTransform::ReadTotals();
+    return @{@"calls": @(totals.calls), @"privateCopies": @(totals.privateCopies), @"facesMoved": @(totals.facesMoved)};
+}
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for(const auto& row:core3d::detached_loft_cut_probe::Run())
         result[[NSString stringWithUTF8String:row.first.c_str()]]=@(row.second);
     return result;
+}
+- (NSDictionary<NSString *, id> *)debugBakeRulesForEntity:(NSString *)entity {
+    if (!NSThread.isMainThread || !GLController || !GLController.viewer || ![entity isKindOfClass:NSString.class]
+        || entity.length > 128) return @{};
+    try {
+        const Handle(OcctDocument) owner = GLController.viewer->getDocument();
+        if (owner.IsNull() || owner->Document().IsNull() || owner->Document()->HasOpenCommand()) return @{};
+        TDF_LabelSequence roots;
+        XCAFDoc_DocumentTool::ShapeTool(owner->Document()->Main())->GetFreeShapes(roots);
+        for (int i = 1; i <= roots.Length() && i <= 50000; ++i) {
+            if (owner->EntityIdentifierForLabel(roots.Value(i)) != (entity.UTF8String ?: "")) continue;
+            TDF_Label record;
+            const bool bevel = owner->BooleanResultRecordForBake(roots.Value(i), record);
+            core3d::g_bakeSavedCutRefusal.clear();
+            const bool tidy = owner->CanBakeBooleanResultForFaceEdit(roots.Value(i));
+            return @{@"bevel": @(bevel), @"tidy": @(tidy),
+                     @"tidyRefusal": [NSString stringWithUTF8String:core3d::g_bakeSavedCutRefusal.c_str()] ?: @""};
+        }
+    } catch (...) {}
+    return @{};
 }
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity {
     if(!NSThread.isMainThread||!GLController||!GLController.viewer||![entity isKindOfClass:NSString.class]||entity.length>128)return @{};
@@ -14255,6 +14401,12 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         result[role] = record;
     }
     return result;
+}
+
+- (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) return;
+    const Handle(OcctDocument) document = GLController.viewer->getDocument();
+    if (!document.IsNull()) document->SetAdditionalCopyLabelLimitForTesting(limit);
 }
 
 - (void)debugSetMaximumVisualMaterialDefinitions:(NSUInteger)limit {

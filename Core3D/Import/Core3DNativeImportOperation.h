@@ -134,4 +134,9 @@ NS_SWIFT_SENDABLE
 
 @end
 
+#ifdef DEBUG
+//! Seconds the last OBJ import spent picking its triangles (flat ones left out, a face written twice kept once).
+FOUNDATION_EXPORT double Core3DNativeImportDebugLastOBJTriangleSortSeconds(void);
+#endif
+
 NS_ASSUME_NONNULL_END
