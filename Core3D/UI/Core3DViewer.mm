@@ -8,6 +8,7 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include "../OCCTKit/CommittedFaceCheckedBits.h"
 #include "CheckedBitsGuard.hxx"
 #include "../OCCTKit/BooleanPartLimit.hxx"
+#include "../OCCTKit/MeshSafeTransform.hxx"
 #include "../OCCTKit/NativeMeshRegionExtrude.hxx"
 //
 //  Core3DViewer.m
@@ -12100,7 +12101,8 @@ OrdinaryEditResult Core3DViewer::insertPartsFromImportedDocument(const std::stri
                 scaling.SetScale(gp::Origin(), scale);
                 // Copy the triangles too: a triangle-only part (STL, OBJ) is otherwise left at its
                 // file size in an inch or metre project (Fable review 17 Nov, K18).
-                BRepBuilderAPI_Transform scaled(shape, scaling, Standard_True, Standard_True);
+                // MeshSafeTransform: OCCT 7.8.0 NewTriangulation writes past the normals otherwise.
+                core3d::MeshSafeTransform scaled(shape, scaling);
                 if (!scaled.IsDone() || scaled.Shape().IsNull()) return OrdinaryEditResult::Invalid;
                 shape = scaled.Shape();
             }
