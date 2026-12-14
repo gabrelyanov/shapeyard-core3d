@@ -18975,6 +18975,15 @@ Standard_Boolean OcctDocument::HasNoSavedSweepForTopology(const TDF_Label& label
         && core3d::loft_persistence::Read(myOcafDoc,label,loft) && loft.label.IsNull();
 }
 
+namespace {
+// Row 112: a part with two or more saved holes carries a program of bores, not
+// the one-hole envelope; both are plain saved cuts whose stored shape is current.
+bool IsBakeableSavedCutRecipe(const core3d::retained_boolean::Recipe& recipe) noexcept {
+    return std::holds_alternative<core3d::retained_solid::Envelope>(recipe)
+        || std::holds_alternative<core3d::retained_boolean::Program>(recipe);
+}
+} // namespace
+
 Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
     const TDF_Label& label) const noexcept {
     try {
@@ -18994,8 +19003,11 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
             return Standard_False;
 
         // The existing capture validates the carrier, current shape, identities,
-        // units and immutable base. Only the legacy cut envelope is consumed;
-        // programs and companion treatments retain their own replay contracts.
+        // units and immutable base. A saved cut is baked whether it holds one
+        // hole (the legacy envelope) or several (a program of bores, made by a
+        // second saved hole): the stored shape is the current one either way,
+        // and the Apply command that removes the record restores it on Undo.
+        // Companion treatments still retain their own replay contracts.
         OcctObjectTransformState state;
         const bool captured = CaptureObjectTransformStateForLabel(label, state);
 #if DEBUG
@@ -19003,7 +19015,7 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
         core3d::g_bakeSavedCutRefusal =
             !captured ? "capture"
             : !(state.retained.value && !state.retained.label.IsNull()) ? "no-retained"
-            : !std::holds_alternative<core3d::retained_solid::Envelope>(state.retained.value->envelope) ? "not-envelope"
+            : !IsBakeableSavedCutRecipe(state.retained.value->envelope) ? "not-envelope"
             : !state.profile.label.IsNull() ? "profile"
             : !state.enclosure.label.IsNull() ? "enclosure"
             : !(state.sweep.label.IsNull() && state.loft.label.IsNull()) ? "sweep-loft"
@@ -19015,8 +19027,7 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
 #endif
         return captured
             && state.retained.value && !state.retained.label.IsNull()
-            && std::holds_alternative<core3d::retained_solid::Envelope>(
-                state.retained.value->envelope)
+            && IsBakeableSavedCutRecipe(state.retained.value->envelope)
             && state.profile.label.IsNull() && state.enclosure.label.IsNull()
             && state.sweep.label.IsNull() && state.loft.label.IsNull()
             && !state.edgeTreatment && !state.edgeTreatmentR2
