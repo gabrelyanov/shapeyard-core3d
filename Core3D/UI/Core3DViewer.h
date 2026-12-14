@@ -654,6 +654,9 @@ namespace core3d {
     retained_fillet::Candidates retainedFilletCandidates(const CylindricalCutProgramSnapshot&,
         const ObjectFrameIdentity&,std::uint64_t,std::uint32_t,std::uint32_t) noexcept;
     retained_fillet::Outcome lastRetainedFilletAdmissionOutcome=retained_fillet::Outcome::Generic;
+    // The last plain-bore append refused because a saved list of holes only takes holes along
+    // the source's own direction: that object-local axis (0..2), -2 when along no axis, -1 otherwise.
+    int lastProgramBoreNonparallelAxis=-1;
     std::shared_ptr<NativeSolidWork> prepareRetainedFilletEdit(const CylindricalCutProgramSnapshot&,
         const retained_boolean::ProgramEdit&,
         const ObjectFrameIdentity&,std::uint64_t,std::uint32_t,std::uint32_t) noexcept;

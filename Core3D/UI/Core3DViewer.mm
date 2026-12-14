@@ -10588,6 +10588,7 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutProgramEdit(
     RetainedValidationOperationScope validationOperation;
     if(!NSThread.isMainThread)CORE3D_CUT_REFUSE("program-prepare.thread", {});
     lastRetainedFilletAdmissionOutcome=retained_fillet::Outcome::Generic;
+    lastProgramBoreNonparallelAxis=-1;
     if(identity.entityIdentifier!=original.identity.entityIdentifier||identity.publicationSourceIdentifier!=original.identity.publicationSourceIdentifier
         ||identity.documentGeneration!=original.identity.documentGeneration||identity.modelRevision!=original.identity.modelRevision)CORE3D_CUT_REFUSE("program-prepare.context", {});
     try {
@@ -10660,6 +10661,8 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutProgramEdit(
                 if(clearance.status!=saved_cut_bore_clearance::Status::ClearRecipeDisk
                     &&!(singleTransverseFillet
                         &&clearance.status==saved_cut_bore_clearance::Status::ClearRecipeTransverse)){
+                    if(clearance.status==saved_cut_bore_clearance::Status::Nonparallel)
+                        lastProgramBoreNonparallelAxis=clearance.requiredLocalAxis>=0?clearance.requiredLocalAxis:-2;
                     CORE3D_CUT_DETAIL("program-clearance.source-disk",clearance.status);return {};
                 }
             }
