@@ -5501,7 +5501,6 @@ core3d_visibleRawR2RoundFailureObservation {
     return !_visibleRawR2BevelActive;
 }
 
-#if DEBUG
 - (BOOL)seatEntity:(NSString *)entity face:(uint32_t)face ontoEntity:(NSString *)target face:(uint32_t)targetFace
             pointX:(double)x y:(double)y z:(double)z gap:(double)gap apply:(BOOL)apply
            refusal:(NSString *_Nullable *_Nullable)refusal {
@@ -5514,12 +5513,16 @@ core3d_visibleRawR2RoundFailureObservation {
         const auto viewer = gl ? gl.viewer : nullptr;
         if (!viewer) return NO;
         std::string why;
+#if DEBUG
         const auto diagnostic = std::make_shared<core3d::cylindrical_cut::DebugRefusalRecord>();
         core3d::cylindrical_cut::DebugRefusalScope diagnosticScope(diagnostic);
+#endif
         const bool done = viewer->seatPart(entity.UTF8String ?: "", face, target.UTF8String ?: "", targetFace,
             gp_Pnt(x, y, z), gap, apply, why);
+#if DEBUG
         if (!done && why.rfind("invalid", 0) == 0 && diagnostic->reason.load())
             why += std::string(" at ") + diagnostic->reason.load();
+#endif
         if (refusal) *refusal = done ? nil : ([NSString stringWithUTF8String:why.c_str()] ?: @"invalid");
         if (done && apply) [self sendNotifyUIState:UIStateChangingHistory];
         return done;
@@ -5532,6 +5535,8 @@ core3d_visibleRawR2RoundFailureObservation {
     const auto viewer = gl ? gl.viewer : nullptr;
     return viewer ? viewer->clearSeatPreview() : YES;
 }
+
+#if DEBUG
 
 + (NSString *)debugLastHoleResizeRoute {
     const std::string route = Core3DDebugLastHoleResizeRoute();
