@@ -3140,6 +3140,8 @@ bool ValidateAttachmentRigDocument(
 #include <BRepBndLib.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepAlgoAPI_Splitter.hxx>
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeSolid.hxx>
@@ -15008,6 +15010,76 @@ Standard_Boolean OcctDocument::BuildHoleRow(
     } catch (...) { output.Nullify(); refusal = "invalid-result"; return Standard_False; }
 }
 
+// N3 (Fable seam-hole, section 9; base lane C2 notes 12 Dec): a straight line the hole crosses (a Join's border
+// between two colours, a plain Join seam, a Split line) ends on the hole's mouth on both sides. Its two ends are
+// paired again here: two ends on this hole's rim whose lines are straight, run between two kept flat faces in one
+// plane, and point at each other along the straight piece between them. That piece (a chord of the mouth) is what
+// CloseHoleKeepingLines draws across the closed mouth, so each side of the line merges into its own face. Ends
+// that do not pair give no piece, and the face count then falls short as before.
+static TopTools_ListOfShape CrossedLinePieces(
+    const TopoDS_Shape& source, const TopTools_IndexedMapOfShape& removedFaces,
+    const TopTools_IndexedMapOfShape& removedEdges, const TopTools_IndexedMapOfShape& removedVertices) noexcept {
+    TopTools_ListOfShape pieces;
+    try {
+        OCC_CATCH_SIGNALS
+        struct End { gp_Pnt at; gp_Dir into; gp_Pln plane; bool used = false; };
+        std::vector<End> ends;
+        TopTools_IndexedDataMapOfShapeListOfShape edgeFaces, vertexEdges;
+        TopExp::MapShapesAndAncestors(source, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+        TopExp::MapShapesAndAncestors(source, TopAbs_VERTEX, TopAbs_EDGE, vertexEdges);
+        const double angular = 1.0e-6;
+        for (Standard_Integer v = 1; v <= removedVertices.Extent(); ++v) {
+            const TopoDS_Vertex vertex = TopoDS::Vertex(removedVertices(v));
+            if (!vertexEdges.Contains(vertex)) continue;
+            const gp_Pnt at = BRep_Tool::Pnt(vertex);
+            for (TopTools_ListIteratorOfListOfShape it(vertexEdges.FindFromKey(vertex)); it.More(); it.Next()) {
+                const TopoDS_Edge edge = TopoDS::Edge(it.Value());
+                if (removedEdges.Contains(edge) || BRep_Tool::Degenerated(edge) || !edgeFaces.Contains(edge)) continue;
+                const BRepAdaptor_Curve curve(edge);
+                if (curve.GetType() != GeomAbs_Line) continue;
+                // The line's two faces: both kept, both flat, in one plane (a seam inside one flat side).
+                const TopTools_ListOfShape& faces = edgeFaces.FindFromKey(edge);
+                if (faces.Extent() != 2) continue;
+                bool flatSeam = true; gp_Pln plane; bool first = true;
+                for (TopTools_ListIteratorOfListOfShape f(faces); f.More(); f.Next()) {
+                    if (removedFaces.Contains(f.Value())) { flatSeam = false; break; }
+                    const BRepAdaptor_Surface surface(TopoDS::Face(f.Value()), Standard_False);
+                    if (surface.GetType() != GeomAbs_Plane) { flatSeam = false; break; }
+                    const gp_Pln here = surface.Plane();
+                    if (first) { plane = here; first = false; continue; }
+                    if (!here.Axis().IsParallel(plane.Axis(), angular)
+                        || plane.Distance(here.Location()) > Precision::Confusion()) { flatSeam = false; break; }
+                }
+                if (!flatSeam) continue;
+                // Pointing from the line's far end into the hole, through this end.
+                TopoDS_Vertex a, b; TopExp::Vertices(edge, a, b);
+                const gp_Pnt far = BRep_Tool::Pnt(a.IsSame(vertex) ? b : a);
+                if (far.Distance(at) <= Precision::Confusion()) continue;
+                ends.push_back({at, gp_Dir(gp_Vec(far, at)), plane});
+            }
+        }
+        for (std::size_t i = 0; i < ends.size(); ++i) {
+            if (ends[i].used) continue;
+            for (std::size_t j = i + 1; j < ends.size(); ++j) {
+                if (ends[j].used) continue;
+                const double length = ends[i].at.Distance(ends[j].at);
+                if (length <= 10 * Precision::Confusion()) continue;
+                const gp_Dir along(gp_Vec(ends[i].at, ends[j].at));
+                if (!ends[i].into.IsParallel(along, angular) || ends[i].into.Dot(along) < 0
+                    || !ends[j].into.IsParallel(along, angular) || ends[j].into.Dot(along) > 0
+                    || !ends[i].plane.Axis().IsParallel(ends[j].plane.Axis(), angular)
+                    || ends[i].plane.Distance(ends[j].at) > Precision::Confusion()) continue;
+                BRepBuilderAPI_MakeEdge piece(ends[i].at, ends[j].at);
+                if (!piece.IsDone()) continue;
+                pieces.Append(piece.Edge());
+                ends[i].used = ends[j].used = true;
+                break;
+            }
+        }
+    } catch (...) { pieces.Clear(); }
+    return pieces;
+}
+
 // On a round wall the Fuse below can leave a patch at the mouth even when its rim is free to
 // merge. If the mouths are whole inner wires, closing just removes those trims and the bore.
 // No new periodic edges are made and every other edge must survive with its original identity.
@@ -15065,10 +15137,13 @@ static bool CloseHoleAtWholeRoundMouth(const TopoDS_Shape& source, const TopoDS_
 // faces that filled the hole's mouth may merge into the face around them (every edge and vertex of the part is
 // kept, except those of the removed wall and floor). A line the hole crosses ends on the mouth, so the mouth
 // would join the faces on both sides of it: the face count then falls short, and the caller refuses as before.
+// N3: unless `redrawCrossed` and the line is straight across a flat mouth (CrossedLinePieces): then the line is drawn
+// again across the closed mouth and kept like the part's own lines. A part with a picture never takes that (N4).
 static Standard_Boolean CloseHoleKeepingLines(
     const TopoDS_Shape& source, const TopoDS_Shape& closed, const TopTools_IndexedMapOfShape& removedFaces,
-    const Standard_Integer expectedFaces, TopoDS_Shape& kept) noexcept {
+    const Standard_Integer expectedFaces, const bool redrawCrossed, TopoDS_Shape& kept, bool& redrew) noexcept {
     kept.Nullify();
+    redrew = false;
     try {
         OCC_CATCH_SIGNALS
         if (source.IsNull() || closed.IsNull() || removedFaces.IsEmpty() || expectedFaces < 1) return Standard_False;
@@ -15094,15 +15169,60 @@ static Standard_Boolean CloseHoleKeepingLines(
         fuse.SetFuzzyValue(Precision::Confusion());
         fuse.Build();
         if (!fuse.IsDone() || fuse.HasErrors()) return Standard_False;
-        const TopoDS_Shape fused = SingleSolidOf(fuse.Shape());
+        TopoDS_Shape fused = SingleSolidOf(fuse.Shape());
         if (fused.IsNull() || fused.ShapeType() != TopAbs_SOLID) return Standard_False;
         // The part's own lines and corners, as the Fuse gave them back; the hole's wall and floor are not kept.
+        // N3: the crossed lines drawn again across the closed mouth (a Splitter with the pieces as tools cuts the
+        // mouth's face along them). Without pieces, or when the split does not give one valid solid, nothing changes.
+        const TopTools_ListOfShape crossed = redrawCrossed
+            ? CrossedLinePieces(source, removedFaces, removedEdges, removedVertices) : TopTools_ListOfShape();
+        BRepAlgoAPI_Splitter across;
+        bool redrawn = false;
+        if (!crossed.IsEmpty()) {
+            TopTools_ListOfShape splitArguments; splitArguments.Append(fused);
+            across.SetArguments(splitArguments); across.SetTools(crossed);
+            across.SetRunParallel(Standard_False);
+            across.SetNonDestructive(Standard_True);
+            across.SetFuzzyValue(Precision::Confusion());
+            across.Build();
+            if (across.IsDone() && !across.HasErrors()) {
+                const TopoDS_Shape split = SingleSolidOf(across.Shape());
+                if (!split.IsNull() && split.ShapeType() == TopAbs_SOLID) { fused = split; redrawn = true; }
+            }
+#ifdef DEBUG
+            fprintf(stderr, "HOLE_RESIZE crossed lines drawn again: %d piece(s), %s\n", crossed.Extent(),
+                    redrawn ? "split" : "split failed");
+#endif
+        }
+        // A shape's images in `fused`: through the Fuse, then through the redrawing split. False when deleted.
+        const auto imagesOf = [&](const TopoDS_Shape& shape, TopTools_ListOfShape& images) -> bool {
+            images.Clear();
+            TopTools_ListOfShape fusedImages;
+            const TopTools_ListOfShape& modified = fuse.Modified(shape);
+            if (modified.IsEmpty()) { if (fuse.IsDeleted(shape)) return false; fusedImages.Append(shape); }
+            else fusedImages.Assign(modified);
+            for (TopTools_ListIteratorOfListOfShape it(fusedImages); it.More(); it.Next()) {
+                if (!redrawn) { images.Append(it.Value()); continue; }
+                const TopTools_ListOfShape& pieces = across.Modified(it.Value());
+                if (pieces.IsEmpty()) { if (!across.IsDeleted(it.Value())) images.Append(it.Value()); continue; }
+                for (TopTools_ListIteratorOfListOfShape p(pieces); p.More(); p.Next()) images.Append(p.Value());
+            }
+            return !images.IsEmpty();
+        };
         TopTools_MapOfShape keep;
         const auto keepImages = [&](const TopoDS_Shape& shape) {
-            const TopTools_ListOfShape& images = fuse.Modified(shape);
-            if (images.IsEmpty()) { if (!fuse.IsDeleted(shape)) keep.Add(shape); return; }
+            TopTools_ListOfShape images;
+            if (!imagesOf(shape, images)) return;
             for (TopTools_ListIteratorOfListOfShape it(images); it.More(); it.Next()) keep.Add(it.Value());
         };
+        if (redrawn) {
+            // The redrawn pieces are kept like the part's own lines (and must survive the tidy like them).
+            for (TopTools_ListIteratorOfListOfShape c(crossed); c.More(); c.Next()) {
+                const TopTools_ListOfShape& pieces = across.Modified(c.Value());
+                if (pieces.IsEmpty()) { if (!across.IsDeleted(c.Value())) keep.Add(c.Value()); continue; }
+                for (TopTools_ListIteratorOfListOfShape p(pieces); p.More(); p.Next()) keep.Add(p.Value());
+            }
+        }
         TopTools_IndexedMapOfShape sourceEdges, sourceVertices;
         TopExp::MapShapes(source, TopAbs_EDGE, sourceEdges);
         TopExp::MapShapes(source, TopAbs_VERTEX, sourceVertices);
@@ -15151,10 +15271,8 @@ static Standard_Boolean CloseHoleKeepingLines(
         for (TopTools_MapIteratorOfMapOfShape it(keep); it.More(); it.Next())
             if (it.Key().ShapeType() == TopAbs_EDGE && !survives(it.Key())) return Standard_False;
         for (Standard_Integer i = 1; i <= removedEdges.Extent(); ++i) {
-            const TopoDS_Shape& rim = removedEdges(i);
-            if (sourceEdges.Contains(rim) && fuse.IsDeleted(rim)) continue;
-            const TopTools_ListOfShape& images = fuse.Modified(rim);
-            if (images.IsEmpty()) { if (leftOver(rim)) return Standard_False; continue; }
+            TopTools_ListOfShape images;
+            if (!imagesOf(removedEdges(i), images)) continue;
             for (TopTools_ListIteratorOfListOfShape it(images); it.More(); it.Next())
                 if (leftOver(it.Value())) return Standard_False;
         }
@@ -15164,8 +15282,9 @@ static Standard_Boolean CloseHoleKeepingLines(
         if (!(closedMass.Mass() > 0)
             || std::abs(mergedMass.Mass() - closedMass.Mass()) > 1.0e-6 * closedMass.Mass()) return Standard_False;
         kept = merged;
+        redrew = redrawn;
         return Standard_True;
-    } catch (...) { kept.Nullify(); return Standard_False; }
+    } catch (...) { kept.Nullify(); redrew = false; return Standard_False; }
 }
 
 Standard_Boolean OcctDocument::BuildHoleResize(
@@ -15285,12 +15404,20 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         for (Standard_Integer i = 1; i <= sourceFaces.Extent(); ++i)
             if (closing.IsDeleted(sourceFaces(i))) removedFaces.Add(sourceFaces(i));
         const Standard_Integer removed = removedFaces.Extent();
+        // FABLE-REVIEW-07748dc9 follow-up 2 (N2b: a hole across two Join seams 3 mm apart): when closing takes no face
+        // away, the part is unchanged and cannot be drilled smaller; a bigger through hole still works (widen), so a
+        // smaller through hole is refused for its faces ("This hole can't shrink. Try bigger."), not "cannot-close".
+        if (removed == 0 && !(radius > hole.radius) && hole.depth <= 0) {
+            refusal = "merges-faces"; return Standard_False;
+        }
         // Build 11 S2F1: a smaller hole, or a blind hole, first tries closing that keeps every line the hole does
         // not cross (a Join's flat seam, a Split line beside it); only when that too loses a line is it refused.
         TopoDS_Shape keptLines;
+        bool redrewLines = false;
         if (closedFaces.Extent() < sourceFaces.Extent() - removed
             && ((radius > hole.radius && hole.depth <= 0)
-                || !CloseHoleKeepingLines(source, closed, removedFaces, sourceFaces.Extent() - removed, keptLines))) {
+                || !CloseHoleKeepingLines(source, closed, removedFaces, sourceFaces.Extent() - removed,
+                                          !JoinInputCarriesPicture(myOcafDoc, label), keptLines, redrewLines))) {
             if (!(radius > hole.radius) || hole.depth > 0) { refusal = "merges-faces"; return Standard_False; }
             return widen("merges-faces");
         }
@@ -15300,6 +15427,9 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         BRepGProp::VolumeProperties(closed, between);
         if (!(between.Mass() > before.Mass())
             || RoundHolesOfSolid(closed).size() + 1 != holes.size()) {
+            // N3: a mouth closed by drawing crossed lines again that does not read back as one hole fewer
+            // (two lines a few mm apart across one mouth, N2b) is refused for its faces, as before the redraw.
+            if (redrewLines) { refusal = "merges-faces"; return Standard_False; }
             return cannotClose("closed part has no more material or other holes");
         }
         // 2. Drill it again with the Hole rule: same axis, same side, same floor.

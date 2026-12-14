@@ -2539,7 +2539,21 @@ namespace core3d {
 				return Standard_False;
 			}
 
-			candidateShape = WithoutLoosePointsOnFaces(candidateShape);
+			{
+				// Points dropped (C4): count the cleaned part again so the reported number of pieces is
+				// the shape that goes on, not the one before cleaning (Fable C4 follow-up 1).
+				const TopoDS_Shape cleaned = WithoutLoosePointsOnFaces(candidateShape);
+				if (!cleaned.IsSame(candidateShape)) {
+					candidateShape = cleaned;
+					Standard_Size subshapes = 0;
+					Standard_Size solids = 0;
+					if (CountBoundedTopology(candidateShape,
+							kMaximumExtrusionSourceSubshapes, subshapes, solids)) {
+						candidateSubshapeCount = subshapes;
+						candidateSolidCount = solids;
+					}
+				}
+			}
 			Standard_Integer fileStableWhy = 0;
 			if (!FileStableResult(candidateShape, fileStableWhy)) {
 #ifdef DEBUG
