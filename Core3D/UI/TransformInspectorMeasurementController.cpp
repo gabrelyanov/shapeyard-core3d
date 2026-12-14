@@ -350,7 +350,9 @@ bool SavedHoleRecipesForResize(const core3d::retained_solid::Record& record,
             recipes.push_back(core3d::cylindrical_cut::Recipe(*hole));return true;
         }
         const auto* program=std::get_if<core3d::retained_boolean::Program>(&record.value->envelope);
-        if(!program||program->steps.empty())return false;
+        // FABLE-REVIEW-f9e9ada4: a list of holes can also carry rounds made in the holes' editor (filletSteps); a
+        // rebuild from the base and the holes alone would lose them, so such a part keeps its size (not offered).
+        if(!program||program->steps.empty()||!program->filletSteps.empty())return false;
         for(const auto& step:program->steps){
             core3d::analytic_boolean::Recipe recipe;
             recipe.metersPerUnit=program->source.metersPerUnit;recipe.operation=step.operation;recipe.tool=step.operand;
