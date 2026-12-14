@@ -4075,11 +4075,22 @@ void SeparateConeTipNormals(const DefinitionData& definition,
     if (definition.faces.Extent() != 2 || definition.vertices.Extent() != 2
         || definition.edges.Extent() != 3) return;
     TopoDS_Vertex tip;
-    for (Standard_Integer i = 1; i <= definition.edges.Extent(); ++i) {
-        const TopoDS_Edge edge = TopoDS::Edge(definition.edges(i));
-        if (!BRep_Tool::Degenerated(edge)) continue;
-        if (!tip.IsNull()) return;
-        tip = TopExp::FirstVertex(edge);
+    for (Standard_Integer i = 1; i <= definition.faces.Extent(); ++i) {
+        const auto& face = TopoDS::Face(definition.faces(i));
+        for (TopExp_Explorer it(face, TopAbs_EDGE); it.More(); it.Next()) {
+            const auto& edge = TopoDS::Edge(it.Current());
+            if (!BRep_Tool::Degenerated(edge)) continue;
+            if (!tip.IsNull()) return;
+            // A hemisphere has the same topology. Only a cone has straight
+            // generators from the rim to the collapsed edge. After nonuniform
+            // sizing those remain degree-one splines with two poles.
+            const BRepAdaptor_Surface side(face);
+            if (side.GetType() != GeomAbs_Cone
+                && !(side.GetType() == GeomAbs_BSplineSurface
+                     && ((side.UDegree() == 1 && side.NbUPoles() == 2)
+                         || (side.VDegree() == 1 && side.NbVPoles() == 2)))) return;
+            tip = TopExp::FirstVertex(edge);
+        }
     }
     if (tip.IsNull()) return;
     const gp_Pnt p = BRep_Tool::Pnt(tip);
