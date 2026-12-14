@@ -10,6 +10,7 @@
 
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <simd/simd.h>
 
 #include "OcctSceneSnapshotBuilder.hpp"
 #include "../UI/Core3DView.hpp"
@@ -4088,15 +4089,17 @@ void SeparateConeTipNormals(const DefinitionData& definition,
         const Double3 d = Subtract(vertices[index].position, apex);
         return Dot(d, d) <= Precision::SquareConfusion();
     };
-    // Use the same centred positions as the published vertex buffer.
-    const auto point = [&](std::uint32_t index) -> Double3 {
+    // Thin triangles can change direction when the edge differences and
+    // cross product are rounded. Match the published mesh's float arithmetic.
+    const auto point = [&](std::uint32_t index) -> simd_float3 {
         const auto d = Subtract(vertices[index].position, origin);
         return {float(d.x), float(d.y), float(d.z)};
     };
     std::vector<bool> used(vertices.size(), false);
     for (std::size_t i = 0; i < indices.size(); i += 3) {
         const auto a = point(indices[i]);
-        Double3 outward = Cross(Subtract(point(indices[i+1]), a), Subtract(point(indices[i+2]), a));
+        const auto cross = simd_cross(point(indices[i+1]) - a, point(indices[i+2]) - a);
+        Double3 outward{cross.x, cross.y, cross.z};
         if (!Normalize(outward)) continue;
         for (std::size_t j = i; j < i + 3; ++j) {
             auto& index = indices[j];
