@@ -1541,6 +1541,8 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     Handle(Prs3d_Drawer) _selectedEdgeStyle;
     // Section 10 item 6: the edges picked while no tool was open, and their overlay while a tool hides them.
     std::vector<TopoDS_Shape> _heldPickedEdges;
+    // The document's (undos, redos) when they were picked: an Apply, Undo or Redo ends the hold.
+    std::pair<int, int> _heldPickedEdgesStep;
     Handle(HeldPickedEdgeOverlay) _heldPickedEdgeOverlay;
     UIColor *_selectedSurfaceColor;
     CGFloat _selectedSurfaceWidthPoints;
@@ -2569,8 +2571,15 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 
 /// Section 10 item 6. With no tool open: remembers the picked edges (in place, as drawn). With a tool open and
 /// no picked edge left on screen: draws the remembered ones in the picked-edge style until the tool closes.
+- (std::pair<int, int>)documentUndoStep {
+    const auto owner = _viewer->getDocument();
+    if (owner.IsNull() || owner->Document().IsNull()) return {-1, -1};
+    return {owner->Document()->GetAvailableUndos(), owner->Document()->GetAvailableRedos()};
+}
+
 - (void)holdPickedEdgesInContext:(const Handle(AIS_InteractiveContext)&)context edgeMode:(bool)edgeMode {
     const bool toolOpen = _viewer->hasUnresolvedEdit() || !_viewer->canBeginCommittedEdit();
+    const std::pair<int, int> step = [self documentUndoStep];
     std::vector<TopoDS_Shape> picked;
     if (edgeMode) {
         for (context->InitSelected(); context->MoreSelected(); context->NextSelected()) {
@@ -2581,12 +2590,15 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     }
     if (!edgeMode || !toolOpen) {
         _heldPickedEdges = picked;
+        _heldPickedEdgesStep = step;
         [self removeHeldPickedEdgeOverlayFromContext:context];
         return;
     }
+    // An Apply, Undo or Redo while the tool stays open changed the part: the held edges may no longer exist.
+    if (step != _heldPickedEdgesStep) _heldPickedEdges.clear();
     if (!picked.empty() || _heldPickedEdges.empty() || _selectedEdgeStyle.IsNull()) {
         // A pick changed while the tool waits for its edges (Bevel's first step) is the one to hold.
-        if (!picked.empty()) _heldPickedEdges = picked;
+        if (!picked.empty()) { _heldPickedEdges = picked; _heldPickedEdgesStep = step; }
         [self removeHeldPickedEdgeOverlayFromContext:context];
         return;
     }
