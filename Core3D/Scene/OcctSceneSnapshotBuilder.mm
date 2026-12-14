@@ -4064,8 +4064,8 @@ void ClassifyBoundaryEdges(const DefinitionData& definition, MeshSnapshot& mesh)
 }
 
 // A cone has no single normal at the tip. Its collapsed edge survives
-// nonuniform sizing even when the side is now a spline. Split only render
-// corners in that fan, without touching the model or its triangulation.
+// nonuniform sizing even when the side is now a spline. Split render corners
+// without touching the model or its triangulation.
 void SeparateConeTipNormals(const DefinitionData& definition,
                             std::vector<SourceVertex>& vertices,
                             std::vector<std::uint32_t>& indices,
@@ -4095,15 +4095,14 @@ void SeparateConeTipNormals(const DefinitionData& definition,
     };
     std::vector<bool> used(vertices.size(), false);
     for (std::size_t i = 0; i < indices.size(); i += 3) {
-        if (!atTip(indices[i]) && !atTip(indices[i+1]) && !atTip(indices[i+2])) continue;
         const auto a = point(indices[i]);
         Double3 outward = Cross(Subtract(point(indices[i+1]), a), Subtract(point(indices[i+2]), a));
         if (!Normalize(outward)) continue;
         for (std::size_t j = i; j < i + 3; ++j) {
             auto& index = indices[j];
             const bool apexCorner = atTip(index);
-            // A very thin tip triangle can also disagree with a neighbouring
-            // smooth normal. Give just that corner its own outward direction.
+            // On a slim cone even a triangle below the tip can disagree with
+            // a smooth normal. Keep every outward-facing smooth corner.
             if (!apexCorner && Dot(vertices[index].normal, outward) > 0) continue;
             if (!apexCorner || used[index]) {
                 if (vertices.size() >= kMaxVerticesPerMesh) return;
