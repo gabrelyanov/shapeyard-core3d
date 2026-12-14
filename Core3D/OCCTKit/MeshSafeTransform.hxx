@@ -153,6 +153,12 @@ private:
                 TopLoc_Location location;
                 const Handle(Poly_Triangulation) target = BRep_Tool::Triangulation(results[i], location);
                 if (target.IsNull() || target->NbNodes() != static_cast<int>(normals.size())) return;
+                // The pairing by walk order must be right: the first point of the result face sits where
+                // the transform puts the first point of the copy's face. If not, the move is not done.
+                const gp_Pnt want = moved[i].mesh->Node(1)
+                    .Transformed(moved[i].location.Transformation()).Transformed(trsf);
+                const gp_Pnt got = target->Node(1).Transformed(location.Transformation());
+                if (got.Distance(want) > 1.0e-6 * (1.0 + want.XYZ().Modulus())) return;
                 ++myFacesMoved;
                 if (target->HasNormals()) continue; // the same mesh, already given back at another place
                 // A point p of the copy's mesh sits at Lcopy * p; it ends at T * Lcopy * p, and the
@@ -163,6 +169,12 @@ private:
                 target->AddNormals();
                 for (int node = 1; node <= target->NbNodes(); ++node) {
                     const gp_Vec3f& normal = normals[node - 1];
+                    // A stored normal of zero length has no direction (gp_Dir would throw and the whole
+                    // export, unit change or Join would be refused): it stays zero, as OCCT keeps it.
+                    if (normal.x() == 0.0f && normal.y() == 0.0f && normal.z() == 0.0f) {
+                        target->SetNormal(node, gp_Vec3f(0.0f, 0.0f, 0.0f));
+                        continue;
+                    }
                     gp_Dir direction(normal.x(), normal.y(), normal.z());
                     direction.Transform(faceTrsf);
                     target->SetNormal(node, direction);

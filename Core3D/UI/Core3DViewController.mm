@@ -10218,7 +10218,7 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     // the normal of each point of a result face must be the source normal moved by the transform,
     // and the point itself must sit where the transform puts it.
     int overrun = 0, checked = 0, wrong = 0, missing = 0, wrongPoints = 0, sourceKept = 1, done = 1;
-    int rowFacesMoved = -1, rowSharedMeshes = -1;
+    int rowFacesMoved = -1, rowSharedMeshes = -1, zeroDone = 0, zeroKept = 0;
     try {
         const TopoDS_Shape ball = BRepPrimAPI_MakeSphere(10.0).Shape();
         const TopoDS_Shape ring = BRepPrimAPI_MakeTorus(12.0, 4.0).Shape();
@@ -10295,10 +10295,36 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
             }
             if (index != before.size()) done = 0;
         }
+        // Review cfebdbf0 follow-up 1: a stored normal of zero length stays zero and the move is still done.
+        const TopoDS_Shape small = BRepPrimAPI_MakeSphere(8.0).Shape();
+        BRepMesh_IncrementalMesh(small, 0.05, Standard_False, 0.2);
+        TopExp_Explorer smallFaces(small, TopAbs_FACE);
+        TopLoc_Location smallLocation;
+        const Handle(Poly_Triangulation) smallMesh =
+            BRep_Tool::Triangulation(TopoDS::Face(smallFaces.Current()), smallLocation);
+        if (smallMesh.IsNull()) { done = 0; }
+        else {
+            BRepLib_ToolTriangulatedShape::ComputeNormals(TopoDS::Face(smallFaces.Current()), smallMesh);
+            smallMesh->SetNormal(1, gp_Vec3f(0.0f, 0.0f, 0.0f));
+            core3d::MeshSafeTransform moved(small, turnSmaller);
+            zeroDone = moved.IsDone() ? 1 : 0;
+            if (moved.IsDone()) {
+                TopExp_Explorer resultFaces(moved.Shape(), TopAbs_FACE);
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh =
+                    BRep_Tool::Triangulation(TopoDS::Face(resultFaces.Current()), location);
+                if (!mesh.IsNull() && mesh->HasNormals() && mesh->NbNodes() > 1) {
+                    gp_Vec3f first, second; mesh->Normal(1, first); mesh->Normal(2, second);
+                    zeroKept = (first.x() == 0.0f && first.y() == 0.0f && first.z() == 0.0f
+                                && second.SquareModulus() > 0.5f) ? 1 : 0;
+                }
+            }
+        }
     } catch (const Standard_Failure&) { done = 0; }
     return @{@"overrunFaces": @(overrun), @"checkedNormals": @(checked), @"wrongNormals": @(wrong),
              @"facesWithoutNormals": @(missing), @"wrongPoints": @(wrongPoints),
              @"rowFacesMoved": @(rowFacesMoved), @"rowSharedMeshes": @(rowSharedMeshes),
+             @"zeroNormalDone": @(zeroDone), @"zeroNormalKept": @(zeroKept),
              @"sourceKept": @(sourceKept), @"done": @(done)};
 }
 + (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformTotals {
