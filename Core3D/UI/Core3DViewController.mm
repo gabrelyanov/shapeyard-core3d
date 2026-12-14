@@ -10301,6 +10301,10 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
              @"rowFacesMoved": @(rowFacesMoved), @"rowSharedMeshes": @(rowSharedMeshes),
              @"sourceKept": @(sourceKept), @"done": @(done)};
 }
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformTotals {
+    const core3d::MeshSafeTransform::Totals totals = core3d::MeshSafeTransform::ReadTotals();
+    return @{@"calls": @(totals.calls), @"privateCopies": @(totals.privateCopies), @"facesMoved": @(totals.facesMoved)};
+}
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for(const auto& row:core3d::detached_loft_cut_probe::Run())

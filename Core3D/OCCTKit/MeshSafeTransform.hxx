@@ -37,6 +37,7 @@
 #include <gp_Trsf.hxx>
 #include <gp_Vec3f.hxx>
 
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -63,6 +64,11 @@ public:
     // Result faces (one per place) whose normals were moved here instead of by OCCT (for checks).
     int FacesMovedHere() const { return myFacesMoved; }
 
+    // Running totals for the whole app (checks read them before and after a step): calls, private
+    // copies made (the new path) and result faces whose normals were moved here.
+    struct Totals { long calls = 0, privateCopies = 0, facesMoved = 0; };
+    static Totals ReadTotals() { return {Counter(0).load(), Counter(1).load(), Counter(2).load()}; }
+
 private:
     struct Moved {
         Handle(Poly_Triangulation) mesh; // the copy's mesh of one face (maybe shared by several)
@@ -82,7 +88,13 @@ private:
         return !mesh.IsNull() && mesh->HasNormals() && mesh->NbNodes() > 0;
     }
 
+    static std::atomic<long>& Counter(int which) {
+        static std::atomic<long> counters[3];
+        return counters[which];
+    }
+
     void Perform(const TopoDS_Shape& shape, const gp_Trsf& trsf, Mesh mesh) {
+        Counter(0).fetch_add(1);
         myDone = false;
         if (shape.IsNull()) return;
         const std::vector<TopoDS_Face> originals = Faces(shape);
@@ -96,6 +108,7 @@ private:
         TopoDS_Shape input = shape;
         std::vector<Moved> moved;
         if (anyNormals) {
+            Counter(1).fetch_add(1);
             myCopy = std::make_unique<BRepBuilderAPI_Copy>(shape, Standard_True, Standard_True);
             if (!myCopy->IsDone() || myCopy->Shape().IsNull()) return;
             input = myCopy->Shape();
@@ -156,6 +169,7 @@ private:
                 }
             }
         }
+        Counter(2).fetch_add(myFacesMoved);
         myShape = myTransform->Shape();
         myDone = true;
     }
