@@ -585,6 +585,17 @@ namespace core3d {
     //! or not on the face) and the direction into the part, in world coordinates.
     bool holeAnchor(const std::string& entity, std::uint32_t faceIndex,
         gp_Pnt& worldPoint, gp_Dir& worldDirection) noexcept;
+    //! Seat (release 3): turn and move `entity` so its flat face `faceIndex` lies against the flat
+    //! face `targetFaceIndex` of `targetEntity`, normals opposed, the face's centre on `worldPoint`
+    //! (world, document units) lifted `gap` off the target face. Turns only as far as needed.
+    //! apply=false shows it without changing the document; apply=true is one Undo step.
+    //! `refusal`: not-selected (it must be the one selected part), not-flat, target-not-flat,
+    //! same-part, point-off-face, busy or invalid.
+    bool seatPart(const std::string& entity, std::uint32_t faceIndex, const std::string& targetEntity,
+        std::uint32_t targetFaceIndex, const gp_Pnt& worldPoint, double gap, bool apply,
+        std::string& refusal) noexcept;
+    //! Puts a Seat preview's part back where it was. True when nothing is shown any more.
+    bool clearSeatPreview() noexcept;
     //! True when the part is a Join, Cut or Overlap result keeping its originals.
     bool isBooleanResult(const std::string& entity) noexcept;
     //! Fix list A4: the part keeps the saved hole Hole size resizes, of the kind a Ramp makes fixed.
@@ -1384,6 +1395,8 @@ namespace core3d {
         std::shared_ptr<QueuedAssetLoadWork> _queuedAssetLoadWork;
         bool hasUnresolvedOrdinaryEditExcludingQueuedLoad() const noexcept;
         bool restoreDocumentReplacement(bool afterImportFailure = false) noexcept;
+        Handle(AIS_Shape) _seatPreview;   // Seat preview: the part shown moved, and where it really is.
+        gp_Trsf _seatPreviewRestore;
 #ifdef DEBUG
         bool _debugFailNextDocumentAdoption = false;
         bool _debugFailNextDocumentPreparation = false;

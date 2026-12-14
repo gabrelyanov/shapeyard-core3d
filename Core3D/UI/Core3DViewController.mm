@@ -5505,14 +5505,32 @@ core3d_visibleRawR2RoundFailureObservation {
 - (BOOL)seatEntity:(NSString *)entity face:(uint32_t)face ontoEntity:(NSString *)target face:(uint32_t)targetFace
             pointX:(double)x y:(double)y z:(double)z gap:(double)gap apply:(BOOL)apply
            refusal:(NSString *_Nullable *_Nullable)refusal {
-    // Seat slice 1: not built yet (red-first checks, 14 Dec).
-    (void)entity; (void)face; (void)target; (void)targetFace; (void)x; (void)y; (void)z; (void)gap; (void)apply;
-    if (refusal) *refusal = @"not-built";
-    return NO;
+    if (refusal) *refusal = @"invalid";
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class] || ![target isKindOfClass:NSString.class])
+        return NO;
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        if (!viewer) return NO;
+        std::string why;
+        const auto diagnostic = std::make_shared<core3d::cylindrical_cut::DebugRefusalRecord>();
+        core3d::cylindrical_cut::DebugRefusalScope diagnosticScope(diagnostic);
+        const bool done = viewer->seatPart(entity.UTF8String ?: "", face, target.UTF8String ?: "", targetFace,
+            gp_Pnt(x, y, z), gap, apply, why);
+        if (!done && why.rfind("invalid", 0) == 0 && diagnostic->reason.load())
+            why += std::string(" at ") + diagnostic->reason.load();
+        if (refusal) *refusal = done ? nil : ([NSString stringWithUTF8String:why.c_str()] ?: @"invalid");
+        if (done && apply) [self sendNotifyUIState:UIStateChangingHistory];
+        return done;
+    } catch (...) { return NO; }
 }
 
 - (BOOL)clearSeatPreview {
-    return YES;
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    return viewer ? viewer->clearSeatPreview() : YES;
 }
 
 + (NSString *)debugLastHoleResizeRoute {

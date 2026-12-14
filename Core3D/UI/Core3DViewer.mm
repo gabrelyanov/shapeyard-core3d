@@ -3,6 +3,9 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepTools.hxx>
 #include <Bnd_Box.hxx>
+#include <ElSLib.hxx>
+#include <gp_Quaternion.hxx>
+#include <TopLoc_Location.hxx>
 #include <gp_Pnt2d.hxx>
 #include "../OCCTKit/NativeMeshVertexMove.hxx"
 #include "../OCCTKit/CommittedFaceCheckedBits.h"
@@ -2752,6 +2755,140 @@ bool Core3DViewer::holeAnchor(const std::string& entity, std::uint32_t faceIndex
         worldDirection=gp_Dir(normal.Reversed()).Transformed(toWorld);
         return true;
     }catch(...){return false;}
+}
+
+namespace {
+// A flat face of a part: its centre and outward normal in world coordinates. False when not flat.
+bool SeatFlatFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Trsf& toWorld,
+    TopoDS_Face& face, gp_Pnt& centre, gp_Dir& outward, bool& flat) {
+    flat = false;
+    TopTools_IndexedMapOfShape faces; TopExp::MapShapes(shape, TopAbs_FACE, faces);
+    if (faceIndex >= std::uint32_t(faces.Extent())) return false;
+    face = TopoDS::Face(faces(int(faceIndex) + 1));
+    BRepAdaptor_Surface surface(face, Standard_False);
+    if (surface.GetType() != GeomAbs_Plane) return true;
+    flat = true;
+    gp_Dir normal = surface.Plane().Axis().Direction();
+    if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
+    GProp_GProps area; BRepGProp::SurfaceProperties(face, area);
+    if (!(area.Mass() > 0)) return false;
+    centre = area.CentreOfMass().Transformed(toWorld);
+    outward = normal.Transformed(toWorld);
+    return true;
+}
+}
+
+bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, const std::string& targetEntity,
+    std::uint32_t targetFaceIndex, const gp_Pnt& worldPoint, double gap, bool apply, std::string& refusal) noexcept {
+    refusal = "invalid";
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull() || !std::isfinite(gap)
+        || !std::isfinite(worldPoint.X()) || !std::isfinite(worldPoint.Y()) || !std::isfinite(worldPoint.Z())) return false;
+    if (entity == targetEntity) { refusal = "same-part"; return false; }
+    try {
+        OCC_CATCH_SIGNALS
+        clearSeatPreview();
+        if (!canBeginCommittedEdit()) { refusal = "busy"; return false; }
+        Handle(AIS_Shape) presentation, targetPresentation; TDF_Label label, targetLabel;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)
+            || !FindEntityPresentation(myContext, myDoc, targetEntity, targetPresentation, targetLabel)) return false;
+        // Free parts only: a parent-relative occurrence is not world space (as the gizmo).
+        for (const auto& part : {presentation, targetPresentation}) {
+            const auto parent = part->CombinedParentTransformation();
+            if (!parent.IsNull() && parent->Form() != gp_Identity) return false;
+        }
+        // Seat works on the one selected part (More > Seat); the edit's admission asks the same.
+        int selected = 0; bool movingSelected = false;
+        for (myContext->InitSelected(); myContext->MoreSelected(); myContext->NextSelected()) {
+            ++selected; movingSelected = movingSelected || myContext->SelectedInteractive() == presentation;
+        }
+        if (selected != 1 || !movingSelected) { refusal = "not-selected"; return false; }
+        OcctObjectTransformState before;
+        if (!myDoc->CaptureObjectTransformStateForLabel(label, before)) return false;
+        TopoDS_Face face, targetFace; gp_Pnt centre, targetCentre; gp_Dir outward, targetOutward; bool flat = false;
+        if (!SeatFlatFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
+                face, centre, outward, flat)) return false;
+        if (!flat) { refusal = "not-flat"; return false; }
+        if (!SeatFlatFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
+                targetPresentation->LocalTransformation(), targetFace, targetCentre, targetOutward, flat)) return false;
+        if (!flat) { refusal = "target-not-flat"; return false; }
+        // The point must lie on the target face (in its plane, inside its outline).
+        {
+            const gp_Trsf toLocal = targetPresentation->LocalTransformation().Inverted();
+            const gp_Pnt local = worldPoint.Transformed(toLocal);
+            BRepAdaptor_Surface surface(targetFace, Standard_False);
+            const gp_Pln plane = surface.Plane();
+            Bnd_Box box; BRepBndLib::Add(targetFace, box);
+            const double size = box.IsVoid() ? 0 : std::sqrt(box.SquareExtent());
+            double u = 0, v = 0; ElSLib::Parameters(plane, local, u, v);
+            BRepClass_FaceClassifier inside(targetFace, gp_Pnt2d(u, v), std::max(Precision::Confusion(), size * 1e-9));
+            if (plane.Distance(local) > std::max(Precision::Confusion(), size * 1e-6)
+                || inside.State() == TopAbs_OUT) { refusal = "point-off-face"; return false; }
+        }
+        // The turn: the face's outward normal onto the opposite of the target's, the shortest way.
+        const gp_Vec from(outward), to(targetOutward.Reversed());
+        const bool turned = from.Dot(to) < 1.0 - 1e-12;
+        gp_Trsf delta;
+        if (turned) {
+            gp_Quaternion rotation;
+            if (from.Dot(to) < -1.0 + 1e-12) {
+                // Facing the same way: half a turn about any line in the face.
+                const gp_Vec helper = std::abs(outward.Z()) < 0.9 ? gp_Vec(0, 0, 1) : gp_Vec(1, 0, 0);
+                rotation.SetVectorAndAngle(from.Crossed(helper).Normalized(), M_PI);
+            } else {
+                rotation.SetRotation(from, to);
+            }
+            delta.SetRotation(rotation);
+        }
+        const gp_XYZ goal = worldPoint.XYZ() + gp_XYZ(targetOutward.XYZ()) * gap;
+        delta.SetTranslationPart(gp_Vec(goal - centre.Transformed(delta).XYZ()));   // delta has no move yet
+        OrdinaryTransformChange request;
+        request.label = label;
+        request.presentation = presentation;
+        request.shape = presentation->Shape();
+        if (turned) {
+            request.operation = OrdinaryTransformOperation::Place;
+            request.transform = delta * before.transform;
+        } else {
+            // No turn: a plain Move, keeping the exact stored turn and size.
+            request.operation = OrdinaryTransformOperation::Translate;
+            request.transform = before.transform;
+            request.transform.SetTranslationPart(gp_Vec(before.transform.TranslationPart() + delta.TranslationPart()));
+        }
+        if (!apply) {
+            _seatPreview = presentation;
+            _seatPreviewRestore = presentation->LocalTransformation();
+            myContext->SetLocation(presentation, TopLoc_Location(request.transform));
+            myContext->UpdateCurrentViewer();
+            refusal.clear();
+            return true;
+        }
+        OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
+        auto lease = beginOrdinaryTransform({request}, &failure);
+        const OrdinaryEditResult result = lease ? lease.stageAndCommit() : failure;
+        if (result != OrdinaryEditResult::Committed) {
+            refusal = result == OrdinaryEditResult::Busy ? "busy" : "invalid";
+#ifdef DEBUG
+            refusal += " result " + std::to_string(int(result)) + (lease ? " staged" : " not admitted");
+#endif
+            return false;
+        }
+        myContext->UpdateCurrentViewer();
+        refusal.clear();
+        return true;
+    } catch (...) { return false; }
+}
+
+bool Core3DViewer::clearSeatPreview() noexcept {
+    if (![NSThread isMainThread]) return false;
+    if (_seatPreview.IsNull()) return true;
+    try {
+        if (!myContext.IsNull()) {
+            myContext->SetLocation(_seatPreview, TopLoc_Location(_seatPreviewRestore));
+            myContext->UpdateCurrentViewer();
+        }
+    } catch (...) { return false; }
+    _seatPreview.Nullify();
+    return true;
 }
 
 bool Core3DViewer::isBooleanResult(const std::string& entity) noexcept {

@@ -1191,7 +1191,7 @@ __attribute__((objc_subclassing_restricted))
 //! `targetFace` of `target`, faces touching with opposed normals and `gap` (scene units) between them, the centre
 //! of `face` on the world point (x, y, z) of the target face. apply NO: live preview only (no history, the part's
 //! drawing moves; clearSeatPreview puts it back). apply YES: one Undo step. NO with a refusal code on failure:
-//! "not-flat" (pick 1), "target-not-flat" (pick 2), "same-part", "point-off-face", "busy", "invalid".
+//! "not-selected" (the part must be the one selected), "not-flat" (pick 1), "target-not-flat" (pick 2), "same-part", "point-off-face", "busy", "invalid".
 - (BOOL)seatEntity:(NSString *)entity
               face:(uint32_t)face
         ontoEntity:(NSString *)target
