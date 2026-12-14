@@ -15554,7 +15554,10 @@ static Standard_Boolean NarrowHoleByRing(
         BRepGProp::VolumeProperties(source, before);
         BRepGProp::VolumeProperties(merged, after);
         const double ringVolume = M_PI * (hole.radius * hole.radius - radius * radius) * hole.length;
-        if (std::abs(after.Mass() - before.Mass() - ringVolume) > 1.0e-6 * before.Mass() + linear) return Standard_False;
+        // A volume tolerance (Fable 13c39669 item 5: was `linear`, a length): the part's own 1e-6 plus a layer
+        // `linear` thick over the mouth's area.
+        if (std::abs(after.Mass() - before.Mass() - ringVolume)
+            > 1.0e-6 * before.Mass() + linear * M_PI * hole.radius * hole.radius) return Standard_False;
 #ifdef DEBUG
         fprintf(stderr, "HOLE_RESIZE ring filled: faces %d -> %d, %d line piece(s) drawn again\n",
                 sourceFaces.Extent(), mergedFaces.Extent(), crossed.Extent());
@@ -15562,6 +15565,17 @@ static Standard_Boolean NarrowHoleByRing(
         output = merged;
         return Standard_True;
     } catch (...) { output.Nullify(); return Standard_False; }
+}
+
+// DEBUG builds: which route the last Hole size took ("ring", "close-and-drill", "widen" or "refused"), so the checks
+// can name the route they prove (Fable 13c39669 follow-ups 1-3). Main thread only, like Hole size itself.
+static std::string& Core3DLastHoleResizeRouteStorage() { static std::string route; return route; }
+std::string Core3DDebugLastHoleResizeRoute() {
+#ifdef DEBUG
+    return Core3DLastHoleResizeRouteStorage();
+#else
+    return std::string();
+#endif
 }
 
 Standard_Boolean OcctDocument::BuildHoleResize(
@@ -15579,6 +15593,12 @@ Standard_Boolean OcctDocument::BuildHoleResize(
     };
 #else
     const auto holeMark = [](const char*) {};
+#endif
+#ifdef DEBUG
+    Core3DLastHoleResizeRouteStorage() = "refused";
+    const auto route = [](const char* name) { Core3DLastHoleResizeRouteStorage() = name; };
+#else
+    const auto route = [](const char*) {};
 #endif
     try {
         TopoDS_Shape source;
@@ -15642,6 +15662,7 @@ Standard_Boolean OcctDocument::BuildHoleResize(
             if (widerFaces.Extent() < sourceFaceMap.Extent()) { refusal = "merges-faces"; return Standard_False; }
             output = widerSolid;
             refusal.clear();
+            route("widen");
             return Standard_True;
         };
         const auto cannotClose = [&](const char* where) -> Standard_Boolean {
@@ -15666,6 +15687,7 @@ Standard_Boolean OcctDocument::BuildHoleResize(
                 if (HasWholeRoundHole(after, hole.entry, hole.into, radius, linear) && after.size() == holes.size()) {
                     output = narrowed;
                     refusal.clear();
+                    route("ring");
                     return Standard_True;
                 }
             }
@@ -15770,6 +15792,7 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         if (after.size() != holes.size()) { refusal = "holes-overlap"; return Standard_False; }
         output = result;
         refusal.clear();
+        route("close-and-drill");
         return Standard_True;
     } catch (...) { output.Nullify(); refusal = "invalid-result"; return Standard_False; }
 }

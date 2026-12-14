@@ -5210,6 +5210,8 @@ bool B1Placement(Core3DRetainedBooleanInputPlacementR2 *dto,core3d::composite_re
     (double)metersPerLocalUnit;
 @end
 
+std::string Core3DDebugLastHoleResizeRoute();   // OcctDocument.mm (Hole size route, DEBUG checks)
+
 @implementation Core3DViewController {
     __weak dispatch_cancelable_block_t _uiStateChangingBlock;
     UIStateChanging _sendingState;
@@ -5500,6 +5502,11 @@ core3d_visibleRawR2RoundFailureObservation {
 }
 
 #if DEBUG
++ (NSString *)debugLastHoleResizeRoute {
+    const std::string route = Core3DDebugLastHoleResizeRoute();
+    return [NSString stringWithUTF8String:route.c_str()] ?: @"";
+}
+
 + (NSDictionary<NSString *,NSNumber *> *)debugNativeDocumentSessionLifecycleProbe {
     if (!NSThread.isMainThread) return @{};
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
