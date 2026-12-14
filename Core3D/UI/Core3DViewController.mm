@@ -8606,6 +8606,11 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     return [GLController debugSelectedPartHighlightRGB];
 }
 
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState {
+    if (![NSThread isMainThread] || GLController == nil) { return @{}; }
+    return [GLController debugPickedEdgeDrawState];
+}
+
 - (NSInteger)debugPartsWithOwnHighlightStyle {
     if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return -1; }
     const Handle(AIS_InteractiveContext) context = GLController.viewer->AisContext();

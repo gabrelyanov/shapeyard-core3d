@@ -209,6 +209,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)debugSetForceSelectionOutlineFallback:(BOOL)force;
 //! Test only: the colour (r, g, b) the engine highlight would draw the first selected part in.
 - (nullable NSArray<NSNumber *> *)debugSelectedPartHighlightRGB;
+//! Test only (section 10 item 6): pickedEdges (picked edge owners), edgeStyle (they draw in the picked-edge
+//! style), heldEdges (edges the overlay holds while a tool hides the pick), heldWidthPixels, edgeWidthPixels, scale.
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState;
 - (void)debugRequestRender;
 //! R14F-5 check: ends a held handle drag the way touchesCancelled does. YES when it was resolved as a lift.
 - (BOOL)debugResolveCancelledRawTouch;
