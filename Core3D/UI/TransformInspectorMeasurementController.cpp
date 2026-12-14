@@ -346,15 +346,11 @@ constexpr std::uint64_t kSweepWithheldCapabilities=1ull<<5;
 // lies wholly inside the resized part's box on the two axes across the hole; otherwise the size change is refused.
 // The box is the part's bounding box, so this catches the box-like parts the Hole tool drills; a curved wall inside
 // the box is not judged here.
-bool SavedHoleFitsInside(const Bnd_Box& box,const core3d::analytic_boolean::Operand& hole) noexcept {
-    if(box.IsVoid()||!(hole.radius>0))return false;
+// True when the hole's circle keeps wall on both sides of `axis` (one cross axis of the hole) inside `box`.
+bool SavedHoleInsideAlong(const Bnd_Box& box,const core3d::analytic_boolean::Operand& hole,int axis) noexcept {
+    if(box.IsVoid()||!(hole.radius>0)||axis<0||axis>2||axis==int(hole.axis))return false;
     double low[3],high[3];box.Get(low[0],low[1],low[2],high[0],high[1],high[2]);
-    const int along=int(hole.axis);
-    for(int axis=0;axis<3;++axis){
-        if(axis==along)continue;
-        if(hole.point[axis]-hole.radius<=low[axis]||hole.point[axis]+hole.radius>=high[axis])return false;
-    }
-    return true;
+    return hole.point[axis]-hole.radius>low[axis]&&hole.point[axis]+hole.radius<high[axis];
 }
 bool SavedHoleRecipesForResize(const core3d::retained_solid::Record& record,
     std::vector<core3d::analytic_boolean::Recipe>& recipes) noexcept {
@@ -2975,7 +2971,13 @@ TransformInspectorMeasurementController::commitPosition(
                 // Follow-up 1 of FABLE-REVIEW-07eacac7: the Hole tool can make a hole across a side wall (a notch
                 // on purpose). Only a hole that lay wholly inside the part before is held to the new size; a notch
                 // keeps resizing as before, judged by the builder alone.
-                if (SavedHoleFitsInside(savedBox, hole.tool) && !SavedHoleFitsInside(resizedBox, hole.tool)) {
+                // Follow-up 1 of FABLE-REVIEW-227e1d41: each cross axis on its own, so a notch across X is
+                // still held on Y.
+                bool opensWall=false;
+                for (int axis = 0; axis < 3; ++axis)
+                    if (axis != int(hole.tool.axis) && SavedHoleInsideAlong(savedBox, hole.tool, axis)
+                        && !SavedHoleInsideAlong(resizedBox, hole.tool, axis)) opensWall=true;
+                if (opensWall) {
                     // A hole would cross the side wall at the new size: nothing changes.
                     anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
                     return anOutcome;
