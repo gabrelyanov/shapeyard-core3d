@@ -5214,6 +5214,8 @@ bool B1Placement(Core3DRetainedBooleanInputPlacementR2 *dto,core3d::composite_re
     (double)metersPerLocalUnit;
 @end
 
+std::string Core3DDebugLastHoleResizeRoute();   // OcctDocument.mm (Hole size route, DEBUG checks)
+
 @implementation Core3DViewController {
     __weak dispatch_cancelable_block_t _uiStateChangingBlock;
     UIStateChanging _sendingState;
@@ -5504,6 +5506,11 @@ core3d_visibleRawR2RoundFailureObservation {
 }
 
 #if DEBUG
++ (NSString *)debugLastHoleResizeRoute {
+    const std::string route = Core3DDebugLastHoleResizeRoute();
+    return [NSString stringWithUTF8String:route.c_str()] ?: @"";
+}
+
 + (NSDictionary<NSString *,NSNumber *> *)debugNativeDocumentSessionLifecycleProbe {
     if (!NSThread.isMainThread) return @{};
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
@@ -5768,6 +5775,11 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     // Neither is owned (Fable 0398542e follow-up 1): an owning copy in these blocks could make the background thread
     // let go of the last reference and tear the document down off the main thread when the editor closes mid-import.
     // The document's address is only compared, never used, and only while the same viewer is still alive.
+    // An address can repeat only if this viewer loaded a second project (Fable e26d7e47 follow-ups 1-2): the app never
+    // does that. Its editor reads one project per life (ModelEditorViewModel.swift `private let assetId`, set once in
+    // init; loadAsset() only from ModelEditorViewController.viewDidLoad) and calls neither setAssetData nor
+    // setAssetFileURL; opening another project always makes a new editor, so a new viewer, which the weak viewer
+    // compare above already tells apart.
     const std::weak_ptr<core3d::Core3DViewer> startViewer = GLController.viewer;
     const void* const startDocument = GLController.viewer->getDocument().get();
     __weak __typeof(self) weakSelf = self;

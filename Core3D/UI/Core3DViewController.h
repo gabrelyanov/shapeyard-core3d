@@ -1187,6 +1187,9 @@ __attribute__((objc_subclassing_restricted))
 + (NSDictionary<NSString *, id> *_Nullable)
     debugAnalyticBooleanPlanarPCurves:(double)metersPerUnit
     NS_SWIFT_NAME(debugAnalyticBooleanPlanarPCurves(metersPerUnit:));
+//! DEBUG checks: the route the last Hole size took on the main thread: "ring" (a smaller through hole filled by its
+//! ring), "close-and-drill", "widen" or "refused". Empty in Release builds.
++ (NSString *)debugLastHoleResizeRoute NS_SWIFT_NAME(debugLastHoleResizeRoute());
 //! UI-test fixture: asset data for one retained box with one adopted E3 image
 //! resource and one committed face-image binding in the requested unit
 //! system. nil on any failure; never mutates an open document.
