@@ -14261,6 +14261,12 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     return result;
 }
 
+- (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) return;
+    const Handle(OcctDocument) document = GLController.viewer->getDocument();
+    if (!document.IsNull()) document->SetAdditionalCopyLabelLimitForTesting(limit);
+}
+
 - (void)debugSetMaximumVisualMaterialDefinitions:(NSUInteger)limit {
     if (GLController == nil || GLController.viewer == nullptr) {
         return;
