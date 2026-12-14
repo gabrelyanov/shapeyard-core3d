@@ -52,6 +52,7 @@
 #include <TopTools_ListOfShape.hxx>
 #include <TopTools_MapOfShape.hxx>
 #include <BRepTools_History.hxx>
+#include <BRepTools.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
@@ -1143,8 +1144,11 @@ TopoDS_Shape BevelledWithFlatSeamsRestored(
 //!     at angle a removes (cot(a/2) - (pi - a)/2) x r^2 per unit length:
 //!     0.21 r^2 at 90 degrees, 1.24 r^2 at 45, 2.42 r^2 at 30. So the band
 //!     covers every edge down to 30 degrees, plus the corner patches, which
-//!     are smaller still. The wrong solid the seam lid made (223 mm3 lost on
-//!     38 mm of 0.2 rounds, band 3.8 mm3) is far outside it;
+//!     are smaller still. A whole-part round takes every edge of the part:
+//!     on the 50 mm lid that is about 239 mm, so the band there is about
+//!     23.7 mm3 (CTO 22:14 14 Dec; not 3.8, which counted the inset's two
+//!     arcs only). The seam lid's retry result is thrown away on the bounds
+//!     (b) before this is reached, so its volume was never measured here;
 //! (e) the same face count class: at least the old count minus the rounded
 //!     edges (a round may swallow the thin strip it lands on) and at most the
 //!     old count plus three per rounded edge (its round and two corner
@@ -1294,6 +1298,58 @@ TopoDS_Shape RoundAHairInsideAnExactLanding(
         }
         const TopoDS_Shape aResult =
             PlainBevelResultWithoutWrapper(aRetry.Shape());
+#ifdef DEBUG
+        // CTO 22:14 14 Dec step 2 (proof of the exact-lid cause, no repair):
+        // every face of the retry's result with its box, surface kind, UV
+        // range and the picked edge it was made from (-1 = an old face or a
+        // corner patch), plus BRepCheck and the volume removed.
+        if (!aResult.IsNull()) {
+            TopTools_IndexedMapOfShape aFaces;
+            TopExp::MapShapes(aResult, TopAbs_FACE, aFaces);
+            GProp_GProps aBefore;
+            GProp_GProps anAfter;
+            BRepGProp::VolumeProperties(theShape, aBefore);
+            BRepGProp::VolumeProperties(aResult, anAfter);
+            BRepCheck_Analyzer aCheck(aResult, Standard_True);
+            std::fprintf(stderr,
+                "BEVELHAIRFACES result faces=%d valid=%d removed=%.9g\n",
+                aFaces.Extent(), aCheck.IsValid() ? 1 : 0,
+                aBefore.Mass() - anAfter.Mass());
+            for (Standard_Integer i = 1; i <= aFaces.Extent(); ++i) {
+                const TopoDS_Face aFace = TopoDS::Face(aFaces(i));
+                Bnd_Box aBox;
+                BRepBndLib::AddOptimal(aFace, aBox, Standard_False, Standard_False);
+                Standard_Real b[6] = {0, 0, 0, 0, 0, 0};
+                if (!aBox.IsVoid()) {
+                    aBox.Get(b[0], b[1], b[2], b[3], b[4], b[5]);
+                }
+                Standard_Real u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+                BRepTools::UVBounds(aFace, u0, u1, v0, v1);
+                int aFrom = -1;
+                for (std::size_t e = 0; e < theEdges.size() && aFrom < 0; ++e) {
+                    const TopTools_ListOfShape& aMade = aRetry.Generated(theEdges[e]);
+                    for (TopTools_ListIteratorOfListOfShape it(aMade); it.More(); it.Next()) {
+                        if (it.Value().IsSame(aFace)) {
+                            aFrom = static_cast<int>(e);
+                            break;
+                        }
+                    }
+                }
+                std::fprintf(stderr,
+                    "BEVELHAIRFACES face %d type=%d from=%d box=[%.6f %.6f %.6f | %.6f %.6f %.6f] uv=[%.6f %.6f | %.6f %.6f]\n",
+                    i, static_cast<int>(BRepAdaptor_Surface(aFace).GetType()), aFrom,
+                    b[0], b[1], b[2], b[3], b[4], b[5], u0, u1, v0, v1);
+            }
+        }
+        // DEBUG only: a check may keep the retry's result whatever the result
+        // check says, to measure it as a part (never in a user's build).
+        if (!aResult.IsNull()
+            && std::getenv("SHAPEYARD_DEBUG_BEVEL_HAIR_KEEP_ANY") != nullptr) {
+            (void)HairRoundIsPlausible(theShape, aResult, theEdges, aRadius);
+            std::fprintf(stderr, "BEVELHAIR kept for measurement (DEBUG switch)\n");
+            return aResult;
+        }
+#endif
         if (!HairRoundIsPlausible(theShape, aResult, theEdges, aRadius)) {
             return TopoDS_Shape();
         }
