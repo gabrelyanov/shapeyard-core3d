@@ -44,6 +44,8 @@
 #include <Geom_Plane.hxx>
 #include "PlaneFrameSettle.hpp"
 #include "PeriodicFaceEdgeGuard.hxx"
+#include "CheckedBitsGuard.hxx"
+#include <BRepClass_FaceClassifier.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <BRepFeat_MakePrism.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
@@ -2185,6 +2187,36 @@ namespace core3d {
 		}
 	}
 
+	//! Join seam, step 1 (CTO 12 Dec 18:45, option B): a Join/Cut that keeps its parts keeps the
+	//! flat sides its parts share in pieces. A person sees one side and taps one piece of it: the
+	//! face tools work on the part with those pieces made one face each (the plain Join's tidy with
+	//! its guards: colour borders kept, pictures never, round faces never merged, every line a part
+	//! already had kept), the result Apply bakes anyway. Read-only. One helper for Push-pull's begin
+	//! and its Split menu, so both see the same face. False (outputs untouched): nothing to tidy or
+	//! any doubt; the stored solid and the picked piece.
+	static Standard_Boolean JoinedSideForFaceTool(const Handle(OcctDocument)& document,
+		const TDF_Label& label, const FaceOperationSourceProof& proof,
+		TopoDS_Shape& solid, TopoDS_Face& face) noexcept {
+		try {
+			OCC_CATCH_SIGNALS
+			if (document.IsNull() || label.IsNull()
+				|| !document->CanBakeBooleanResultForFaceEdit(label)) return Standard_False;
+			const core3d::CheckedBitsGuard keepSourceBits({proof.shape});
+			TopoDS_Shape tidied;
+			std::vector<TopoDS_Face> openings;
+			std::vector<Standard_Size> openingIndices;
+			if (!document->TidiedBooleanResultForShell(
+					label, proof.solid, {proof.openingFace}, tidied, openings, openingIndices)
+				|| openings.size() != 1 || tidied.IsNull()
+				|| tidied.ShapeType() != TopAbs_SOLID) return Standard_False;
+			solid = tidied;
+			face = openings.front();
+			return Standard_True;
+		} catch (...) {
+			return Standard_False;
+		}
+	}
+
 	Standard_Boolean ShapeInteractor::beginExtrusionSelectionImpl(
 		const FaceOperationSourceProof& proof) noexcept {
 		if (!cancelExtrusion() || _extrusion.IsReady()
@@ -2220,11 +2252,31 @@ namespace core3d {
 					profileEdgeCount)) {
 				return Standard_False;
 			}
+			// Join seam, step 1 (CTO 12 Dec 18:45, option B): one piece of a joined part's flat side
+			// stands for the whole side (JoinedSideForFaceTool). Read-only until Apply.
+			TopoDS_Shape workingSolid = proof.solid;
+			TopoDS_Face workingFace = proof.openingFace;
+			// Every count the state reports comes from the solid the tool works on (Fable review
+			// 65a98a00 item 4).
+			Standard_Size tidiedProfileEdgeCount = 0;
+			Standard_Size tidiedSubshapeCount = 0;
+			Standard_Size tidiedSolidCount = 0;
+			if (JoinedSideForFaceTool(myDoc, label, proof, workingSolid, workingFace)
+				&& CountBoundedProfileEdges(workingFace, tidiedProfileEdgeCount)
+				&& CountBoundedTopology(workingSolid, kMaximumExtrusionSourceSubshapes,
+					tidiedSubshapeCount, tidiedSolidCount)
+				&& tidiedSolidCount == 1) {
+				profileEdgeCount = tidiedProfileEdgeCount;
+				sourceSubshapeCount = tidiedSubshapeCount;
+			} else {
+				workingSolid = proof.solid;
+				workingFace = proof.openingFace;
+			}
 			_extrusion.label = label;
 			_extrusion.originalPresentation = proof.original;
 			_extrusion.originalShape = proof.shape;
-			_extrusion.sourceSolid = proof.solid;
-			_extrusion.selectedFace = proof.openingFace;
+			_extrusion.sourceSolid = workingSolid;
+			_extrusion.selectedFace = workingFace;
 			_extrusion.transform = proof.transform;
 			_extrusion.sourceSubshapeCount = sourceSubshapeCount;
 			_extrusion.profileEdgeCount = profileEdgeCount;
@@ -2487,7 +2539,21 @@ namespace core3d {
 				return Standard_False;
 			}
 
-			candidateShape = WithoutLoosePointsOnFaces(candidateShape);
+			{
+				// Points dropped (C4): count the cleaned part again so the reported number of pieces is
+				// the shape that goes on, not the one before cleaning (Fable C4 follow-up 1).
+				const TopoDS_Shape cleaned = WithoutLoosePointsOnFaces(candidateShape);
+				if (!cleaned.IsSame(candidateShape)) {
+					candidateShape = cleaned;
+					Standard_Size subshapes = 0;
+					Standard_Size solids = 0;
+					if (CountBoundedTopology(candidateShape,
+							kMaximumExtrusionSourceSubshapes, subshapes, solids)) {
+						candidateSubshapeCount = subshapes;
+						candidateSolidCount = solids;
+					}
+				}
+			}
 			Standard_Integer fileStableWhy = 0;
 			if (!FileStableResult(candidateShape, fileStableWhy)) {
 #ifdef DEBUG
@@ -2585,6 +2651,13 @@ namespace core3d {
 				if (!tryCaptureExactlyOneSelectedPlanarFace(proof)) return result;
 				face = proof.openingFace;
 				transform = proof.transform;
+				// The same face begin will work on (Fable review 65a98a00 item 2): on a joined part
+				// the whole side, so the menu's sides and lengths match after begin.
+				TopoDS_Shape unusedSolid;
+				TopoDS_Face whole;
+				if (JoinedSideForFaceTool(myDoc, proof.documentLabel, proof, unusedSolid, whole)) {
+					face = whole;
+				}
 			}
 			const gp_Pnt centroid = FaceCentroid(face);
 			for (const SplitReference& reference
@@ -2865,10 +2938,32 @@ namespace core3d {
 					move.SetTranslation(gp_Vec(outward) * _extrusion.distance);
 					std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>
 						moved;
+					// On a tidied joined side (option B) the picked face is the whole side, made of
+					// the stored pieces: those pieces carry its look (the tidy never merges across a
+					// colour border), so the first piece inside it gives the look, once.
+					const auto insidePicked = [&](const TopoDS_Face& piece) {
+						gp_Pln piecePlane;
+						if (!TryFaceOperationPlane(piece, piecePlane)
+							|| !piecePlane.Axis().IsParallel(pickedPlane.Axis(), Precision::Angular())
+							|| piecePlane.Distance(pickedPlane.Location()) > Precision::Confusion() * 10.0) {
+							return false;
+						}
+						BRepClass_FaceClassifier classifier(
+							picked, FaceCentroid(piece), Precision::Confusion() * 10.0);
+						return classifier.State() == TopAbs_IN;
+					};
+					Standard_Boolean pickedIsStored = Standard_False;
+					for (const auto& entry : colouredFaces) {
+						if (entry.first.IsSame(picked)) { pickedIsStored = Standard_True; break; }
+					}
+					Standard_Boolean pieceTaken = Standard_False;
 					for (const auto& [face, material] : colouredFaces) {
-						if (!face.IsSame(picked)) continue;
+						if (!face.IsSame(picked)) {
+							if (pickedIsStored || pieceTaken || !insidePicked(face)) continue;
+							pieceTaken = Standard_True;
+						}
 						const TopoDS_Shape placed =
-							BRepBuilderAPI_Transform(face, move, Standard_True)
+							BRepBuilderAPI_Transform(face.IsSame(picked) ? face : picked, move, Standard_True)
 								.Shape();
 						if (!placed.IsNull()
 							&& placed.ShapeType() == TopAbs_FACE) {
