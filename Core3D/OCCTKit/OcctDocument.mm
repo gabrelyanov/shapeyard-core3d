@@ -12106,7 +12106,8 @@ void RetirePaintBinding(const TDF_Label& label) {
 
 bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
     const TDF_Label& label, OcctScalarAppearanceState& output,
-    TDF_LabelSequence* emptyFaces = nullptr) noexcept {
+    TDF_LabelSequence* emptyFaces = nullptr,
+    OcctDocument::ExtrusionPaint* extrusion = nullptr) noexcept {
     output = {};
     try {
         const auto document = wrapper.Document();
@@ -12116,17 +12117,35 @@ bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
             || !core3d::composite_recipe::Read(document, label, record)
             || !record.value || !OriginalsFeature(record.value->definition)) return false;
         // This owner has its own SYCR/3 record. Never route it through the
-        // legacy saved-cut/R2 carrier-child gate or accept styled subshapes.
+        // legacy saved-cut/R2 carrier-child gate.
         TDF_LabelSequence children;
         XCAFDoc_ShapeTool::GetSubShapes(label, children);
         if (children.Length() > core3d::profile::MaximumLabels) return false;
         // Only Edit originals can retire old, unstyled paint bindings in its
-        // own Apply command. Face edits and baking keep their strict gate.
+        // own Apply command. Extrusion has a separate, painted-only route.
         if (emptyFaces) emptyFaces->Clear();
         TopTools_IndexedMapOfShape faces;
         for (int index = 1; index <= children.Length(); ++index) {
             const auto& child = children.Value(index);
             if (child.IsEqual(record.label)) continue;
+            if (extrusion) {
+                // One local finish on the selected face of a two-input Cut.
+                // Never remove a second binding, a picture or custom metadata.
+                const auto* feature = OriginalsFeature(record.value->definition);
+                pb::OriginalsDefinition pair;
+                XCAFDoc_VisMaterialPBR pbr;
+                if (emptyFaces || extrusion->material.localPBR
+                    || record.value->definition.nodes.size() != 3
+                    || !feature || !pb::DecodeBooleanOriginals(feature->parameters, pair)
+                    || pair.operation != pb::Operation::Subtract
+                    || !IsPaintBinding(label, child, true)
+                    || !XCAFDoc_ShapeTool::GetShape(child).IsSame(extrusion->picked)
+                    || !wrapper.IsFaceOfCurrentShape(label, extrusion->picked)
+                    || !CaptureWholeObjectScalarAppearance(document, child, extrusion->material)
+                    || !extrusion->material.localPBR || !wrapper.TryPBRMaterialForLabel(child, pbr)
+                    || pbr.BaseColor.Alpha() != 1.0f) return false;
+                continue;
+            }
             if (!emptyFaces || record.value->definition.nodes.size() != 3
                 || !IsPaintBinding(label, child, false)) {
                 std::fprintf(stderr, "NCOM_A2_CAPTURE stage=foreign-subshape index=%d\n", index);
@@ -18341,8 +18360,50 @@ Standard_Boolean OcctDocument::CanUseBooleanResultAsPlainSolid(
     }
 }
 
+Standard_Boolean OcctDocument::CheckExtrusionPaint(const TDF_Label& label,
+    const TopoDS_Face& expected, const OcctScalarAppearanceState& paint,
+    bool split) const noexcept {
+    try {
+        // CarryFaceColours also serves tools that can remove faces. Here a
+        // successful write must cover the whole moved face or its split pieces.
+        if (myOcafDoc.IsNull() || !myOcafDoc->HasOpenCommand()
+            || expected.IsNull() || !paint.localPBR) return Standard_False;
+        TDF_LabelSequence children;
+        XCAFDoc_ShapeTool::GetSubShapes(label, children);
+        if (split ? children.Length() < 2 : children.Length() != 1) return Standard_False;
+        const BRepAdaptor_Surface source(expected);
+        if (source.GetType() != GeomAbs_Plane) return Standard_False;
+        const gp_Pln plane = source.Plane();
+        GProp_GProps before, after;
+        BRepGProp::SurfaceProperties(expected, before);
+        TopTools_IndexedMapOfShape seen;
+        for (int i = 1; i <= children.Length(); ++i) {
+            const auto& child = children.Value(i);
+            const auto shape = XCAFDoc_ShapeTool::GetShape(child);
+            OcctScalarAppearanceState written;
+            if (!IsFaceOfCurrentShape(label, shape) || seen.Contains(shape)
+                || !CaptureWholeObjectScalarAppearance(myOcafDoc, child, written)
+                || !paint.IsEqual(written)) return Standard_False;
+            seen.Add(shape);
+            const auto& face = TopoDS::Face(shape);
+            const BRepAdaptor_Surface surface(face);
+            gp_Pnt inside;
+            if (surface.GetType() != GeomAbs_Plane
+                || !plane.Axis().Direction().IsParallel(surface.Plane().Axis().Direction(), Precision::Angular())
+                || !InteriorPointOfFace(face, inside)
+                || !PointOnFace(inside, expected, Precision::Confusion())) return Standard_False;
+            GProp_GProps piece;
+            BRepGProp::SurfaceProperties(face, piece);
+            if (!(piece.Mass() > 0)) return Standard_False;
+            after.Add(piece);
+        }
+        return before.Mass() > 0 && std::abs(after.Mass() - before.Mass()) <= 1.e-7 * before.Mass()
+            && after.CentreOfMass().Distance(before.CentreOfMass()) <= Precision::Confusion();
+    } catch (...) { return Standard_False; }
+}
+
 Standard_Boolean OcctDocument::PrepareBooleanResultForFaceEdit(
-    const TDF_Label& label) noexcept {
+    const TDF_Label& label, ExtrusionPaint* extrusion) noexcept {
     try {
         OCC_CATCH_SIGNALS
         if (![NSThread isMainThread] || myOcafDoc.IsNull()
@@ -18372,7 +18433,7 @@ Standard_Boolean OcctDocument::PrepareBooleanResultForFaceEdit(
             || !OriginalsFeature(record.value->definition)
             || record.label.IsNull()
             || record.label.IsAttribute(core3d::retained_edge_treatment::AttributeID())
-            || !PairCaptureOriginalsAppearance(*this, label, appearance))
+            || !PairCaptureOriginalsAppearance(*this, label, appearance, nullptr, extrusion))
             return Standard_False;
 
         // The caller has already checked its original shape and owns this
