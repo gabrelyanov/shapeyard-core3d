@@ -15041,10 +15041,24 @@ Standard_Boolean OcctDocument::BuildHoleResize(
     const TDF_Label& label, double radius, const gp_Pnt* nearPoint,
     TopoDS_Shape& output, std::string& refusal) const noexcept {
     output.Nullify();
+#ifdef DEBUG
+    // Row A timing (CTO 13 Dec): where Hole size spends its time on a thousand-face part.
+    const CFAbsoluteTime holeT0 = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime holeLast = holeT0;
+    const auto holeMark = [&](const char* stage) {
+        const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        fprintf(stderr, "HOLE_RESIZE_TIMING %s %.3f s (total %.3f s)\n", stage, now - holeLast, now - holeT0);
+        holeLast = now;
+    };
+#else
+    const auto holeMark = [](const char*) {};
+#endif
     try {
         TopoDS_Shape source;
         if (!HoleEditSource(label, source, refusal, Standard_True)) return Standard_False;
+        holeMark("source");
         const std::vector<RoundHoleOfSolid> holes = RoundHolesOfSolid(source);
+        holeMark("round-holes");
         const RoundHoleOfSolid* chosen = NearestRoundHole(holes, nearPoint);
         if (!chosen) { refusal = "no-hole"; return Standard_False; }
         const RoundHoleOfSolid hole = *chosen;
@@ -15135,7 +15149,9 @@ Standard_Boolean OcctDocument::BuildHoleResize(
             }
         }
         closing.SetRunParallel(Standard_False);
+        holeMark("closing-setup");
         closing.Build();
+        holeMark("defeaturing");
         if (!closing.IsDone() || closing.HasErrors()) return cannotClose("closing failed");
         TopoDS_Shape closed = SingleSolidOf(closing.Shape());
         if (closed.IsNull() || closed.ShapeType() != TopAbs_SOLID
@@ -15162,6 +15178,11 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         }
         // Build 11 S2F1: a smaller hole, or a blind hole, first tries closing that keeps every line the hole does
         // not cross (a Join's flat seam, a Split line beside it); only when that too loses a line is it refused.
+        holeMark("closed-check");
+#ifdef DEBUG
+        fprintf(stderr, "HOLE_RESIZE_TIMING faces source %d removed %d closed %d radius %g -> %g depth %g\n",
+                sourceFaces.Extent(), removed, closedFaces.Extent(), hole.radius, radius, hole.depth);
+#endif
         TopoDS_Shape keptLines;
         bool redrewLines = false;
         if (closedFaces.Extent() < sourceFaces.Extent() - removed
@@ -15171,6 +15192,7 @@ Standard_Boolean OcctDocument::BuildHoleResize(
             if (!(radius > hole.radius) || hole.depth > 0) { refusal = "merges-faces"; return Standard_False; }
             return widen("merges-faces");
         }
+        holeMark(keptLines.IsNull() ? "kept-lines-not-needed" : (redrewLines ? "kept-lines-redrawn" : "kept-lines"));
         if (!keptLines.IsNull()) closed = keptLines;
         GProp_GProps before, between;
         BRepGProp::VolumeProperties(source, before);
@@ -15191,7 +15213,10 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         const double depth = hole.depth > 0 ? hole.depth + (reach - enter) : 0;
         if (hole.depth > 0 && !(depth > linear)) { refusal = "cannot-close"; return Standard_False; }
         TopoDS_Shape result; std::string code;
-        if (!DrillRoundHole(closed, start, hole.into, radius, depth, result, code)) {
+        holeMark("volume-and-entry");
+        const Standard_Boolean drilledAgain = DrillRoundHole(closed, start, hole.into, radius, depth, result, code);
+        holeMark("drill");
+        if (!drilledAgain) {
             refusal = code == "empty-result" ? "hole-leaves-part" : "invalid-result";
             return Standard_False;
         }
