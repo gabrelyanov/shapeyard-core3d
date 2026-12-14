@@ -1830,6 +1830,31 @@ __attribute__((objc_subclassing_restricted))
 - (NSInteger)insertPartsFromImportedDocumentAtURL:(NSURL *)url
     NS_SWIFT_NAME(insertPartsFromImportedDocument(at:));
 
+//! Job 4 (22 Nov): "+" Import of an STL or OBJ. As insertPartsFromImportedDocumentAtURL, but every closed
+//! triangle part becomes one solid in the same single step, so Hole, Cut, Measure and Push-pull work on it.
+//! Returns how many parts were added; 0 when nothing could be added. A part whose surface is not closed (CTO
+//! 27 Nov 04:10), over the triangle budget or of several bodies comes in as a mesh, as before Job 4.
+//! Core3DImportRefusalOpenSurface is no longer returned (until 27 Nov an open part refused the whole file).
+typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface = -1 };
+- (NSInteger)insertSolidPartsFromImportedDocumentAtURL:(NSURL *)url
+    NS_SWIFT_NAME(insertSolidParts(fromImportedDocumentAt:));
+//! As above; `partsWithGaps` (may be NULL) is set to how many added parts stayed meshes because their
+//! surface has a gap, so the app can say why they are not solids. 0 when nothing was added.
+- (NSInteger)insertSolidPartsFromImportedDocumentAtURL:(NSURL *)url partsWithGaps:(nullable NSInteger *)partsWithGaps
+    NS_SWIFT_NAME(insertSolidParts(fromImportedDocumentAt:partsWithGaps:));
+//! CTO 27 Nov 04:10 item (1): as above, but the file is read and its closed parts are made solid on a
+//! background queue, so a large STL or OBJ does not freeze the editor (19200 triangles held the main thread
+//! 2.94 s on iPad). The parts are then added on the main thread as one creation (one Undo). `completion` is
+//! called once, always later on the main queue, with how many parts were added (0: the model is unchanged)
+//! and how many of them stayed meshes because their surface has a gap, or because they were over the triangle
+//! limit (20000 per part, 60000 for the whole file: the later parts stay meshes, the file is not refused).
+//! When the parts are ready while another tool is open (the editor is busy), they wait and are added as soon
+//! as it closes (up to 5 minutes), and `completion` is called then.
+- (void)insertSolidPartsOffTheMainThreadFromImportedDocumentAtURL:(NSURL *)url
+                                                       completion:(void (^)(NSInteger inserted, NSInteger partsWithGaps,
+                                                                            NSInteger partsTooLarge))completion
+    NS_SWIFT_NAME(insertSolidPartsOffTheMainThread(fromImportedDocumentAt:completion:));
+
 #ifdef DEBUG
 //! Re-run the production selection callback without changing AIS owners.
 - (void)debugRefreshSelectionState;
@@ -2438,6 +2463,10 @@ __attribute__((objc_subclassing_restricted))
 - (NSNumber *_Nullable)debugDocumentMetersPerUnit;
 //! Authoritative OCAF history depth for migration/transaction assertions.
 - (NSInteger)debugDocumentUndoCount;
+//! CTO 27 Nov 04:10 item (1), step 3: the time cap (seconds) after which an import's remaining closed parts
+//! stay meshes. A negative value restores the default (12 s). Process-wide; tests restore what they read.
+- (double)debugImportSolidTimeCapSeconds;
+- (void)debugSetImportSolidTimeCapSeconds:(double)seconds;
 //! Row279a K3: bounded read-only document-evidence inspection of one exact
 //! retained request key after an ordinary reopen. Descriptive only; it never
 //! grants verified-receipt, replay or Undo authority, opens no OCAF command

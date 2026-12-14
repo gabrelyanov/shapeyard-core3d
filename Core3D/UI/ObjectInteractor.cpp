@@ -2050,13 +2050,13 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 const bool savedCutCopiedPlain = (retained_solid::HasRecord(label)
                         && myDoc->CanBakeSavedCutForFaceEdit(label))
                     || (composite_recipe::HasRecord(label)
-                        && (myDoc->CanBakeBooleanResultForFaceEdit(label)
+                        && (myDoc->CanDuplicateBooleanResult(label)
                             || myDoc->CanCopySpatialSweepAsPlainSolid(label)));
 #if DEBUG
                 g_duplicatePlainBits = (retained_solid::HasRecord(label) ? 1 : 0)
                     | (myDoc->CanBakeSavedCutForFaceEdit(label) ? 2 : 0)
                     | (composite_recipe::HasRecord(label) ? 4 : 0)
-                    | (myDoc->CanBakeBooleanResultForFaceEdit(label) ? 8 : 0)
+                    | (myDoc->CanDuplicateBooleanResult(label) ? 8 : 0)
                     | (savedCutCopiedPlain ? 16 : 0);
 #endif
                 CORE3D_DUPLICATE_STEP(21);
@@ -2153,7 +2153,12 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         // Round 10 F11: the step is that width rounded UP to 0.1 mm, so a copy
         // of a 5.998 mm part lands 6 mm along, not at 180,998 mm.
         const double widthMillimetres = w * metersPerUnit * 1000.0;
-        const double stepMillimetres = std::max(1.0, std::ceil(widthMillimetres * 10.0 - 1e-6) / 10.0);
+        // Both bounds of a turned part can carry numerical noise. Snap widths
+        // within one millionth of a millimetre of a tenth to that tenth in
+        // every document unit, then keep the normal round-up and 1 mm floor.
+        constexpr double widthToleranceMM = 1e-6;
+        const double stepMillimetres = std::max(1.0,
+            std::ceil((widthMillimetres - widthToleranceMM) * 10.0) / 10.0);
         const double nudge = stepMillimetres / (1000.0 * metersPerUnit);
         if (!std::isfinite(nudge) || nudge <= 0.0
             || nudge > limits::kMaximumModelCoordinateMagnitude) { return; }
@@ -6383,12 +6388,15 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
             const bool savedCutCopiedPlain = (retained_solid::HasRecord(source->second)
                     && myDoc->CanBakeSavedCutForFaceEdit(source->second))
                 || (composite_recipe::HasRecord(source->second)
-                    && (myDoc->CanBakeBooleanResultForFaceEdit(source->second)
+                    && (myDoc->CanDuplicateBooleanResult(source->second)
                         // R14F-3 (25 Nov): and a Tube made along a Path.
                         || myDoc->CanCopySpatialSweepAsPlainSolid(source->second)));
+            // Mirror preserves face materials even when there are none to transfer.
+            // Older repaints can leave a bare face label. Use the same copy rule
+            // here, after building the preview and again at Apply.
             profileRequests.push_back({source->second, 1, !profile.label.IsNull(),
                                        !enclosure.label.IsNull(), !enclosure.label.IsNull(),
-                                       true, true, false, false, savedCutCopiedPlain});
+                                       true, true, false, true, savedCutCopiedPlain});
         }
         if (!myDoc->CanDuplicateGeometryDefinitions(profileRequests)) return Standard_False;
 
@@ -6460,7 +6468,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
             const bool savedCutCopiedPlain = (retained_solid::HasRecord(sourceLabel)
                     && myDoc->CanBakeSavedCutForFaceEdit(sourceLabel))
                 || (composite_recipe::HasRecord(sourceLabel)
-                    && (myDoc->CanBakeBooleanResultForFaceEdit(sourceLabel)
+                    && (myDoc->CanDuplicateBooleanResult(sourceLabel)
                         || myDoc->CanCopySpatialSweepAsPlainSolid(sourceLabel)));
             if (!myDoc->CaptureObjectNameStateForLabel(sourceLabel, profileOwner)
                 || !pattern_recipe_clone::Capture(aSourceDocument, sourceLabel, sweepLoft,
@@ -6471,9 +6479,9 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
             const bool sourceHasTreatment = !originalProfile.label.IsNull()
                 && originalProfile.label.IsAttribute(
                     retained_edge_treatment::AttributeID());
-            // R13F-1: face looks are carried only onto the copy of a plain body,
-            // whose faces map one to one through the reflection. A painted part
-            // with a recipe of its own stays refused, as before.
+            // Face finishes require a plain copy with a one-to-one reflection.
+            // A Join keeps its record on the source only. Replaying a recipe
+            // on the copy would need its own face mapping.
             if (!sourceFaceFinishes.empty()
                 && (!originalProfile.label.IsNull() || !originalEnclosure.label.IsNull()
                     || sweepLoft.family != pattern_recipe_clone::Family::None))
@@ -6782,7 +6790,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 			aSourceLabels.push_back({aSource.label, 1, !aSource.profileOwner.object.profile.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
-                                        true, true, false, !aSource.sourceFaceFinishes.empty(),
+                                        true, true, false, true,
                                         aSource.sweepLoft.plainSavedCutCopy});
 		}
 		if (!myDoc->CanDuplicateGeometryDefinitions(aSourceLabels)) {
@@ -8465,7 +8473,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
 				aSourceLabels.push_back({aSource.label, 1, !aSource.profileOwner.object.profile.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
                                         !aSource.profileOwner.object.enclosure.label.IsNull(),
-                                        true, true, false, !aSource.sourceFaceFinishes.empty(),
+                                        true, true, false, true,
                                         aSource.sweepLoft.plainSavedCutCopy});
 			}
 		} catch (...) {

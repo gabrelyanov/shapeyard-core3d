@@ -40,6 +40,8 @@
 
 #include <algorithm>
 #include <array>
+#include <set>
+#include <tuple>
 #include <atomic>
 #include <cerrno>
 #include <cctype>
@@ -2306,9 +2308,46 @@ void AppendSTLTriangle(
         gp_Vec(triangle[0], triangle[2]));
     if (!std::isfinite(normal.SquareMagnitude())
         || normal.SquareMagnitude() <= 1.0e-24) {
-        InvalidSTL("The STL contains a collapsed or degenerate triangle.");
+        // A zero-area triangle (a corner named twice, or three corners on one line) covers no surface: leave it
+        // out, as the mesh copy and FBX export do, instead of refusing the whole file (measure, 13 Dec 2026).
+        return;
     }
     triangles.push_back(std::move(triangle));
+}
+
+// A file that writes the same triangle twice (same three corners, same facing)
+// has every edge on four triangles, so Make solid refused the block (measure,
+// 13 Dec 2026). The copy adds no surface: keep the first, drop the rest. A
+// triangle with the same corners facing the OTHER way is kept: two parts that
+// touch face to face each own one of those, and dropping either opens a part.
+void DropRepeatedSTLTriangles(
+    std::vector<STLTriangle>& triangles,
+    const std::shared_ptr<NativeImportState>& state) {
+    using Key = std::array<double, 9>;
+    std::set<Key> seen;
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < triangles.size(); ++index) {
+        if ((index & 0x3FFF) == 0) ThrowIfCancelled(state);
+        const STLTriangle& triangle = triangles[index];
+        // Same facing = same cyclic order; start the key at the smallest corner.
+        std::size_t start = 0;
+        for (std::size_t corner = 1; corner < 3; ++corner) {
+            const gp_Pnt& a = triangle[corner];
+            const gp_Pnt& b = triangle[start];
+            if (std::make_tuple(a.X(), a.Y(), a.Z()) < std::make_tuple(b.X(), b.Y(), b.Z())) start = corner;
+        }
+        Key key{};
+        for (std::size_t corner = 0; corner < 3; ++corner) {
+            const gp_Pnt& point = triangle[(start + corner) % 3];
+            key[corner * 3] = point.X();
+            key[corner * 3 + 1] = point.Y();
+            key[corner * 3 + 2] = point.Z();
+        }
+        if (!seen.insert(key).second) continue;
+        if (kept != index) triangles[kept] = triangle;
+        ++kept;
+    }
+    triangles.resize(kept);
 }
 
 class ASCIISTLReader final {
@@ -2475,6 +2514,7 @@ std::vector<STLTriangle> ReadSTL(
         }
         if (!token.empty()) InvalidSTL("The ASCII STL contains unexpected trailing data.");
     }
+    DropRepeatedSTLTriangles(triangles, state);
     if (triangles.empty()) {
         throw NativeImportFailure(Core3DNativeImportErrorNoGeometry,
             "The STL contains no triangles.");
@@ -2705,38 +2745,61 @@ void ImportOBJ(
             Core3DNativeImportErrorInternalFailure,
             "The private import document could not be created.");
     }
-    Handle(Poly_Triangulation) mesh = new Poly_Triangulation(
-        static_cast<Standard_Integer>(vertexCount),
-        static_cast<Standard_Integer>(indexCount / 3),
-        Standard_False, Standard_True);
-    for (std::size_t vertex = 0; vertex < vertexCount; ++vertex) {
-        mesh->SetNode(static_cast<Standard_Integer>(vertex + 1), points[vertex]);
-        mesh->SetNormal(static_cast<Standard_Integer>(vertex + 1), normals[vertex]);
-    }
+    // A zero-area triangle (a corner named twice, or three corners on one line) covers no surface: it is left out
+    // instead of refusing the whole file (measure, 13 Dec 2026). A file left with no triangle says it has no shape.
+    // A face written twice (same corners, same facing; by position, since an OBJ often writes each face's corners
+    // apart) is kept once, as in the STL reader (Fable e365039e follow-up 6); a reversed copy is kept.
+    std::vector<std::array<std::uint32_t, 3>> kept;
+    kept.reserve(indexCount / 3);
+    std::set<std::array<double, 9>> seenFaces;
+    const auto firstTime = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+        const std::array<std::uint32_t, 3> corners{a, b, c};
+        std::size_t start = 0;
+        for (std::size_t corner = 1; corner < 3; ++corner) {
+            const gp_Pnt& p = points[corners[corner]];
+            const gp_Pnt& q = points[corners[start]];
+            if (std::make_tuple(p.X(), p.Y(), p.Z()) < std::make_tuple(q.X(), q.Y(), q.Z())) start = corner;
+        }
+        std::array<double, 9> key{};
+        for (std::size_t corner = 0; corner < 3; ++corner) {
+            const gp_Pnt& p = points[corners[(start + corner) % 3]];
+            key[corner * 3] = p.X(); key[corner * 3 + 1] = p.Y(); key[corner * 3 + 2] = p.Z();
+        }
+        return seenFaces.insert(key).second;
+    };
     for (std::size_t triangle = 0; triangle < indexCount / 3; ++triangle) {
         ThrowIfCancelled(state);
         const std::uint32_t a = indices[triangle * 3];
         const std::uint32_t b = indices[triangle * 3 + 1];
         const std::uint32_t c = indices[triangle * 3 + 2];
-        if (a == b || b == c || a == c) {
-            throw NativeImportFailure(
-                Core3DNativeImportErrorReadFailed,
-                "The OBJ contains a collapsed or degenerate triangle.");
-        }
+        if (a == b || b == c || a == c) continue;
         const gp_Vec cross = gp_Vec(points[a], points[b]).Crossed(
             gp_Vec(points[a], points[c]));
         if (!std::isfinite(cross.SquareMagnitude())
-            || cross.SquareMagnitude() <= 1.0e-24) {
-            throw NativeImportFailure(
-                Core3DNativeImportErrorReadFailed,
-                "The OBJ contains a collapsed or degenerate triangle.");
-        }
+            || cross.SquareMagnitude() <= 1.0e-24) continue;
+        if (!firstTime(a, b, c)) continue;
+        kept.push_back({a, b, c});
+    }
+    if (kept.empty()) {
+        throw NativeImportFailure(
+            Core3DNativeImportErrorNoGeometry,
+            "The OBJ contains no triangle geometry.");
+    }
+    Handle(Poly_Triangulation) mesh = new Poly_Triangulation(
+        static_cast<Standard_Integer>(vertexCount),
+        static_cast<Standard_Integer>(kept.size()),
+        Standard_False, Standard_True);
+    for (std::size_t vertex = 0; vertex < vertexCount; ++vertex) {
+        mesh->SetNode(static_cast<Standard_Integer>(vertex + 1), points[vertex]);
+        mesh->SetNormal(static_cast<Standard_Integer>(vertex + 1), normals[vertex]);
+    }
+    for (std::size_t triangle = 0; triangle < kept.size(); ++triangle) {
         mesh->SetTriangle(
             static_cast<Standard_Integer>(triangle + 1),
             Poly_Triangle(
-                static_cast<Standard_Integer>(a + 1),
-                static_cast<Standard_Integer>(b + 1),
-                static_cast<Standard_Integer>(c + 1)));
+                static_cast<Standard_Integer>(kept[triangle][0] + 1),
+                static_cast<Standard_Integer>(kept[triangle][1] + 1),
+                static_cast<Standard_Integer>(kept[triangle][2] + 1)));
     }
     mesh->UpdateCachedMinMax();
     TopoDS_Face face;
