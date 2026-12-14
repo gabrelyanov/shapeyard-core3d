@@ -2308,7 +2308,9 @@ void AppendSTLTriangle(
         gp_Vec(triangle[0], triangle[2]));
     if (!std::isfinite(normal.SquareMagnitude())
         || normal.SquareMagnitude() <= 1.0e-24) {
-        InvalidSTL("The STL contains a collapsed or degenerate triangle.");
+        // A zero-area triangle (a corner named twice, or three corners on one line) covers no surface: leave it
+        // out, as the mesh copy and FBX export do, instead of refusing the whole file (measure, 13 Dec 2026).
+        return;
     }
     triangles.push_back(std::move(triangle));
 }
@@ -2743,38 +2745,61 @@ void ImportOBJ(
             Core3DNativeImportErrorInternalFailure,
             "The private import document could not be created.");
     }
-    Handle(Poly_Triangulation) mesh = new Poly_Triangulation(
-        static_cast<Standard_Integer>(vertexCount),
-        static_cast<Standard_Integer>(indexCount / 3),
-        Standard_False, Standard_True);
-    for (std::size_t vertex = 0; vertex < vertexCount; ++vertex) {
-        mesh->SetNode(static_cast<Standard_Integer>(vertex + 1), points[vertex]);
-        mesh->SetNormal(static_cast<Standard_Integer>(vertex + 1), normals[vertex]);
-    }
+    // A zero-area triangle (a corner named twice, or three corners on one line) covers no surface: it is left out
+    // instead of refusing the whole file (measure, 13 Dec 2026). A file left with no triangle says it has no shape.
+    // A face written twice (same corners, same facing; by position, since an OBJ often writes each face's corners
+    // apart) is kept once, as in the STL reader (Fable e365039e follow-up 6); a reversed copy is kept.
+    std::vector<std::array<std::uint32_t, 3>> kept;
+    kept.reserve(indexCount / 3);
+    std::set<std::array<double, 9>> seenFaces;
+    const auto firstTime = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+        const std::array<std::uint32_t, 3> corners{a, b, c};
+        std::size_t start = 0;
+        for (std::size_t corner = 1; corner < 3; ++corner) {
+            const gp_Pnt& p = points[corners[corner]];
+            const gp_Pnt& q = points[corners[start]];
+            if (std::make_tuple(p.X(), p.Y(), p.Z()) < std::make_tuple(q.X(), q.Y(), q.Z())) start = corner;
+        }
+        std::array<double, 9> key{};
+        for (std::size_t corner = 0; corner < 3; ++corner) {
+            const gp_Pnt& p = points[corners[(start + corner) % 3]];
+            key[corner * 3] = p.X(); key[corner * 3 + 1] = p.Y(); key[corner * 3 + 2] = p.Z();
+        }
+        return seenFaces.insert(key).second;
+    };
     for (std::size_t triangle = 0; triangle < indexCount / 3; ++triangle) {
         ThrowIfCancelled(state);
         const std::uint32_t a = indices[triangle * 3];
         const std::uint32_t b = indices[triangle * 3 + 1];
         const std::uint32_t c = indices[triangle * 3 + 2];
-        if (a == b || b == c || a == c) {
-            throw NativeImportFailure(
-                Core3DNativeImportErrorReadFailed,
-                "The OBJ contains a collapsed or degenerate triangle.");
-        }
+        if (a == b || b == c || a == c) continue;
         const gp_Vec cross = gp_Vec(points[a], points[b]).Crossed(
             gp_Vec(points[a], points[c]));
         if (!std::isfinite(cross.SquareMagnitude())
-            || cross.SquareMagnitude() <= 1.0e-24) {
-            throw NativeImportFailure(
-                Core3DNativeImportErrorReadFailed,
-                "The OBJ contains a collapsed or degenerate triangle.");
-        }
+            || cross.SquareMagnitude() <= 1.0e-24) continue;
+        if (!firstTime(a, b, c)) continue;
+        kept.push_back({a, b, c});
+    }
+    if (kept.empty()) {
+        throw NativeImportFailure(
+            Core3DNativeImportErrorNoGeometry,
+            "The OBJ contains no triangle geometry.");
+    }
+    Handle(Poly_Triangulation) mesh = new Poly_Triangulation(
+        static_cast<Standard_Integer>(vertexCount),
+        static_cast<Standard_Integer>(kept.size()),
+        Standard_False, Standard_True);
+    for (std::size_t vertex = 0; vertex < vertexCount; ++vertex) {
+        mesh->SetNode(static_cast<Standard_Integer>(vertex + 1), points[vertex]);
+        mesh->SetNormal(static_cast<Standard_Integer>(vertex + 1), normals[vertex]);
+    }
+    for (std::size_t triangle = 0; triangle < kept.size(); ++triangle) {
         mesh->SetTriangle(
             static_cast<Standard_Integer>(triangle + 1),
             Poly_Triangle(
-                static_cast<Standard_Integer>(a + 1),
-                static_cast<Standard_Integer>(b + 1),
-                static_cast<Standard_Integer>(c + 1)));
+                static_cast<Standard_Integer>(kept[triangle][0] + 1),
+                static_cast<Standard_Integer>(kept[triangle][1] + 1),
+                static_cast<Standard_Integer>(kept[triangle][2] + 1)));
     }
     mesh->UpdateCachedMinMax();
     TopoDS_Face face;
