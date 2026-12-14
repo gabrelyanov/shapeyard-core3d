@@ -8723,6 +8723,11 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     return [GLController debugSelectedPartHighlightRGB];
 }
 
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState {
+    if (![NSThread isMainThread] || GLController == nil) { return @{}; }
+    return [GLController debugPickedEdgeDrawState];
+}
+
 - (NSInteger)debugPartsWithOwnHighlightStyle {
     if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return -1; }
     const Handle(AIS_InteractiveContext) context = GLController.viewer->AisContext();

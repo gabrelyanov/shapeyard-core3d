@@ -24901,17 +24901,31 @@ bool CutPlacementStableRootEqual(const PBRRootEntry& before,const PBRRootEntry& 
 bool OcctDocument::SealSavedCutPlacementState(const std::shared_ptr<const OcctSavedCutSceneState>& previous,
     const gp_Trsf& expected,std::shared_ptr<const OcctSavedCutSceneState>& candidate)const noexcept {
     candidate.reset();if(!previous||!previous->scene)return false;
+    // DEBUG only: names the first comparison that refuses the seal (PASS 13 Dec 20:12 item 4).
+    const auto refuse=[](const char* what){
+#ifdef DEBUG
+        NSLog(@"SEAL-CUT-PLACEMENT refused: %s (expected before == found after)",what);
+#endif
+        (void)what;return false;
+    };
     try {
-        const auto& before=*previous->scene;const auto selected=before.roots.find(before.target);if(selected==before.roots.end())return false;
-        const auto after=CaptureSavedCutSceneState(selected->second.object.object.object.label);if(!after||!after->scene)return false;const auto& now=*after->scene;
-        if(before.data!=now.data||before.target!=now.target||std::memcmp(&before.metersPerUnit,&now.metersPerUnit,8)
-            ||before.materials!=now.materials||before.links!=now.links||before.objectMaterialAttributes!=now.objectMaterialAttributes
-            ||!before.groups.IsEqual(now.groups)||!before.receipts.matches(now.receipts)||before.roots.size()!=now.roots.size()
-            ||previous->layers!=after->layers||previous->layerGraph!=after->layerGraph)return false;
+        const auto& before=*previous->scene;const auto selected=before.roots.find(before.target);if(selected==before.roots.end())return refuse("target root");
+        const auto after=CaptureSavedCutSceneState(selected->second.object.object.object.label);if(!after||!after->scene)return refuse("capture after");const auto& now=*after->scene;
+        if(before.data!=now.data)return refuse("data");
+        if(before.target!=now.target)return refuse("target");
+        if(std::memcmp(&before.metersPerUnit,&now.metersPerUnit,8))return refuse("metersPerUnit");
+        if(before.materials!=now.materials)return refuse("materials");
+        if(before.links!=now.links)return refuse("links");
+        if(before.objectMaterialAttributes!=now.objectMaterialAttributes)return refuse("objectMaterialAttributes");
+        if(!before.groups.IsEqual(now.groups))return refuse("groups");
+        if(!before.receipts.matches(now.receipts))return refuse("receipts");
+        if(before.roots.size()!=now.roots.size())return refuse("root count");
+        if(previous->layers!=after->layers)return refuse("layers");
+        if(previous->layerGraph!=after->layerGraph)return refuse("layerGraph");
         for(const auto& [key,old]:before.roots) {
             auto at=now.roots.find(key);auto extra=after->roots.find(key);auto prior=previous->roots.find(key);
-            if(at==now.roots.end()||extra==after->roots.end()||prior==previous->roots.end())return false;
-            if(key!=before.target){if(!old.equals(at->second)||!prior->second.equals(extra->second))return false;continue;}
+            if(at==now.roots.end()||extra==after->roots.end()||prior==previous->roots.end())return refuse("root missing");
+            if(key!=before.target){if(!old.equals(at->second)||!prior->second.equals(extra->second))return refuse("other root");continue;}
             const auto& source=old.object.object.object;const auto& actual=at->second.object.object.object;
             double beforeRadius=0,afterRadius=0;
             if(!source.retained.value||!actual.retained.value
@@ -24926,10 +24940,10 @@ bool OcctDocument::SealSavedCutPlacementState(const std::shared_ptr<const OcctSa
                 if(!core3d::retained_boolean::OccurrenceRadiiMM(source.retained.value->envelope,source.transform)
                     ||!core3d::retained_boolean::OccurrenceRadiiMM(actual.retained.value->envelope,actual.transform))return false;
             }
-            if(!CutPlacementStableRootEqual(old,at->second,expected)
-                ||!CutPlacementRawEqual(prior->second.stableRaw,extra->second.stableRaw,source,actual))return false;
+            if(!CutPlacementStableRootEqual(old,at->second,expected))return refuse("target placement");
+            if(!CutPlacementRawEqual(prior->second.stableRaw,extra->second.stableRaw,source,actual))return refuse("target raw");
             auto stable=prior->second;stable.stableRaw=extra->second.stableRaw;
-            if(!stable.equals(extra->second))return false; // exact base/envelope and complete frame archive
+            if(!stable.equals(extra->second))return refuse("target frame archive"); // exact base/envelope and complete frame archive
         }
         candidate=after;return true;
     }catch(...){return false;}
