@@ -341,6 +341,21 @@ constexpr std::uint64_t kSweepWithheldCapabilities=1ull<<5;
 // resized hole-less base: the one hole, or every step of a list of holes when each is a plain round through hole
 // (the Hole tool's). False = a record this resize cannot rebuild (a ring, a wedge, anything else): By numbers does
 // not offer the size field for it and the commit refuses, so the field is never offered and then refused.
+// FABLE-REVIEW-f9e9ada4 follow-up 2: a size change keeps each hole where it was, so a smaller part can put a hole
+// across its side wall, where the cut opens the side (a notch, not a round hole). A hole is kept only when its circle
+// lies wholly inside the resized part's box on the two axes across the hole; otherwise the size change is refused.
+// The box is the part's bounding box, so this catches the box-like parts the Hole tool drills; a curved wall inside
+// the box is not judged here.
+bool SavedHoleFitsInside(const Bnd_Box& box,const core3d::analytic_boolean::Operand& hole) noexcept {
+    if(box.IsVoid()||!(hole.radius>0))return false;
+    double low[3],high[3];box.Get(low[0],low[1],low[2],high[0],high[1],high[2]);
+    const int along=int(hole.axis);
+    for(int axis=0;axis<3;++axis){
+        if(axis==along)continue;
+        if(hole.point[axis]-hole.radius<=low[axis]||hole.point[axis]+hole.radius>=high[axis])return false;
+    }
+    return true;
+}
 bool SavedHoleRecipesForResize(const core3d::retained_solid::Record& record,
     std::vector<core3d::analytic_boolean::Recipe>& recipes) noexcept {
     recipes.clear();
@@ -2953,7 +2968,14 @@ TransformInspectorMeasurementController::commitPosition(
                 return anOutcome;
             }
             TopoDS_Shape drilled = resizedBase.Shape();
+            Bnd_Box resizedBox;
+            BRepBndLib::AddOptimal(drilled, resizedBox, Standard_False, Standard_False);
             for (const auto& hole : holes) {
+                if (!SavedHoleFitsInside(resizedBox, hole.tool)) {
+                    // A hole would cross the side wall at the new size: nothing changes.
+                    anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
+                    return anOutcome;
+                }
                 core3d::analytic_boolean::Result cut;
                 if (core3d::analytic_boolean::Build(drilled, hole, stop, cut) != core3d::analytic_boolean::Status::Built
                     || cut.solid.IsNull()) {
