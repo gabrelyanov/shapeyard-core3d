@@ -3150,6 +3150,7 @@ bool ValidateAttachmentRigDocument(
 #include <BRepLib.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <Standard_ErrorHandler.hxx>
 #include <TopExp.hxx>
@@ -18400,8 +18401,8 @@ Standard_Boolean OcctDocument::CheckExtrusionPaint(const TDF_Label& label,
     const TopoDS_Face& expected, const OcctScalarAppearanceState& paint,
     bool split) const noexcept {
     try {
-        // CarryFaceColours also serves tools that can remove faces. Here a
-        // successful write must cover the whole moved face or its split pieces.
+        // Split must cover the whole front. A push into a notch can leave
+        // a smaller front, but must still paint the entire surviving face.
         if (myOcafDoc.IsNull() || !myOcafDoc->HasOpenCommand()
             || expected.IsNull() || !paint.localPBR) return Standard_False;
         TDF_LabelSequence children;
@@ -18431,6 +18432,41 @@ Standard_Boolean OcctDocument::CheckExtrusionPaint(const TDF_Label& label,
             GProp_GProps piece;
             BRepGProp::SurfaceProperties(face, piece);
             if (!(piece.Mass() > 0)) return Standard_False;
+            if (!split && piece.Mass() < before.Mass() * (1.0 - 1.e-7)) {
+                // One matching interior point is insufficient if the push
+                // also merged an unpainted neighbour. Require a filled
+                // rectangular source and contain the entire new UV box in
+                // that rectangle. Both surfaces are planes.
+                int edges = 0;
+                for (TopExp_Explorer it(expected, TopAbs_EDGE); it.More(); it.Next()) {
+                    if (++edges > 4 || BRepAdaptor_Curve(TopoDS::Edge(it.Current())).GetType() != GeomAbs_Line)
+                        return Standard_False;
+                }
+                if (edges != 4) return Standard_False;
+                Standard_Real u0, u1, v0, v1;
+                BRepTools::UVBounds(expected, u0, u1, v0, v1);
+                const double rectangle = (u1 - u0) * (v1 - v0);
+                if (!(std::abs(rectangle - before.Mass()) <= 1.e-7 * before.Mass()))
+                    return Standard_False;
+                BRepTools::UVBounds(face, u0, u1, v0, v1);
+                for (double u : {u0, u1})
+                    for (double v : {v0, v1})
+                        if (!PointOnFace(surface.Value(u, v), expected, Precision::Confusion()))
+                            return Standard_False;
+
+                // A second face on the destination plane makes it unclear
+                // whether another surviving piece was left without paint.
+                const auto result = XCAFDoc_ShapeTool::GetShape(label);
+                for (TopExp_Explorer it(result, TopAbs_FACE); it.More(); it.Next()) {
+                    if (it.Current().IsSame(face)) continue;
+                    const BRepAdaptor_Surface other(TopoDS::Face(it.Current()));
+                    if (other.GetType() == GeomAbs_Plane
+                        && plane.Axis().Direction().IsParallel(other.Plane().Axis().Direction(), Precision::Angular())
+                        && plane.Distance(other.Plane().Location()) <= Precision::Confusion())
+                        return Standard_False;
+                }
+                return Standard_True;
+            }
             after.Add(piece);
         }
         return before.Mass() > 0 && std::abs(after.Mass() - before.Mass()) <= 1.e-7 * before.Mass()
