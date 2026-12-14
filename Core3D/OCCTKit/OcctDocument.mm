@@ -18824,6 +18824,11 @@ Standard_Boolean OcctDocument::CanDuplicateGeometryDefinitions(
                     kMaximumGeometryDocumentLabels)) {
                 return Standard_False;
             }
+#ifdef DEBUG
+            // Exercise the remaining label budget without adding 100,000 labels.
+            if (projectedLabels - current.labels > myAdditionalCopyLabelLimit)
+                return Standard_False;
+#endif
         }
         return Standard_True;
     } catch (...) {

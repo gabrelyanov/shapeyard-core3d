@@ -2380,6 +2380,11 @@ public:
     //! table without allocating thousands of definitions.
     void SetMaximumVisualMaterialDefinitionsForTesting(
         Standard_Size maximumDefinitions);
+#ifdef DEBUG
+    void SetAdditionalCopyLabelLimitForTesting(Standard_Size limit) {
+        myAdditionalCopyLabelLimit = limit;
+    }
+#endif
     //! Remove a canonical XCAF material assignment before applying a legacy
     //! preset/color. Existing legacy projects continue to load unchanged.
     Standard_Boolean ClearObjectVisualMaterial(const TDF_Label& label);
@@ -3000,6 +3005,7 @@ private:
   Standard_Size myMaximumDecodedTextureResourceBytes;
 #ifdef DEBUG
   mutable std::string myColourFailure;
+  Standard_Size myAdditionalCopyLabelLimit = static_cast<Standard_Size>(-1);
 #endif
   Standard_Size myMaximumVisualMaterialDefinitions;
   std::uint64_t myNextExactIdentityReservation = 0;

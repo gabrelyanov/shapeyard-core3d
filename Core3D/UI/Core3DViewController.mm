@@ -14078,6 +14078,12 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     return result;
 }
 
+- (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) return;
+    const Handle(OcctDocument) document = GLController.viewer->getDocument();
+    if (!document.IsNull()) document->SetAdditionalCopyLabelLimitForTesting(limit);
+}
+
 - (void)debugSetMaximumVisualMaterialDefinitions:(NSUInteger)limit {
     if (GLController == nil || GLController.viewer == nullptr) {
         return;
