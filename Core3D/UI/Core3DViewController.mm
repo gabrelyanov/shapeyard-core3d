@@ -10214,15 +10214,16 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
 }
 
 + (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformProbe {
-    int overrun = 0, checked = 0, wrong = 0, sourceKept = 1, done = 1;
+    // Every case is checked in world space, face by face in walk order (OCCT's rebuild keeps it):
+    // the normal of each point of a result face must be the source normal moved by the transform,
+    // and the point itself must sit where the transform puts it.
+    int overrun = 0, checked = 0, wrong = 0, missing = 0, wrongPoints = 0, sourceKept = 1, done = 1;
+    int rowFacesMoved = -1, rowSharedMeshes = -1;
     try {
-        const TopoDS_Shape shapes[2] = {BRepPrimAPI_MakeSphere(10.0).Shape(), BRepPrimAPI_MakeTorus(12.0, 4.0).Shape()};
-        gp_Trsf trsf;
-        trsf.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), M_PI / 6);
-        trsf.SetScaleFactor(0.72);
-        for (const TopoDS_Shape& shape : shapes) {
+        const TopoDS_Shape ball = BRepPrimAPI_MakeSphere(10.0).Shape();
+        const TopoDS_Shape ring = BRepPrimAPI_MakeTorus(12.0, 4.0).Shape();
+        for (const TopoDS_Shape& shape : {ball, ring}) {
             BRepMesh_IncrementalMesh(shape, 0.05, Standard_False, 0.2);
-            std::vector<std::pair<TopoDS_Face, std::vector<gp_Vec3f>>> before;
             for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
                 const TopoDS_Face face = TopoDS::Face(faces.Current());
                 TopLoc_Location location;
@@ -10230,32 +10231,74 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
                 if (mesh.IsNull()) { done = 0; continue; }
                 BRepLib_ToolTriangulatedShape::ComputeNormals(face, mesh); // what the viewer does for a shown part
                 if (mesh->HasNormals() && mesh->NbTriangles() > mesh->NbNodes()) ++overrun;
-                std::vector<gp_Vec3f> normals;
-                for (int node = 1; node <= mesh->NbNodes(); ++node) { gp_Vec3f n; mesh->Normal(node, n); normals.push_back(n); }
-                before.emplace_back(face, std::move(normals));
+            }
+        }
+        // A ball copied In a row three times: three faces at three places share one mesh.
+        TopoDS_Compound row; BRep_Builder builder; builder.MakeCompound(row);
+        for (int i = 0; i < 3; ++i) {
+            gp_Trsf step; step.SetTranslation(gp_Vec(30.0 * i, 0, 0));
+            builder.Add(row, ball.Moved(TopLoc_Location(step)));
+        }
+        gp_Trsf turnSmaller;
+        turnSmaller.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), M_PI / 6);
+        turnSmaller.SetScaleFactor(0.72);
+        gp_Trsf mirror; mirror.SetMirror(gp_Ax2(gp_Pnt(1, 2, 3), gp_Dir(1, 1, 0)));
+        gp_Trsf negative; negative.SetScale(gp_Pnt(0, 0, 0), -1.3);
+        const std::pair<TopoDS_Shape, gp_Trsf> cases[] = {
+            {ball, turnSmaller}, {ring, turnSmaller}, {row, turnSmaller}, {ring, mirror}, {ball, negative}};
+        for (const auto& [shape, trsf] : cases) {
+            struct Before { TopLoc_Location location; Handle(Poly_Triangulation) mesh; std::vector<gp_Vec3f> normals; gp_Pnt first; };
+            std::vector<Before> before;
+            for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
+                Before entry;
+                entry.mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), entry.location);
+                if (entry.mesh.IsNull() || !entry.mesh->HasNormals()) { done = 0; continue; }
+                for (int node = 1; node <= entry.mesh->NbNodes(); ++node) {
+                    gp_Vec3f n; entry.mesh->Normal(node, n); entry.normals.push_back(n);
+                }
+                entry.first = entry.mesh->Node(1).Transformed(entry.location.Transformation());
+                before.push_back(std::move(entry));
             }
             core3d::MeshSafeTransform moved(shape, trsf);
             if (!moved.IsDone()) { done = 0; continue; }
-            for (const auto& [face, normals] : before) {
+            if (shape.IsSame(row)) {
+                rowFacesMoved = moved.FacesMovedHere();
+                std::vector<Handle(Poly_Triangulation)> meshes;
+                for (TopExp_Explorer faces(moved.Shape(), TopAbs_FACE); faces.More(); faces.Next()) {
+                    TopLoc_Location location;
+                    const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                    if (std::find(meshes.begin(), meshes.end(), mesh) == meshes.end()) meshes.push_back(mesh);
+                }
+                rowSharedMeshes = static_cast<int>(meshes.size());
+            }
+            size_t index = 0;
+            for (TopExp_Explorer faces(moved.Shape(), TopAbs_FACE); faces.More(); faces.Next(), ++index) {
+                if (index >= before.size()) { done = 0; break; }
+                const Before& source = before[index];
+                if (!source.mesh->HasNormals() || source.mesh->NbNodes() != (int)source.normals.size()) sourceKept = 0;
                 TopLoc_Location location;
-                const Handle(Poly_Triangulation) source = BRep_Tool::Triangulation(face, location);
-                if (source.IsNull() || !source->HasNormals() || source->NbNodes() != (int)normals.size()) sourceKept = 0;
-                const TopoDS_Shape result = moved.ModifiedShape(face);
-                if (result.IsNull()) { done = 0; continue; }
-                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(result), location);
-                if (mesh.IsNull() || !mesh->HasNormals() || mesh->NbNodes() != (int)normals.size()) { ++wrong; continue; }
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                if (mesh.IsNull() || !mesh->HasNormals() || mesh->NbNodes() != (int)source.normals.size()) { ++missing; continue; }
+                const gp_Pnt wantFirst = source.first.Transformed(trsf);
+                if (mesh->Node(1).Transformed(location.Transformation()).Distance(wantFirst) > 1e-6) ++wrongPoints;
                 for (int node = 1; node <= mesh->NbNodes(); ++node) {
-                    gp_Dir want(normals[node - 1].x(), normals[node - 1].y(), normals[node - 1].z());
+                    const gp_Vec3f& n = source.normals[node - 1];
+                    gp_Dir want(n.x(), n.y(), n.z());
+                    want.Transform(source.location.Transformation());
                     want.Transform(trsf);
-                    gp_Vec3f got; mesh->Normal(node, got);
+                    gp_Vec3f g; mesh->Normal(node, g);
+                    gp_Dir got(g.x(), g.y(), g.z());
+                    got.Transform(location.Transformation());
                     ++checked;
-                    if (std::abs(got.x() - want.X()) > 1e-5 || std::abs(got.y() - want.Y()) > 1e-5
-                        || std::abs(got.z() - want.Z()) > 1e-5) ++wrong;
+                    if (got.Angle(want) > 1e-4) ++wrong;
                 }
             }
+            if (index != before.size()) done = 0;
         }
     } catch (const Standard_Failure&) { done = 0; }
     return @{@"overrunFaces": @(overrun), @"checkedNormals": @(checked), @"wrongNormals": @(wrong),
+             @"facesWithoutNormals": @(missing), @"wrongPoints": @(wrongPoints),
+             @"rowFacesMoved": @(rowFacesMoved), @"rowSharedMeshes": @(rowSharedMeshes),
              @"sourceKept": @(sourceKept), @"done": @(done)};
 }
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {

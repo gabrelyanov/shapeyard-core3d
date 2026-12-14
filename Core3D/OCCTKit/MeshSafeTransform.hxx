@@ -11,11 +11,15 @@
 // (BRepTools_GTrsfModification) walks the points and is not affected.
 // ShapeyardTests testOnlyMeshSafeTransformCopiesAMeshInTheEngine fails on any other copy.
 //
-// How: only the faces that would be overrun are touched. Their normals are taken off a private
-// copy (BRepBuilderAPI_Copy with copyGeom gives every face its own mesh), OCCT moves points, UV
-// points and triangle order as before, and the normals are put back moved point by point exactly
-// as OCCT moves the ones it owns (gp_Dir::Transform by inv(L) * T * L for a face at location L).
-// A shape without such a face goes straight to OCCT as before, so its result is unchanged.
+// How: when any face carries normals, the shape is first copied privately (BRepBuilderAPI_Copy
+// with copyGeom gives the copy its own meshes; the shown part's meshes are never touched). The
+// normals of every such face are taken off that copy, OCCT moves points, UV points and triangle
+// order as before (and turns the triangles round for a mirror), and the normals are put back on
+// every result face, moved exactly as OCCT moves the ones it owns (gp_Dir::Transform, which also
+// turns a normal round for a negative scale) by inv(Lresult) * T * Lcopy for that face's own
+// locations. So turns, mirrors and negative scales come out right, and faces that share one mesh
+// at different places (a ball copied In a row) each get their normals back. A shape whose faces
+// carry no normals goes straight to OCCT as before, so its result is unchanged.
 
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
@@ -23,6 +27,7 @@
 #include <Poly_Triangulation.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
+#include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
@@ -55,88 +60,100 @@ public:
         return copied.IsNull() ? TopoDS_Shape() : myTransform->ModifiedShape(copied);
     }
 
-    // Faces whose normals were moved here instead of by OCCT (for checks).
-    int FacesMovedHere() const { return static_cast<int>(myMoved.size()); }
+    // Result faces (one per place) whose normals were moved here instead of by OCCT (for checks).
+    int FacesMovedHere() const { return myFacesMoved; }
 
 private:
     struct Moved {
-        TopoDS_Face face;               // the face of the private copy
-        Handle(Poly_Triangulation) mesh; // its own mesh
-        std::vector<gp_Vec3f> normals;  // its normals before the move
-        gp_Trsf trsf;                   // the transform OCCT uses for this face's mesh
+        Handle(Poly_Triangulation) mesh; // the copy's mesh of one face (maybe shared by several)
+        TopLoc_Location location;        // where that face sits in the copy
+        int normals = -1;                // index into mySaved
     };
 
-    static bool Overrun(const Handle(Poly_Triangulation)& mesh) {
-        return !mesh.IsNull() && mesh->HasNormals() && mesh->NbTriangles() > mesh->NbNodes();
+    static std::vector<TopoDS_Face> Faces(const TopoDS_Shape& shape) {
+        // Every face as it is met, with its full location: a mesh shared by faces at different
+        // places is met once per place, and the walk order is kept by OCCT's rebuild.
+        std::vector<TopoDS_Face> faces;
+        for (TopExp_Explorer it(shape, TopAbs_FACE); it.More(); it.Next()) faces.push_back(TopoDS::Face(it.Current()));
+        return faces;
+    }
+
+    static bool HasNormals(const Handle(Poly_Triangulation)& mesh) {
+        return !mesh.IsNull() && mesh->HasNormals() && mesh->NbNodes() > 0;
     }
 
     void Perform(const TopoDS_Shape& shape, const gp_Trsf& trsf, Mesh mesh) {
         myDone = false;
         if (shape.IsNull()) return;
-        bool anyOverrun = false;
+        const std::vector<TopoDS_Face> originals = Faces(shape);
+        bool anyNormals = false;
         if (mesh == Mesh::Copy) {
-            TopTools_IndexedMapOfShape faces;
-            TopExp::MapShapes(shape, TopAbs_FACE, faces);
-            for (int i = 1; i <= faces.Extent() && !anyOverrun; ++i) {
+            for (const TopoDS_Face& face : originals) {
                 TopLoc_Location location;
-                anyOverrun = Overrun(BRep_Tool::Triangulation(TopoDS::Face(faces(i)), location));
+                anyNormals = anyNormals || HasNormals(BRep_Tool::Triangulation(face, location));
             }
         }
         TopoDS_Shape input = shape;
-        if (anyOverrun) {
+        std::vector<Moved> moved;
+        if (anyNormals) {
             myCopy = std::make_unique<BRepBuilderAPI_Copy>(shape, Standard_True, Standard_True);
             if (!myCopy->IsDone() || myCopy->Shape().IsNull()) return;
             input = myCopy->Shape();
-            TopTools_IndexedMapOfShape faces;
-            TopExp::MapShapes(shape, TopAbs_FACE, faces);
-            for (int i = 1; i <= faces.Extent(); ++i) {
-                const TopoDS_Face original = TopoDS::Face(faces(i));
-                const TopoDS_Shape copiedShape = myCopy->ModifiedShape(original);
-                if (copiedShape.IsNull() || copiedShape.ShapeType() != TopAbs_FACE) return;
-                const TopoDS_Face face = TopoDS::Face(copiedShape);
-                TopLoc_Location location, originalLocation;
-                const Handle(Poly_Triangulation) copied = BRep_Tool::Triangulation(face, location);
-                if (!Overrun(copied)) continue;
-                // The copy owns its mesh (copyGeom copies it); never take normals off a shown part's mesh.
-                if (BRep_Tool::Triangulation(original, originalLocation) == copied) return;
-                bool seen = false;
-                for (const Moved& earlier : myMoved) seen = seen || earlier.mesh == copied;
-                if (seen) continue;
-                Moved moved;
-                moved.face = face;
-                moved.mesh = copied;
-                moved.normals.reserve(copied->NbNodes());
-                for (int node = 1; node <= copied->NbNodes(); ++node) {
-                    gp_Vec3f normal;
-                    copied->Normal(node, normal);
-                    moved.normals.push_back(normal);
+            const std::vector<TopoDS_Face> copies = Faces(input);
+            if (copies.size() != originals.size()) return;
+            std::vector<Handle(Poly_Triangulation)> savedMeshes;
+            for (size_t i = 0; i < copies.size(); ++i) {
+                Moved entry;
+                entry.mesh = BRep_Tool::Triangulation(copies[i], entry.location);
+                if (HasNormals(entry.mesh)) {
+                    // The copy owns its mesh (copyGeom copies it); never take normals off a shown part's mesh.
+                    TopLoc_Location originalLocation;
+                    if (BRep_Tool::Triangulation(originals[i], originalLocation) == entry.mesh) return;
+                    for (size_t k = 0; k < savedMeshes.size() && entry.normals < 0; ++k)
+                        if (savedMeshes[k] == entry.mesh) entry.normals = static_cast<int>(k);
+                    if (entry.normals < 0) {
+                        std::vector<gp_Vec3f> normals;
+                        normals.reserve(entry.mesh->NbNodes());
+                        for (int node = 1; node <= entry.mesh->NbNodes(); ++node) {
+                            gp_Vec3f normal;
+                            entry.mesh->Normal(node, normal);
+                            normals.push_back(normal);
+                        }
+                        entry.normals = static_cast<int>(mySaved.size());
+                        mySaved.push_back(std::move(normals));
+                        savedMeshes.push_back(entry.mesh);
+                    }
                 }
-                moved.trsf = trsf;
-                if (!location.IsIdentity()) {
-                    moved.trsf = location.Transformation();
-                    moved.trsf.Invert();
-                    moved.trsf.Multiply(trsf);
-                    moved.trsf.Multiply(location.Transformation());
-                }
-                myMoved.push_back(std::move(moved));
+                moved.push_back(std::move(entry));
             }
-            for (const Moved& moved : myMoved) moved.mesh->RemoveNormals();
+            for (const Handle(Poly_Triangulation)& saved : savedMeshes) saved->RemoveNormals();
         }
         myTransform = std::make_unique<BRepBuilderAPI_Transform>(
             input, trsf, Standard_True, mesh == Mesh::Copy ? Standard_True : Standard_False);
         if (!myTransform->IsDone() || myTransform->Shape().IsNull()) return;
-        for (const Moved& moved : myMoved) {
-            const TopoDS_Shape result = myTransform->ModifiedShape(moved.face);
-            if (result.IsNull() || result.ShapeType() != TopAbs_FACE) return;
-            TopLoc_Location location;
-            const Handle(Poly_Triangulation) target = BRep_Tool::Triangulation(TopoDS::Face(result), location);
-            if (target.IsNull() || target->NbNodes() != static_cast<int>(moved.normals.size())) return;
-            target->AddNormals();
-            for (int node = 1; node <= target->NbNodes(); ++node) {
-                const gp_Vec3f& normal = moved.normals[node - 1];
-                gp_Dir direction(normal.x(), normal.y(), normal.z());
-                direction.Transform(moved.trsf);
-                target->SetNormal(node, direction);
+        if (anyNormals) {
+            const std::vector<TopoDS_Face> results = Faces(myTransform->Shape());
+            if (results.size() != moved.size()) return;
+            for (size_t i = 0; i < results.size(); ++i) {
+                if (moved[i].normals < 0) continue;
+                const std::vector<gp_Vec3f>& normals = mySaved[moved[i].normals];
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) target = BRep_Tool::Triangulation(results[i], location);
+                if (target.IsNull() || target->NbNodes() != static_cast<int>(normals.size())) return;
+                ++myFacesMoved;
+                if (target->HasNormals()) continue; // the same mesh, already given back at another place
+                // A point p of the copy's mesh sits at Lcopy * p; it ends at T * Lcopy * p, and the
+                // result mesh holds it in its own frame: inv(Lresult) * T * Lcopy * p.
+                gp_Trsf faceTrsf = location.Transformation().Inverted();
+                faceTrsf.Multiply(trsf);
+                faceTrsf.Multiply(moved[i].location.Transformation());
+                target->AddNormals();
+                for (int node = 1; node <= target->NbNodes(); ++node) {
+                    const gp_Vec3f& normal = normals[node - 1];
+                    gp_Dir direction(normal.x(), normal.y(), normal.z());
+                    direction.Transform(faceTrsf);
+                    target->SetNormal(node, direction);
+                }
             }
         }
         myShape = myTransform->Shape();
@@ -147,7 +164,8 @@ private:
     TopoDS_Shape myShape;
     std::unique_ptr<BRepBuilderAPI_Copy> myCopy;
     std::unique_ptr<BRepBuilderAPI_Transform> myTransform;
-    std::vector<Moved> myMoved;
+    std::vector<std::vector<gp_Vec3f>> mySaved;
+    int myFacesMoved = 0;
 };
 
 } // namespace core3d
