@@ -1239,6 +1239,72 @@ Standard_Boolean HairRoundIsPlausible(
     }
 }
 
+#ifdef DEBUG
+//! CTO 22:14 14 Dec step 2 (proof of the exact-lid cause, no repair): every
+//! face of a round's result with its box, surface kind (GeomAbs_SurfaceType),
+//! UV range and the picked edge it was made from (-1 = an old face or a corner
+//! patch), plus BRepCheck and the volume removed. Debug builds only.
+void DebugPrintRoundFaces(const char* theTag,
+    const TopoDS_Shape& theShape,
+    const TopoDS_Shape& aResult,
+    BRepFilletAPI_MakeFillet& aRetry,
+    const std::vector<TopoDS_Edge>& theEdges) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (!aResult.IsNull()) {
+            TopTools_IndexedMapOfShape aFaces;
+            TopExp::MapShapes(aResult, TopAbs_FACE, aFaces);
+            GProp_GProps aBefore;
+            GProp_GProps anAfter;
+            BRepGProp::VolumeProperties(theShape, aBefore);
+            BRepGProp::VolumeProperties(aResult, anAfter);
+            BRepCheck_Analyzer aCheck(aResult, Standard_True);
+            Bnd_Box aSourceBox;
+            Bnd_Box aResultBox;
+            BRepBndLib::AddOptimal(theShape, aSourceBox, Standard_False, Standard_False);
+            BRepBndLib::AddOptimal(aResult, aResultBox, Standard_False, Standard_False);
+            Standard_Real s6[6] = {0, 0, 0, 0, 0, 0};
+            Standard_Real r6[6] = {0, 0, 0, 0, 0, 0};
+            if (!aSourceBox.IsVoid()) aSourceBox.Get(s6[0], s6[1], s6[2], s6[3], s6[4], s6[5]);
+            if (!aResultBox.IsVoid()) aResultBox.Get(r6[0], r6[1], r6[2], r6[3], r6[4], r6[5]);
+            std::fprintf(stderr,
+                "BEVELHAIRFACES %s result faces=%d valid=%d removed=%.9g growth low=[%.6g %.6g %.6g] high=[%.6g %.6g %.6g]\n",
+                theTag, aFaces.Extent(), aCheck.IsValid() ? 1 : 0,
+                aBefore.Mass() - anAfter.Mass(),
+                s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2],
+                r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5]);
+            for (Standard_Integer i = 1; i <= aFaces.Extent(); ++i) {
+                const TopoDS_Face aFace = TopoDS::Face(aFaces(i));
+                Bnd_Box aBox;
+                BRepBndLib::AddOptimal(aFace, aBox, Standard_False, Standard_False);
+                Standard_Real b[6] = {0, 0, 0, 0, 0, 0};
+                if (!aBox.IsVoid()) {
+                    aBox.Get(b[0], b[1], b[2], b[3], b[4], b[5]);
+                }
+                Standard_Real u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+                BRepTools::UVBounds(aFace, u0, u1, v0, v1);
+                int aFrom = -1;
+                for (std::size_t e = 0; e < theEdges.size() && aFrom < 0; ++e) {
+                    const TopTools_ListOfShape& aMade = aRetry.Generated(theEdges[e]);
+                    for (TopTools_ListIteratorOfListOfShape it(aMade); it.More(); it.Next()) {
+                        if (it.Value().IsSame(aFace)) {
+                            aFrom = static_cast<int>(e);
+                            break;
+                        }
+                    }
+                }
+                std::fprintf(stderr,
+                    "BEVELHAIRFACES %s face %d type=%d from=%d box=[%.6f %.6f %.6f | %.6f %.6f %.6f] uv=[%.6f %.6f | %.6f %.6f]\n",
+                    theTag, i, static_cast<int>(BRepAdaptor_Surface(aFace).GetType()), aFrom,
+                    b[0], b[1], b[2], b[3], b[4], b[5], u0, u1, v0, v1);
+            }
+        }
+    } catch (...) {
+    }
+}
+#endif
+
 TopoDS_Shape RoundAHairInsideAnExactLanding(
     const BRepFilletAPI_MakeFillet& theFailed,
     const TopoDS_Shape& theShape,
@@ -1299,48 +1365,7 @@ TopoDS_Shape RoundAHairInsideAnExactLanding(
         const TopoDS_Shape aResult =
             PlainBevelResultWithoutWrapper(aRetry.Shape());
 #ifdef DEBUG
-        // CTO 22:14 14 Dec step 2 (proof of the exact-lid cause, no repair):
-        // every face of the retry's result with its box, surface kind, UV
-        // range and the picked edge it was made from (-1 = an old face or a
-        // corner patch), plus BRepCheck and the volume removed.
-        if (!aResult.IsNull()) {
-            TopTools_IndexedMapOfShape aFaces;
-            TopExp::MapShapes(aResult, TopAbs_FACE, aFaces);
-            GProp_GProps aBefore;
-            GProp_GProps anAfter;
-            BRepGProp::VolumeProperties(theShape, aBefore);
-            BRepGProp::VolumeProperties(aResult, anAfter);
-            BRepCheck_Analyzer aCheck(aResult, Standard_True);
-            std::fprintf(stderr,
-                "BEVELHAIRFACES result faces=%d valid=%d removed=%.9g\n",
-                aFaces.Extent(), aCheck.IsValid() ? 1 : 0,
-                aBefore.Mass() - anAfter.Mass());
-            for (Standard_Integer i = 1; i <= aFaces.Extent(); ++i) {
-                const TopoDS_Face aFace = TopoDS::Face(aFaces(i));
-                Bnd_Box aBox;
-                BRepBndLib::AddOptimal(aFace, aBox, Standard_False, Standard_False);
-                Standard_Real b[6] = {0, 0, 0, 0, 0, 0};
-                if (!aBox.IsVoid()) {
-                    aBox.Get(b[0], b[1], b[2], b[3], b[4], b[5]);
-                }
-                Standard_Real u0 = 0, u1 = 0, v0 = 0, v1 = 0;
-                BRepTools::UVBounds(aFace, u0, u1, v0, v1);
-                int aFrom = -1;
-                for (std::size_t e = 0; e < theEdges.size() && aFrom < 0; ++e) {
-                    const TopTools_ListOfShape& aMade = aRetry.Generated(theEdges[e]);
-                    for (TopTools_ListIteratorOfListOfShape it(aMade); it.More(); it.Next()) {
-                        if (it.Value().IsSame(aFace)) {
-                            aFrom = static_cast<int>(e);
-                            break;
-                        }
-                    }
-                }
-                std::fprintf(stderr,
-                    "BEVELHAIRFACES face %d type=%d from=%d box=[%.6f %.6f %.6f | %.6f %.6f %.6f] uv=[%.6f %.6f | %.6f %.6f]\n",
-                    i, static_cast<int>(BRepAdaptor_Surface(aFace).GetType()), aFrom,
-                    b[0], b[1], b[2], b[3], b[4], b[5], u0, u1, v0, v1);
-            }
-        }
+        DebugPrintRoundFaces("retry", theShape, aResult, aRetry, theEdges);
         // DEBUG only: a check may keep the retry's result whatever the result
         // check says, to measure it as a part (never in a user's build).
         if (!aResult.IsNull()
@@ -2577,6 +2602,12 @@ private:
                     if (aBuilder.IsDone() || !aCandidate.IsNull()) {
                         if (aCandidate.IsNull()) {
                             aCandidate = PlainBevelResultWithoutWrapper(aBuilder.Shape());
+#ifdef DEBUG
+                            if (std::getenv("SHAPEYARD_DEBUG_BEVEL_FACES") != nullptr) {
+                                DebugPrintRoundFaces("direct", aSource.shape, aCandidate,
+                                    aBuilder, aSource.edges);
+                            }
+#endif
                         }
                     } else {
                         // K11 (CTO 19 Nov 12:35): a round on one part also
