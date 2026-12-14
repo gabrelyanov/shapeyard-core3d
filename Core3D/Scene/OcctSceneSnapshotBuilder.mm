@@ -4063,6 +4063,61 @@ void ClassifyBoundaryEdges(const DefinitionData& definition, MeshSnapshot& mesh)
     }
 }
 
+// A cone has no single normal at the tip. Its collapsed edge survives
+// nonuniform sizing even when the side is now a spline. Split only render
+// corners in that fan, without touching the model or its triangulation.
+void SeparateConeTipNormals(const DefinitionData& definition,
+                            std::vector<SourceVertex>& vertices,
+                            std::vector<std::uint32_t>& indices,
+                            const Double3& origin)
+{
+    if (definition.faces.Extent() != 2 || definition.vertices.Extent() != 2
+        || definition.edges.Extent() != 3) return;
+    TopoDS_Vertex tip;
+    for (Standard_Integer i = 1; i <= definition.edges.Extent(); ++i) {
+        const TopoDS_Edge edge = TopoDS::Edge(definition.edges(i));
+        if (!BRep_Tool::Degenerated(edge)) continue;
+        if (!tip.IsNull()) return;
+        tip = TopExp::FirstVertex(edge);
+    }
+    if (tip.IsNull()) return;
+    const gp_Pnt p = BRep_Tool::Pnt(tip);
+    const Double3 apex{p.X(), p.Y(), p.Z()};
+    using namespace decal_math;
+    const auto atTip = [&](std::uint32_t index) {
+        const Double3 d = Subtract(vertices[index].position, apex);
+        return Dot(d, d) <= Precision::SquareConfusion();
+    };
+    // Use the same centred positions as the published vertex buffer.
+    const auto point = [&](std::uint32_t index) -> Double3 {
+        const auto d = Subtract(vertices[index].position, origin);
+        return {float(d.x), float(d.y), float(d.z)};
+    };
+    std::vector<bool> used(vertices.size(), false);
+    for (std::size_t i = 0; i < indices.size(); i += 3) {
+        if (!atTip(indices[i]) && !atTip(indices[i+1]) && !atTip(indices[i+2])) continue;
+        const auto a = point(indices[i]);
+        Double3 outward = Cross(Subtract(point(indices[i+1]), a), Subtract(point(indices[i+2]), a));
+        if (!Normalize(outward)) continue;
+        for (std::size_t j = i; j < i + 3; ++j) {
+            auto& index = indices[j];
+            const bool apexCorner = atTip(index);
+            // A very thin tip triangle can also disagree with a neighbouring
+            // smooth normal. Give just that corner its own outward direction.
+            if (!apexCorner && Dot(vertices[index].normal, outward) > 0) continue;
+            if (!apexCorner || used[index]) {
+                if (vertices.size() >= kMaxVerticesPerMesh) return;
+                const SourceVertex copy = vertices[index];
+                index = static_cast<std::uint32_t>(vertices.size());
+                vertices.push_back(copy);
+            } else {
+                used[index] = true;
+            }
+            vertices[index].normal = outward;
+        }
+    }
+}
+
 bool ExtractDefinitionGeometry(const TDF_Label& theDefinitionLabel,
                                const std::string& theDefinitionIdentifier,
 #ifdef DEBUG
@@ -4318,6 +4373,9 @@ bool ExtractDefinitionGeometry(const TDF_Label& theDefinitionLabel,
         || aSourceIndices.size() > kMaxIndicesPerMesh) {
         return false;
     }
+
+    if (hasSemanticBRepTopology)
+        SeparateConeTipNormals(theDefinition, aSourceVertices, aSourceIndices, Center(aSourceBounds));
 
     std::size_t aVertexBytes = 0;
     std::size_t anIndexBytes = 0;
