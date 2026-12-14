@@ -596,6 +596,8 @@ namespace core3d {
         std::string& refusal) noexcept;
     //! Puts a Seat preview's part back where it was. True when nothing is shown any more.
     bool clearSeatPreview() noexcept;
+    //! Where a part's drawing is placed now (its presentation's location; a preview moves only this).
+    bool drawnPlace(const std::string& entity, gp_XYZ& place) noexcept;
     //! True when the part is a Join, Cut or Overlap result keeping its originals.
     bool isBooleanResult(const std::string& entity) noexcept;
     //! Fix list A4: the part keeps the saved hole Hole size resizes, of the kind a Ramp makes fixed.
@@ -1397,6 +1399,7 @@ namespace core3d {
         bool restoreDocumentReplacement(bool afterImportFailure = false) noexcept;
         Handle(AIS_Shape) _seatPreview;   // Seat preview: the part shown moved, and where it really is.
         gp_Trsf _seatPreviewRestore;
+        TDF_Label _seatPreviewLabel;      // its part, to put it back where the document has it (review 8b55ccb1 item 2)
 #ifdef DEBUG
         bool _debugFailNextDocumentAdoption = false;
         bool _debugFailNextDocumentPreparation = false;

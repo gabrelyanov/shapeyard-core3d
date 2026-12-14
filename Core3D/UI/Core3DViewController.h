@@ -1190,6 +1190,9 @@ __attribute__((objc_subclassing_restricted))
 //! DEBUG checks: the route the last Hole size took on the main thread: "ring" (a smaller through hole filled by its
 //! ring), "close-and-drill", "widen" or "refused". Empty in Release builds.
 + (NSString *)debugLastHoleResizeRoute NS_SWIFT_NAME(debugLastHoleResizeRoute());
+//! DEBUG checks: where a part is drawn now ([x, y, z] of its drawing's placement, scene units); a Seat preview moves
+//! only this, the document keeps the part's place. nil when the part is not drawn.
+- (nullable NSArray<NSNumber *> *)debugDrawnPlaceOfEntity:(NSString *)entity NS_SWIFT_NAME(debugDrawnPlace(entity:));
 //! UI-test fixture: asset data for one retained box with one adopted E3 image
 //! resource and one committed face-image binding in the requested unit
 //! system. nil on any failure; never mutates an open document.

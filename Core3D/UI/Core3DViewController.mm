@@ -5538,6 +5538,16 @@ core3d_visibleRawR2RoundFailureObservation {
 
 #if DEBUG
 
+- (nullable NSArray<NSNumber *> *)debugDrawnPlaceOfEntity:(NSString *)entity {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return nil;
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    gp_XYZ place;
+    if (!viewer || !viewer->drawnPlace(entity.UTF8String ?: "", place)) return nil;
+    return @[@(place.X()), @(place.Y()), @(place.Z())];
+}
+
 + (NSString *)debugLastHoleResizeRoute {
     const std::string route = Core3DDebugLastHoleResizeRoute();
     return [NSString stringWithUTF8String:route.c_str()] ?: @"";

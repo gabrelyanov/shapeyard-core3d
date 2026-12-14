@@ -2768,7 +2768,10 @@ bool SeatFlatFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_T
     BRepAdaptor_Surface surface(face, Standard_False);
     if (surface.GetType() != GeomAbs_Plane) return true;
     flat = true;
-    gp_Dir normal = surface.Plane().Axis().Direction();
+    // The face's own side as holeAnchor takes it (D1U x D1V): a mirrored shape has left-handed plane frames, where
+    // the plane's axis points the other way (review 8b55ccb1 item 1: a Mirror copy was seated inside the base).
+    const gp_Ax3 frame = surface.Plane().Position();
+    gp_Dir normal = frame.XDirection().Crossed(frame.YDirection());
     if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
     GProp_GProps area; BRepGProp::SurfaceProperties(face, area);
     if (!(area.Mass() > 0)) return false;
@@ -2826,6 +2829,8 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
         }
         // The turn: the face's outward normal onto the opposite of the target's, the shortest way.
         const gp_Vec from(outward), to(targetOutward.Reversed());
+        // Parallel within 1e-12 on the dot product (a tilt under about 1.4e-6 rad) counts as no turn: the faces then
+        // stay that far from parallel, far below what a part can show (review 8b55ccb1 item 5).
         const bool turned = from.Dot(to) < 1.0 - 1e-12;
         gp_Trsf delta;
         if (turned) {
@@ -2857,6 +2862,7 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
         if (!apply) {
             _seatPreview = presentation;
             _seatPreviewRestore = presentation->LocalTransformation();
+            _seatPreviewLabel = label;
             myContext->SetLocation(presentation, TopLoc_Location(request.transform));
             myContext->UpdateCurrentViewer();
             refusal.clear();
@@ -2878,16 +2884,33 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
     } catch (...) { return false; }
 }
 
+bool Core3DViewer::drawnPlace(const std::string& entity, gp_XYZ& place) noexcept {
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull()) return false;
+    try {
+        Handle(AIS_Shape) presentation; TDF_Label label;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
+        place = presentation->LocalTransformation().TranslationPart();
+        return true;
+    } catch (...) { return false; }
+}
+
 bool Core3DViewer::clearSeatPreview() noexcept {
     if (![NSThread isMainThread]) return false;
     if (_seatPreview.IsNull()) return true;
+    const Handle(AIS_Shape) shown = _seatPreview;
+    _seatPreview.Nullify();
     try {
-        if (!myContext.IsNull()) {
-            myContext->SetLocation(_seatPreview, TopLoc_Location(_seatPreviewRestore));
+        // Put the part where the document has it now, not where it was when the preview began (an Undo or
+        // another edit may have moved it since). A part that is gone or no longer drawn is only forgotten.
+        if (!myContext.IsNull() && myContext->IsDisplayed(shown)) {
+            OcctObjectTransformState now;
+            const bool known = !myDoc.IsNull() && !_seatPreviewLabel.IsNull()
+                && myDoc->CaptureObjectTransformStateForLabel(_seatPreviewLabel, now);
+            myContext->SetLocation(shown, TopLoc_Location(known ? now.transform : _seatPreviewRestore));
             myContext->UpdateCurrentViewer();
         }
-    } catch (...) { return false; }
-    _seatPreview.Nullify();
+    } catch (...) { _seatPreviewLabel.Nullify(); return false; }
+    _seatPreviewLabel.Nullify();
     return true;
 }
 
@@ -6912,6 +6935,14 @@ NativeHistoryTransition Core3DViewer::performHistory(NativeHistoryDirection dire
         result.refreshSelection=true;result.requestRender=true;
         result.primaryInteractionCancelled=cancelled;return result;
     }
+    if (!_seatPreview.IsNull()) {
+        // As the raw preview above: Undo or Redo with a Seat preview shown only takes the preview away.
+        const bool cleared = clearSeatPreview();
+        result.outcome = cleared ? NativeHistoryOutcome::PreviewCancelled
+                                 : NativeHistoryOutcome::PreviewCancellationFailed;
+        result.refreshSelection = true; result.requestRender = true;
+        result.primaryInteractionCancelled = cleared; return result;
+    }
     // Preview notifications may synchronously replace the interactors. Keep the
     // executing owners alive and stop before touching a replacement's state.
     const auto objectInteractor = _objectInteractor;
@@ -7652,7 +7683,8 @@ void Core3DViewer::observeNativePlanningInteraction(bool historyPublication) noe
 }
 
 bool Core3DViewer::canBeginCommittedEdit() const noexcept {
-    return !_rawR2PreviewPresentation
+    // A Seat preview moves a part's drawing only; no other edit starts under it (seatPart clears it first).
+    return !_rawR2PreviewPresentation && _seatPreview.IsNull()
         && canBeginCommittedEditIgnoringRawR2Preview();
 }
 
