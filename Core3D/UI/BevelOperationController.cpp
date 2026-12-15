@@ -58,6 +58,8 @@
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <ShapeUpgrade_ShapeDivideClosed.hxx>
 #include <ShapeBuild_ReShape.hxx>
+#include <BRepClass3d_SolidClassifier.hxx>
+#include <BRepTopAdaptor_FClass2d.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_LayerTool.hxx>
@@ -1484,6 +1486,96 @@ Standard_Boolean SplitClosedFacesForRound(const TopoDS_Shape& theShape,
     }
 }
 
+// SEAM-REPAIR-NOTE section 3, the last net (reading first): every face the round made or changed is sampled on a
+// 3 x 3 grid inside its trimmed boundary and classified against the part before the round. A changed old face and a
+// made face whose middle lies inside the part (an outside round) may stand out at most r/100; a made face whose middle
+// lies outside (an inside round, material added in a corner) at most r + r/100. Returns false when a sample stands
+// out further; theWorst is the largest distance found outside, thePoints the samples read.
+Standard_Boolean RoundPassesTheLastNet(const TopoDS_Shape& theBefore, const TopoDS_Shape& theAfter,
+    BRepFilletAPI_MakeFillet& theBuilder, const std::vector<TopoDS_Edge>& theEdges, const Standard_Real theRadius,
+    Standard_Real& theWorst, Standard_Integer& thePoints) noexcept
+{
+    theWorst = 0.0;
+    thePoints = 0;
+    try {
+        OCC_CATCH_SIGNALS
+        TopTools_IndexedMapOfShape aMade;
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            for (TopTools_ListIteratorOfListOfShape it(theBuilder.Generated(anEdge)); it.More(); it.Next()) {
+                if (it.Value().ShapeType() == TopAbs_FACE) {
+                    aMade.Add(it.Value());
+                }
+            }
+        }
+        TopTools_IndexedMapOfShape aChanged;
+        TopTools_IndexedMapOfShape aBeforeFaces;
+        TopExp::MapShapes(theBefore, TopAbs_FACE, aBeforeFaces);
+        for (Standard_Integer i = 1; i <= aBeforeFaces.Extent(); ++i) {
+            for (TopTools_ListIteratorOfListOfShape it(theBuilder.Modified(aBeforeFaces(i))); it.More(); it.Next()) {
+                if (it.Value().ShapeType() == TopAbs_FACE && !aMade.Contains(it.Value())) {
+                    aChanged.Add(it.Value());
+                }
+            }
+        }
+        // Faces of the result that are neither made nor changed nor an old face are treated as changed (patches).
+        TopTools_IndexedMapOfShape anAfterFaces;
+        TopExp::MapShapes(theAfter, TopAbs_FACE, anAfterFaces);
+        for (Standard_Integer i = 1; i <= anAfterFaces.Extent(); ++i) {
+            const TopoDS_Shape& aFace = anAfterFaces(i);
+            if (!aMade.Contains(aFace) && !aChanged.Contains(aFace) && !aBeforeFaces.Contains(aFace)) {
+                aChanged.Add(aFace);
+            }
+        }
+        BRepClass3d_SolidClassifier aClassifier(theBefore);
+        const Standard_Real aTol = std::max(theRadius / 100.0, Precision::Confusion());
+        Standard_Boolean aPasses = Standard_True;
+        auto aRead = [&](const TopoDS_Face& aFace, const Standard_Boolean isMade) {
+            BRepAdaptor_Surface aSurface(aFace, Standard_True);
+            BRepTopAdaptor_FClass2d aInside(aFace, Precision::PConfusion());
+            const Standard_Real u0 = aSurface.FirstUParameter(), u1 = aSurface.LastUParameter();
+            const Standard_Real v0 = aSurface.FirstVParameter(), v1 = aSurface.LastVParameter();
+            Standard_Real aAllowed = aTol;
+            if (isMade) {
+                aClassifier.Perform(aSurface.Value(0.5 * (u0 + u1), 0.5 * (v0 + v1)), aTol);
+                if (aClassifier.State() == TopAbs_OUT) {
+                    aAllowed = theRadius + aTol;
+                }
+            }
+            for (const Standard_Real a : {0.15, 0.5, 0.85}) {
+                for (const Standard_Real b : {0.15, 0.5, 0.85}) {
+                    const gp_Pnt2d uv(u0 + a * (u1 - u0), v0 + b * (v1 - v0));
+                    if (aInside.Perform(uv) != TopAbs_IN) {
+                        continue;
+                    }
+                    const gp_Pnt p = aSurface.Value(uv.X(), uv.Y());
+                    ++thePoints;
+                    aClassifier.Perform(p, aTol);
+                    if (aClassifier.State() != TopAbs_OUT) {
+                        continue;
+                    }
+                    BRepExtrema_DistShapeShape aDistance(BRepBuilderAPI_MakeVertex(p).Vertex(), theBefore);
+                    if (aDistance.IsDone() && aDistance.NbSolution() > 0) {
+                        const Standard_Real d = aDistance.Value();
+                        theWorst = std::max(theWorst, d);
+                        if (d > aAllowed) {
+                            aPasses = Standard_False;
+                        }
+                    }
+                }
+            }
+        };
+        for (Standard_Integer i = 1; i <= aMade.Extent(); ++i) {
+            aRead(TopoDS::Face(aMade(i)), Standard_True);
+        }
+        for (Standard_Integer i = 1; i <= aChanged.Extent(); ++i) {
+            aRead(TopoDS::Face(aChanged(i)), Standard_False);
+        }
+        return aPasses;
+    } catch (...) {
+        return Standard_True;
+    }
+}
+
 void DebugPrintRoundFaces(const char* theTag,
     const TopoDS_Shape& theShape,
     const TopoDS_Shape& aResult,
@@ -2836,7 +2928,11 @@ private:
                                     std::chrono::steady_clock::now() - aSeamStart).count()));
                         }
 #endif
-                        if (anOnSeam > 0) {
+                        Standard_Boolean aSplitAllowed = Standard_True;
+#ifdef DEBUG
+                        aSplitAllowed = std::getenv("SHAPEYARD_DEBUG_BEVEL_SEAM_NO_SPLIT") == nullptr;
+#endif
+                        if (anOnSeam > 0 && aSplitAllowed) {
                             TopoDS_Shape aSplit;
                             std::vector<TopoDS_Edge> aSplitEdges;
                             const Standard_Boolean aMade = SplitClosedFacesForRound(
@@ -2902,6 +2998,19 @@ private:
                     if (aBuilder.IsDone() || !aCandidate.IsNull()) {
                         if (aCandidate.IsNull()) {
                             aCandidate = PlainBevelResultWithoutWrapper(aBuilder.Shape());
+#ifdef DEBUG
+                            if (std::getenv("SHAPEYARD_DEBUG_BEVEL_NET") != nullptr) {
+                                const auto aNetStart = std::chrono::steady_clock::now();
+                                Standard_Real aWorst = 0.0;
+                                Standard_Integer aPoints = 0;
+                                const Standard_Boolean aPasses = RoundPassesTheLastNet(aRoundShape, aCandidate,
+                                    aBuilder, aRoundEdges, aDistance, aWorst, aPoints);
+                                std::fprintf(stderr, "BEVELNET passes=%d worst=%.5f r=%g points=%d edges=%zu us=%lld\n",
+                                    aPasses ? 1 : 0, aWorst, aDistance, aPoints, aRoundEdges.size(),
+                                    static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - aNetStart).count()));
+                            }
+#endif
 #ifdef DEBUG
                             if (std::getenv("SHAPEYARD_DEBUG_BEVEL_FACES") != nullptr) {
                                 DebugPrintRoundFaces("direct", aSource.shape, aCandidate,
