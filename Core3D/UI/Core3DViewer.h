@@ -657,6 +657,8 @@ namespace core3d {
     // The last plain-bore append refused because a saved list of holes only takes holes along
     // the source's own direction: that object-local axis (0..2), -2 when along no axis, -1 otherwise.
     int lastProgramBoreNonparallelAxis=-1;
+    // With it: true when the refusing step is a hole saved earlier, not the hole being added.
+    bool lastProgramBoreNonparallelEarlierStep=false;
     std::shared_ptr<NativeSolidWork> prepareRetainedFilletEdit(const CylindricalCutProgramSnapshot&,
         const retained_boolean::ProgramEdit&,
         const ObjectFrameIdentity&,std::uint64_t,std::uint32_t,std::uint32_t) noexcept;

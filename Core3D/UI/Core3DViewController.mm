@@ -21769,7 +21769,9 @@ static bool Core3DPublishCommittedSpatialSweep(
             // A saved list of holes takes plain holes only along the part's own drawing direction.
             if(std::holds_alternative<core3d::retained_boolean::AppendBore>(edit)){
                 const int axis=GLController.viewer->lastProgramBoreNonparallelAxis;
-                if(axis==2)_lastCylindricalCutAdmissionReason=@"bore.NonparallelUp";
+                // Drawn from the top and an earlier hole goes sideways: no further hole fits, from any face.
+                if(axis==2&&GLController.viewer->lastProgramBoreNonparallelEarlierStep)_lastCylindricalCutAdmissionReason=@"bore.EarlierSideHole";
+                else if(axis==2)_lastCylindricalCutAdmissionReason=@"bore.NonparallelUp";
                 else if(axis!=-1)_lastCylindricalCutAdmissionReason=@"bore.Nonparallel";
             }
             CORE3D_CUT_NOTE("bridge.program.prepare");completion(Core3DProfileConstructionResultRejected);return nil;

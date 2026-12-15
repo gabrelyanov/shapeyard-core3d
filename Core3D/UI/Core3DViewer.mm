@@ -10585,10 +10585,10 @@ retained_fillet::Candidates Core3DViewer::retainedFilletCandidates(const Cylindr
 std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutProgramEdit(const CylindricalCutProgramSnapshot& original,
     const retained_boolean::ProgramEdit& edit,
     const ObjectFrameIdentity& identity,std::uint64_t presentation,std::uint32_t width,std::uint32_t height)noexcept {
+    lastProgramBoreNonparallelAxis=-1;lastProgramBoreNonparallelEarlierStep=false;
     RetainedValidationOperationScope validationOperation;
     if(!NSThread.isMainThread)CORE3D_CUT_REFUSE("program-prepare.thread", {});
     lastRetainedFilletAdmissionOutcome=retained_fillet::Outcome::Generic;
-    lastProgramBoreNonparallelAxis=-1;
     if(identity.entityIdentifier!=original.identity.entityIdentifier||identity.publicationSourceIdentifier!=original.identity.publicationSourceIdentifier
         ||identity.documentGeneration!=original.identity.documentGeneration||identity.modelRevision!=original.identity.modelRevision)CORE3D_CUT_REFUSE("program-prepare.context", {});
     try {
@@ -10644,12 +10644,29 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutProgramEdit(
         // This packet emits only v2 programs. A legacy one-bore radius keeps
         // its exact legacy API; nothing is silently downgraded or reissued.
         if(!program||!retained_boolean::Valid(*program))CORE3D_CUT_REFUSE("program-prepare.program-validation", {});
+        // The first saved hole that does not run along the part's drawing direction, for the HintLine only:
+        // that direction's object-local axis, and whether the hole was saved before (an append adds its hole last).
+        const auto noteNonparallelBore=[&]{
+            for(const auto& step:program->steps){
+                const auto clearance=saved_cut_bore_clearance::Inspect(
+                    saved_boolean_result::detail::GeometryView(*program,step.operand));
+                if(clearance.status!=saved_cut_bore_clearance::Status::Nonparallel)continue;
+                lastProgramBoreNonparallelAxis=clearance.requiredLocalAxis>=0?clearance.requiredLocalAxis:-2;
+                lastProgramBoreNonparallelEarlierStep=&step!=&program->steps.back();
+                return;
+            }
+        };
         // Derived disk budget and all pair/source clearances are admission
         // obligations, before a work item or ordinary history lease exists.
         if(retained_boolean::HasWedge(*program)){
             if(!saved_boolean_result::detail::AdmitSections(*program))CORE3D_CUT_REFUSE("program-clearance.convex-sections-or-host", {});
         }else if(retained_boolean::HasRing(*program)?!saved_boolean_result::detail::AdmitDisks(*program):
-            (program->steps.size()>=2&&!saved_boolean_result::detail::SeparateDisks(*program)))CORE3D_CUT_REFUSE("program-clearance.disk-budget-or-separation", {});
+            (program->steps.size()>=2&&!saved_boolean_result::detail::SeparateDisks(*program))){
+            // Wording only: holes that do not all run along the part's drawing direction are refused here
+            // before the clearance loop below; name the first such hole the same way that loop does.
+            if(!retained_boolean::HasRing(*program))noteNonparallelBore();
+            CORE3D_CUT_REFUSE("program-clearance.disk-budget-or-separation", {});
+        }
         // Pair separation alone says nothing about containment by the host.
         // Check every plain bore against the unchanged source at admission,
         // including an append to an already retained loft/circle program.
@@ -10661,8 +10678,7 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutProgramEdit(
                 if(clearance.status!=saved_cut_bore_clearance::Status::ClearRecipeDisk
                     &&!(singleTransverseFillet
                         &&clearance.status==saved_cut_bore_clearance::Status::ClearRecipeTransverse)){
-                    if(clearance.status==saved_cut_bore_clearance::Status::Nonparallel)
-                        lastProgramBoreNonparallelAxis=clearance.requiredLocalAxis>=0?clearance.requiredLocalAxis:-2;
+                    if(clearance.status==saved_cut_bore_clearance::Status::Nonparallel)noteNonparallelBore();
                     CORE3D_CUT_DETAIL("program-clearance.source-disk",clearance.status);return {};
                 }
             }
