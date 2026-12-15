@@ -2756,6 +2756,9 @@ private:
 // CTO 15 Dec 03:58: the same export with the weld and without it (the old pass left the
 // sliver out) must enclose the same volume; XCTest turns the weld off with this switch.
 std::atomic<bool> gDebugSliverWeldDisabled{false};
+// Pass 15 Dec 09:03 (review 943c4c97 follow-up 1): one check must still see the refusal
+// sentence; XCTest sets the export's under-floor time (seconds; below 0 = the real 10 s).
+std::atomic<double> gDebugUnderFloorExportSeconds{-1.0};
 #endif
 
 // Fable review f7375c7d follow-ups 1 and 5: what the pass did, for the DEBUG line.
@@ -3047,9 +3050,10 @@ void MeshPrivateExportSurfaces(
         std::max<Standard_Integer>(1, static_cast<Standard_Integer>(pieces.size())));
     std::int64_t meshedNodes = 0, meshedTriangles = 0;
     CollapsedExportTriangleCounts sliverCounts;
-    // Cone part 1: ONE 2 s budget for every under-floor try of this export,
-    // started at the first such try (CTO read 1 Dec 04:21 change B).
-    std::optional<std::chrono::steady_clock::time_point> underFloorDeadline;
+    // Cone part 1 time limit, as the pass of 15 Dec 09:03 set it: only the time
+    // of under-floor tries counts (not the ordinary meshing of other parts),
+    // per part and for the whole export.
+    std::chrono::steady_clock::duration underFloorExportSpent{};
     for (const MeshPiece& piece : pieces) {
         const TopoDS_Shape& meshingShape = piece.shape;
         const Standard_Real deflection = piece.deflection;
@@ -3074,17 +3078,26 @@ void MeshPrivateExportSurfaces(
         // 0.01 mm floor for a face that missed (a small cone's side face is
         // meshed at about twice the asked fineness). Such a retry re-meshes the
         // whole part finer, so it stops, with the meshing sentence naming
-        // Standard, when the part would pass 3 x its Standard triangles or
-        // the export has spent 2 s under the floor. Only a try that would
+        // Standard, when the part would pass both the fixed allowance below and
+        // 3 x its Standard triangles, or its under-floor tries have used up the
+        // part's or the export's time (only under-floor tries count). Only a try that would
         // repeat a floor-held target already tried goes under the floor; the
         // fifth (parametric) try keeps the old ladder's floor and, where its
         // test holds, runs instead of any under-floor try.
         constexpr double kUnderFloorMostStandardTimes = 3.0;
-        // CTO 14 Dec 23:05 (row 2, Rocket Fine refused): a small part's valid Fine mesh
-        // (4,116 triangles against a Standard 206) was refused by the 3x rule alone. A
-        // part may always reach 20,000 triangles (the per-mesh limit games such as Roblox take).
-        constexpr double kUnderFloorAlwaysAllowedTriangles = 20000.0;
+        // Row 2 (CTO 14 Dec 23:05; pass 15 Dec 09:03 item 4): a small part's valid Fine mesh
+        // (Rocket: 4,116 triangles against a Standard 206) was refused by the 3x rule alone.
+        // A part may always reach 30,000 triangles below the floor (Arcade: 27,906); FBX for
+        // games and the Roblox GLB still step down to keep each part within 20,000.
+        constexpr double kUnderFloorAlwaysAllowedTriangles = 30000.0;
+        // 2 s of under-floor tries per part, 10 s per export (Sword, Chest: many identical
+        // small parts used up one shared 2 s).
         constexpr auto kUnderFloorMostTime = std::chrono::seconds(2);
+        constexpr auto kUnderFloorExportMostTime = std::chrono::seconds(10);
+        std::chrono::steady_clock::duration underFloorPartSpent{};
+        // Counted only when the part passes the fixed allowance (its meshing
+        // cannot be stopped by Cancel or the time limit, so skip it when it is
+        // not needed).
         std::int64_t standardTriangles = -1;
         // Change A: the floor-held targets this part already tried (plain
         // mesher, attempts 0 to 3). A try goes under the floor only when its
@@ -3159,14 +3172,27 @@ void MeshPrivateExportSurfaces(
                 }
                 if (!cleared) break;
             } else if (attempt > 0) { BRepTools::Clean(meshingShape); }
+            std::optional<std::chrono::steady_clock::time_point> underFloorDeadline;
+            auto underFloorStarted = std::chrono::steady_clock::now();
+            const auto spendUnderFloor = [&] {
+                const auto now = std::chrono::steady_clock::now();
+                underFloorPartSpent += now - underFloorStarted;
+                underFloorExportSpent += now - underFloorStarted;
+                underFloorStarted = now;
+            };
             if (underFloor) {
-                if (!underFloorDeadline) {
-                    underFloorDeadline = std::chrono::steady_clock::now() + kUnderFloorMostTime;
+                using Clock = std::chrono::steady_clock;
+                auto exportLimit = std::chrono::duration_cast<Clock::duration>(kUnderFloorExportMostTime);
+#ifdef DEBUG
+                if (const double seconds = gDebugUnderFloorExportSeconds.load(std::memory_order_acquire); seconds >= 0) {
+                    exportLimit = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
                 }
-                if (std::chrono::steady_clock::now() >= *underFloorDeadline) { refuseUnderFloor(); }
-                if (standardTriangles < 0) {
-                    standardTriangles = StandardExportTriangles(compound, meshingShape, state);
-                }
+#endif
+                const auto left = std::min(
+                    std::chrono::duration_cast<Clock::duration>(kUnderFloorMostTime) - underFloorPartSpent,
+                    exportLimit - underFloorExportSpent);
+                if (left <= Clock::duration::zero()) { refuseUnderFloor(); }
+                underFloorDeadline = underFloorStarted + left;
             }
             // Cone part 2 (CTO 30 Nov 22:08): Viewport's one retry asks for half
             // the deflection, not the same again (a small cone's side face is
@@ -3201,6 +3227,7 @@ void MeshPrivateExportSurfaces(
             }
             ThrowIfCancelled(state);
             if (underFloor) {
+                spendUnderFloor();
                 if (deadlineProgress->TimeIsUp()) {
 #if DEBUG
                     NSLog(@"[NativeExportMeshDiagnostic] underFloor attempt=%d time is up", attempt);
@@ -3221,9 +3248,14 @@ void MeshPrivateExportSurfaces(
                     BRepTools::Triangulation(meshingShape, deflection),
                     std::chrono::duration<double>(*underFloorDeadline - std::chrono::steady_clock::now()).count());
 #endif
-                if (pieceTriangles > std::max(kUnderFloorMostStandardTimes * static_cast<double>(standardTriangles),
-                                              kUnderFloorAlwaysAllowedTriangles)) {
-                    refuseUnderFloor();
+                if (pieceTriangles > kUnderFloorAlwaysAllowedTriangles) {
+                    if (standardTriangles < 0) {
+                        standardTriangles = StandardExportTriangles(compound, meshingShape, state);
+                        spendUnderFloor();
+                    }
+                    if (pieceTriangles > kUnderFloorMostStandardTimes * static_cast<double>(standardTriangles)) {
+                        refuseUnderFloor();
+                    }
                 }
             }
             if (qualityPreset) {
@@ -3284,6 +3316,8 @@ void MeshPrivateExportSurfaces(
     NSLog(@"[NativeExportMeshDiagnostic] EXPORT-SLIVERS quality=%d collapsed=%d slivers=%d split=%d kept=%d",
         static_cast<int>(state->meshQuality), sliverCounts.collapsed, sliverCounts.slivers,
         sliverCounts.split, sliverCounts.kept);
+    NSLog(@"[NativeExportMeshDiagnostic] UNDER-FLOOR-TIME quality=%d seconds=%.3f",
+        static_cast<int>(state->meshQuality), std::chrono::duration<double>(underFloorExportSpent).count());
 #endif
     ThrowIfCancelled(state);
 
@@ -4844,6 +4878,10 @@ bool DebugMeshSavedGroupPrivateSurfaces(const TopoDS_Shape& shape) noexcept {
 
 + (void)debugSetSliverWeldDisabled:(BOOL)disabled {
     gDebugSliverWeldDisabled.store(disabled, std::memory_order_release);
+}
+
++ (void)debugSetUnderFloorExportSeconds:(double)seconds {
+    gDebugUnderFloorExportSeconds.store(seconds, std::memory_order_release);
 }
 
 + (NSDictionary<NSString *, id> *)debugSliverWeldOnFlatMesh:(NSArray<NSNumber *> *)points
