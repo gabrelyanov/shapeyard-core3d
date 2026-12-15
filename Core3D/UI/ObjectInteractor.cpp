@@ -3476,6 +3476,14 @@ Standard_Boolean DuplicateFaceFinishesMatch(
             // The edit controller moves a part with a saved cut only on its own (one change
             // per edit), so moving it together with other parts was thrown away on release.
             if (several && retained_solid::HasRecord(label)) { return 1; }
+            // A Move or turn of one holed part that is the only member of a saved group with an
+            // origin failed at the commit (the seal refused it) and the part snapped back with no
+            // reason (run editor-20261213-182011-24781, CTO 18:54 item 2). Refused here with reason
+            // reason 4 (PASS 13 Dec 21:05 item 6: its own sentence, "Ungroup it to move it") until that
+            // commit works.
+            if (isMove && !several && retained_solid::HasRecord(label) && inSavedGroupWithOrigin(label, true)) {
+                return 4;
+            }
             // The round Scale handle on one holed part: its size is stored only as "same place,
             // new scale", so a handle whose centre is off the part's origin could never be
             // stored (the part went back on release). Refused here, reason 3.
@@ -3514,6 +3522,15 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     ObjectInteractor::RoundScaleCentre ObjectInteractor::roundScaleCentreRoute(
         const Handle(AIS_InteractiveObject)& object, gp_Pnt& middle) const {
         if (_manipulator.IsNull() || object.IsNull()) { return RoundScaleCentre::Neither; }
+        // A part in a saved group that has its own origin: both routes were admitted and then failed at
+        // the commit (the seal compares the saved groups, "SEAL-CUT-PLACEMENT refused: groups"; the part
+        // snapped back with no reason; review 4421ac51 follow-up 4, run editor-20261213-175240-75287, and
+        // on the origin route review 816f9fda follow-up 2, run editor-20261214-005706-87988). Refused at
+        // touch-down instead (reason 3), as before option (c). Groups that cannot be read count as such
+        // a group.
+        const auto source = _manipulatorSourceLabels.find(object.get());
+        if (source == _manipulatorSourceLabels.end() || source->second.IsNull()) { return RoundScaleCentre::Neither; }
+        if (inSavedGroupWithOrigin(source->second, false)) { return RoundScaleCentre::Neither; }
         const gp_Pnt centre = _manipulator->Position().Location();
         const gp_XYZ origin = object->LocalTransformation().TranslationPart();
         if ((centre.XYZ() - origin).Modulus() <= 1e-7 * std::max(1.0, origin.Modulus())) {
@@ -3528,23 +3545,22 @@ Standard_Boolean DuplicateFaceFinishesMatch(
         middle = gp_Pnt((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5);
         const double reach = std::max({1.0, origin.Modulus(), middle.XYZ().Modulus()});
         if (centre.Distance(middle) > 1e-7 * reach) { return RoundScaleCentre::Neither; }
-        // A part in a saved group that has its own origin: the size about the middle was admitted
-        // and then failed at the commit (the part snapped back with no reason; review 4421ac51
-        // follow-up 4, run editor-20261213-175240-75287). Refused at touch-down instead (reason 3),
-        // as before option (c). Groups that cannot be read count as such a group.
-        const auto source = _manipulatorSourceLabels.find(object.get());
-        if (source == _manipulatorSourceLabels.end() || source->second.IsNull()) { return RoundScaleCentre::Neither; }
+        return RoundScaleCentre::Middle;
+    }
+
+    bool ObjectInteractor::inSavedGroupWithOrigin(const TDF_Label& label, bool onlyMember) const {
+        if (myDoc.IsNull() || label.IsNull()) { return true; }
         OcctSavedGroupState groups;
-        if (!myDoc->CaptureSavedGroups(groups)) { return RoundScaleCentre::Neither; }
-        const std::string entity = myDoc->EntityIdentifierForLabel(source->second);
+        if (!myDoc->CaptureSavedGroups(groups)) { return true; }
+        const std::string entity = myDoc->EntityIdentifierForLabel(label);
         for (const auto& group : groups.groups) {
-            if (!group.originPresent) { continue; }
+            if (!group.originPresent || (onlyMember && group.members.size() != 1)) { continue; }
             for (const auto& member : group.members) {
-                if (member.IsEqual(source->second) || (!entity.empty()
-                    && myDoc->EntityIdentifierForLabel(member) == entity)) { return RoundScaleCentre::Neither; }
+                if (member.IsEqual(label) || (!entity.empty()
+                    && myDoc->EntityIdentifierForLabel(member) == entity)) { return true; }
             }
         }
-        return RoundScaleCentre::Middle;
+        return false;
     }
 
     void ObjectInteractor::noteRoundScaleRoute() {
@@ -3952,7 +3968,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
     // The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by
     // "+", read by the app's UI-test telemetry (no "-" in it). Main thread only.
     static char sGestureDropTrace[320] = "";
-    // The reason (1, 2 or 3, see handleDragRefusal) the newest touch's handle was refused at
+    // The reason (1 to 4, see handleDragRefusal) the newest touch's handle was refused at
     // touch-down, 0 when none. The app takes it (and so clears it) at touch-down and at the
     // touch-up, so a later trace entry or a full trace buffer can never drop the sentence.
     // Main thread only.

@@ -227,6 +227,9 @@ namespace core3d {
         bool isRoundScaleOfOneHoledPart() const;
         enum class RoundScaleCentre { Origin, Middle, Neither };
         RoundScaleCentre roundScaleCentreRoute(const Handle(AIS_InteractiveObject)& object, gp_Pnt& middle) const;
+        // True when the part is a member of a saved group that has its own origin (with onlyMember,
+        // only a group of that one part counts), or when the groups cannot be read (fail closed).
+        bool inSavedGroupWithOrigin(const TDF_Label& label, bool onlyMember) const;
         void noteRoundScaleRoute();
         void finishInteraction();
         void cancelInteraction();

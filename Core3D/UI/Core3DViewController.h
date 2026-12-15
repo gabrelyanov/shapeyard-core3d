@@ -1187,6 +1187,9 @@ __attribute__((objc_subclassing_restricted))
 + (NSDictionary<NSString *, id> *_Nullable)
     debugAnalyticBooleanPlanarPCurves:(double)metersPerUnit
     NS_SWIFT_NAME(debugAnalyticBooleanPlanarPCurves(metersPerUnit:));
+//! DEBUG checks: the route the last Hole size took on the main thread: "ring" (a smaller through hole filled by its
+//! ring), "close-and-drill", "widen" or "refused". Empty in Release builds.
++ (NSString *)debugLastHoleResizeRoute NS_SWIFT_NAME(debugLastHoleResizeRoute());
 //! UI-test fixture: asset data for one retained box with one adopted E3 image
 //! resource and one committed face-image binding in the requested unit
 //! system. nil on any failure; never mutates an open document.
@@ -1960,6 +1963,8 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 - (void)debugSetForceSelectionOutlineFallback:(BOOL)force;
 //! The colour (r, g, b, 0...1) the engine highlight draws the first selected part in.
 - (NSArray<NSNumber *> *_Nullable)debugSelectedPartHighlightRGB;
+//! Section 10 item 6: how the picked edges are drawn now (see GLViewController); empty before set-up.
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState;
 //! Where the real hit test finds each Scale handle (X, Y, Z cube, uniform sphere) as
 //! fractions of the viewport [x0,y0,...,x3,y3], -1 when not found; nil without a gizmo.
 - (NSArray<NSNumber *> *_Nullable)debugScaleHandleViewportFractions;

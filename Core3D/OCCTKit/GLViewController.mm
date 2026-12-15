@@ -43,6 +43,11 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include <gp_Quaternion.hxx>
 #include <StdSelect_BRepOwner.hxx>
 #include <Prs3d_LineAspect.hxx>
+#include <AIS_InteractiveObject.hxx>
+#include <BRep_Builder.hxx>
+#include <StdPrs_WFShape.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopoDS_Compound.hxx>
 #include <Prs3d_ShadingAspect.hxx>
 #include <Graphic3d_ArrayOfTriangles.hxx>
 #include <Graphic3d_ArrayOfSegments.hxx>
@@ -191,6 +196,32 @@ static inline bool OutlineKeyedOnProjectionCounter() {
 // CTO 24 Nov 06:48 (hand-in proof 1): selected-outline rebuilds (scene snapshot + wash) counted for the checks.
 static NSUInteger gDebugSelectedOutlineRebuilds = 0;
 #endif
+// Design system section 10 item 6 (CTO 14 Dec 09:18): the picked edge holds while a tool is open and through a
+// refusal. A Bevel preview takes the part's place and clears the pick, and a refusal after a preview brings the
+// part back without it; this draws the remembered edges in the picked-edge style until the tool closes. It is no
+// shape (KOI_None), takes no touch and is never saved.
+class HeldPickedEdgeOverlay : public AIS_InteractiveObject
+{
+public:
+    explicit HeldPickedEdgeOverlay(const TopoDS_Shape& theEdges) : myEdges(theEdges) {}
+    Standard_Boolean AcceptDisplayMode(const Standard_Integer theMode) const override { return theMode == 0; }
+    Standard_Integer EdgeCount() const
+    {
+        Standard_Integer aCount = 0;
+        for (TopExp_Explorer anExp(myEdges, TopAbs_EDGE); anExp.More(); anExp.Next()) ++aCount;
+        return aCount;
+    }
+private:
+    void Compute(const Handle(PrsMgr_PresentationManager)&, const Handle(Prs3d_Presentation)& thePrs,
+                 const Standard_Integer theMode) override
+    {
+        if (theMode != 0 || myEdges.IsNull()) return;
+        StdPrs_WFShape::Add(thePrs, myEdges, myDrawer);
+    }
+    void ComputeSelection(const Handle(SelectMgr_Selection)&, const Standard_Integer) override {}
+    TopoDS_Shape myEdges;
+};
+
 Handle(Graphic3d_ShaderProgram) NativeBoundaryLineShader(bool screenContour = false)
 {
     Handle(Graphic3d_ShaderProgram) program = new Graphic3d_ShaderProgram();
@@ -1508,6 +1539,11 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     BOOL _selectedEdgeAppearanceDirty;
     Handle(Prs3d_Drawer) _ordinaryLocalSelectionStyle;
     Handle(Prs3d_Drawer) _selectedEdgeStyle;
+    // Section 10 item 6: the edges picked while no tool was open, and their overlay while a tool hides them.
+    std::vector<TopoDS_Shape> _heldPickedEdges;
+    // The document's (undos, redos) when they were picked: an Apply, Undo or Redo ends the hold.
+    std::pair<int, int> _heldPickedEdgesStep;
+    Handle(HeldPickedEdgeOverlay) _heldPickedEdgeOverlay;
     UIColor *_selectedSurfaceColor;
     CGFloat _selectedSurfaceWidthPoints;
     CGFloat _selectedSurfaceWidthPixels;
@@ -1996,6 +2032,29 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     _debugForceSelectionOutlineFallback = force;
     _selectedSurfaceAppearanceDirty = YES;
     if (_didSetupViewer) [self requestRender];
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState {
+    if (!NSThread.isMainThread || _viewer == nullptr) return @{};
+    const auto context = _viewer->AisContext();
+    if (context.IsNull()) return @{};
+    [self updateSelectedEdgeAppearance];
+    NSInteger picked = 0;
+    for (context->InitSelected(); context->MoreSelected(); context->NextSelected()) {
+        if (context->HasSelectedShape() && !context->SelectedShape().IsNull()
+            && context->SelectedShape().ShapeType() == TopAbs_EDGE) ++picked;
+    }
+    const bool edgeStyle = !_selectedEdgeStyle.IsNull()
+        && context->HighlightStyle(Prs3d_TypeOfHighlight_LocalSelected) == _selectedEdgeStyle;
+    const bool held = !_heldPickedEdgeOverlay.IsNull() && context->IsDisplayed(_heldPickedEdgeOverlay);
+    double heldWidth = 0;
+    if (held && !_heldPickedEdgeOverlay->Attributes()->WireAspect().IsNull()) {
+        heldWidth = _heldPickedEdgeOverlay->Attributes()->WireAspect()->Aspect()->Width();
+    }
+    return @{ @"pickedEdges": @(picked), @"edgeStyle": @(edgeStyle),
+              @"heldEdges": @(held ? _heldPickedEdgeOverlay->EdgeCount() : 0),
+              @"heldWidthPixels": @(heldWidth), @"edgeWidthPixels": @(_selectedEdgeWidthPixels),
+              @"scale": @([self drawableScale]) };
 }
 
 - (nullable NSArray<NSNumber *> *)debugSelectedPartHighlightRGB {
@@ -2510,6 +2569,64 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     }
 }
 
+/// Section 10 item 6. With no tool open: remembers the picked edges (in place, as drawn). With a tool open and
+/// no picked edge left on screen: draws the remembered ones in the picked-edge style until the tool closes.
+- (std::pair<int, int>)documentUndoStep {
+    const auto owner = _viewer->getDocument();
+    if (owner.IsNull() || owner->Document().IsNull()) return {-1, -1};
+    return {owner->Document()->GetAvailableUndos(), owner->Document()->GetAvailableRedos()};
+}
+
+- (void)holdPickedEdgesInContext:(const Handle(AIS_InteractiveContext)&)context edgeMode:(bool)edgeMode {
+    const bool toolOpen = _viewer->hasUnresolvedEdit() || !_viewer->canBeginCommittedEdit();
+    const std::pair<int, int> step = [self documentUndoStep];
+    std::vector<TopoDS_Shape> picked;
+    if (edgeMode) {
+        for (context->InitSelected(); context->MoreSelected(); context->NextSelected()) {
+            if (!context->HasSelectedShape()) continue;
+            const TopoDS_Shape shape = context->SelectedShape();
+            if (!shape.IsNull() && shape.ShapeType() == TopAbs_EDGE) picked.push_back(shape);
+        }
+    }
+    if (!edgeMode || !toolOpen) {
+        _heldPickedEdges = picked;
+        _heldPickedEdgesStep = step;
+        [self removeHeldPickedEdgeOverlayFromContext:context];
+        return;
+    }
+    // An Apply, Undo or Redo while the tool stays open changed the part: the held edges may no longer exist.
+    if (step != _heldPickedEdgesStep) _heldPickedEdges.clear();
+    if (!picked.empty() || _heldPickedEdges.empty() || _selectedEdgeStyle.IsNull()) {
+        // A pick changed while the tool waits for its edges (Bevel's first step) is the one to hold.
+        if (!picked.empty()) { _heldPickedEdges = picked; _heldPickedEdgesStep = step; }
+        [self removeHeldPickedEdgeOverlayFromContext:context];
+        return;
+    }
+    if (!_heldPickedEdgeOverlay.IsNull() && context->IsDisplayed(_heldPickedEdgeOverlay)) return;
+    TopoDS_Compound edges;
+    BRep_Builder builder;
+    builder.MakeCompound(edges);
+    for (const TopoDS_Shape& edge : _heldPickedEdges) builder.Add(edges, edge);
+    Handle(HeldPickedEdgeOverlay) overlay = new HeldPickedEdgeOverlay(edges);
+    const Handle(Prs3d_LineAspect) line = _selectedEdgeStyle->WireAspect();
+    if (!line.IsNull()) {
+        overlay->Attributes()->SetWireAspect(line);
+        overlay->Attributes()->SetLineAspect(line);
+        overlay->Attributes()->SetFreeBoundaryAspect(line);
+        overlay->Attributes()->SetUnFreeBoundaryAspect(line);
+    }
+    overlay->SetZLayer(Graphic3d_ZLayerId_Top);
+    overlay->SetAutoHilight(Standard_False);
+    context->Display(overlay, 0, -1, Standard_False);
+    _heldPickedEdgeOverlay = overlay;
+}
+
+- (void)removeHeldPickedEdgeOverlayFromContext:(const Handle(AIS_InteractiveContext)&)context {
+    if (_heldPickedEdgeOverlay.IsNull()) return;
+    if (context->IsDisplayed(_heldPickedEdgeOverlay)) context->Remove(_heldPickedEdgeOverlay, Standard_False);
+    _heldPickedEdgeOverlay.Nullify();
+}
+
 - (void)updateSelectedEdgeAppearance {
     // Operation previews own their presentation styles. Ordinary selection
     // styling neither enters their lifecycle nor changes selected AIS owners.
@@ -2518,6 +2635,7 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
     const auto context = _viewer->AisContext();
     if (!interactor || context.IsNull()) return;
     const bool edgeMode = interactor->getSelectionMode() == ShapeSelectionMode::Edge;
+    [self holdPickedEdgesInContext:context edgeMode:edgeMode];
     const auto current = context->HighlightStyle(Prs3d_TypeOfHighlight_LocalSelected);
     const CGFloat pixels = _selectedEdgeWidthPoints * [self drawableScale];
     // Unchanged frames do not enumerate presentation authority or regenerate
