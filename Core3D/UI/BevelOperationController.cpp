@@ -1302,6 +1302,55 @@ Standard_Boolean DebugMeshPointBox(const TopoDS_Shape& theMeshed, Standard_Real 
     return aAny;
 }
 
+// Debug only (CTO 07:15 15 Dec): for every round result, the growth per axis
+// of the exact box and of the mesh points (a mesh as fine as the display's:
+// 0.001 of the part's size, at least 0.005 mm, 0.2 rad), each with its time,
+// so a guard on the mesh points can be judged on every Bevel check.
+void DebugPrintMeshGuardReading(const TopoDS_Shape& theSource,
+    const TopoDS_Shape& theResult, const Standard_Real theRadius,
+    const std::size_t theEdgeCount) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theSource.IsNull() || theResult.IsNull()) {
+            return;
+        }
+        const auto anExactStart = std::chrono::steady_clock::now();
+        Bnd_Box aSourceBox;
+        Bnd_Box aResultBox;
+        BRepBndLib::AddOptimal(theSource, aSourceBox, Standard_False, Standard_False);
+        BRepBndLib::AddOptimal(theResult, aResultBox, Standard_False, Standard_False);
+        const long long anExactUs = static_cast<long long>(std::chrono::duration_cast<
+            std::chrono::microseconds>(std::chrono::steady_clock::now() - anExactStart).count());
+        if (aSourceBox.IsVoid() || aResultBox.IsVoid()) {
+            return;
+        }
+        Standard_Real s6[6];
+        Standard_Real r6[6];
+        aSourceBox.Get(s6[0], s6[1], s6[2], s6[3], s6[4], s6[5]);
+        aResultBox.Get(r6[0], r6[1], r6[2], r6[3], r6[4], r6[5]);
+        const auto aMeshStart = std::chrono::steady_clock::now();
+        const Standard_Real aSize = std::sqrt(aResultBox.SquareExtent());
+        const Standard_Real aDeflection = std::max(0.001 * aSize, 0.005);
+        const TopoDS_Shape aMeshed =
+            BRepBuilderAPI_Copy(theResult, Standard_True, Standard_False).Shape();
+        BRepMesh_IncrementalMesh aMesher(aMeshed, aDeflection, Standard_False, 0.2, Standard_False);
+        Standard_Real m6[6] = {0, 0, 0, 0, 0, 0};
+        const Standard_Boolean aHasPoints = DebugMeshPointBox(aMeshed, m6);
+        const long long aMeshUs = static_cast<long long>(std::chrono::duration_cast<
+            std::chrono::microseconds>(std::chrono::steady_clock::now() - aMeshStart).count());
+        std::fprintf(stderr,
+            "BEVELMESH r=%.6g edges=%zu allowance=%.6g exact=[%.6g %.6g %.6g %.6g %.6g %.6g] exactus=%lld "
+            "mesh=[%.6g %.6g %.6g %.6g %.6g %.6g] points=%d deflection=%.4g meshus=%lld\n",
+            theRadius, theEdgeCount, theRadius / 100.0,
+            s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2], r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5],
+            anExactUs,
+            s6[0] - m6[0], s6[1] - m6[1], s6[2] - m6[2], m6[3] - s6[3], m6[4] - s6[4], m6[5] - s6[5],
+            aHasPoints ? 1 : 0, aDeflection, aMeshUs);
+    } catch (...) {
+    }
+}
+
 void DebugPrintBoundsGrowth(const char* theTag, const TopoDS_Shape& theSource,
     const TopoDS_Shape& theResult) noexcept
 {
@@ -1363,17 +1412,25 @@ void DebugPrintRoundFaces(const char* theTag,
                 aBefore.Mass() - anAfter.Mass(),
                 s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2],
                 r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5]);
-            const TopoDS_Shape aMeshed = BRepBuilderAPI_Copy(aResult, Standard_True, Standard_False).Shape();
-            BRepMesh_IncrementalMesh aMesher(aMeshed, 0.002, Standard_False, 0.05, Standard_False);
+            // The mesh points only on request (SHAPEYARD_DEBUG_BEVEL_MESH): meshing
+            // the exact lid's free-form fillers is slow.
+            const Standard_Boolean aMeshAsked = std::getenv("SHAPEYARD_DEBUG_BEVEL_MESH") != nullptr;
+            const TopoDS_Shape aMeshed = aMeshAsked
+                ? BRepBuilderAPI_Copy(aResult, Standard_True, Standard_False).Shape() : TopoDS_Shape();
+            if (aMeshAsked) {
+                BRepMesh_IncrementalMesh aMesher(aMeshed, 0.02, Standard_False, 0.3, Standard_False);
+            }
             Standard_Real m6[6] = {0, 0, 0, 0, 0, 0};
-            if (DebugMeshPointBox(aMeshed, m6)) {
+            if (aMeshAsked && DebugMeshPointBox(aMeshed, m6)) {
                 std::fprintf(stderr,
                     "BEVELHAIRFACES %s mesh points growth low=[%.6g %.6g %.6g] high=[%.6g %.6g %.6g]\n",
                     theTag, s6[0] - m6[0], s6[1] - m6[1], s6[2] - m6[2],
                     m6[3] - s6[3], m6[4] - s6[4], m6[5] - s6[5]);
             }
             TopTools_IndexedMapOfShape aMeshedFaces;
-            TopExp::MapShapes(aMeshed, TopAbs_FACE, aMeshedFaces);
+            if (aMeshAsked) {
+                TopExp::MapShapes(aMeshed, TopAbs_FACE, aMeshedFaces);
+            }
             for (Standard_Integer i = 1; i <= aFaces.Extent(); ++i) {
                 const TopoDS_Face aFace = TopoDS::Face(aFaces(i));
                 Bnd_Box aBox;
@@ -1395,7 +1452,7 @@ void DebugPrintRoundFaces(const char* theTag,
                     }
                 }
                 Standard_Real fm[6] = {0, 0, 0, 0, 0, 0};
-                if (i <= aMeshedFaces.Extent()) {
+                if (aMeshAsked && i <= aMeshedFaces.Extent()) {
                     (void)DebugMeshPointBox(aMeshedFaces(i), fm);
                 }
                 std::fprintf(stderr,
@@ -2713,35 +2770,37 @@ private:
                                     aBuilder, aSource.edges);
                             }
 #endif
-                            // CTO 23:09 14 Dec: a direct round that stands out of
-                            // its part on any axis is a wrong part (the exact
-                            // lid); it gets the same "too large" answer as a
-                            // round the kernel refuses, naming no size.
 #ifdef DEBUG
+                            // CTO rule 15 Dec: the bounds guard of 23:09 14 Dec
+                            // (refuse a direct round that stands out of its part)
+                            // also refused a right part, the orange+grey Join at
+                            // 2.0, whose exact box is loose (0.053 mm) while its
+                            // points stay inside (0.0036 mm); it is out of the
+                            // hand-in. Debug runs can still read what it would
+                            // say, with its time, and the round-together build.
                             if (std::getenv("SHAPEYARD_DEBUG_BEVEL_BOUNDS") != nullptr) {
                                 TopoDS_Shape aTogether;
                                 const Standard_Boolean aMade = RoundTogetherWithEarlierRounds(
                                     aSource.shape, aSource.edges, aDistance, aTogether);
                                 DebugPrintBoundsGrowth("together", aSource.shape,
                                     aMade ? aTogether : TopoDS_Shape());
+                                const auto aGuardStart = std::chrono::steady_clock::now();
+                                const Standard_Boolean aStaysInside = RoundStaysInsideItsPart(
+                                    aSource.shape, aCandidate, aDistance);
+                                std::fprintf(stderr, "BEVELTIME bounds reading edges=%zu inside=%d us=%lld\n",
+                                    aSource.edges.size(), aStaysInside ? 1 : 0,
+                                    static_cast<long long>(std::chrono::duration_cast<
+                                        std::chrono::microseconds>(std::chrono::steady_clock::now()
+                                            - aGuardStart).count()));
                             }
-                            const auto aGuardStart = std::chrono::steady_clock::now();
 #endif
-                            const Standard_Boolean aStaysInside = RoundStaysInsideItsPart(
-                                aSource.shape, aCandidate, aDistance);
-#ifdef DEBUG
-                            std::fprintf(stderr, "BEVELTIME bounds guard edges=%zu inside=%d us=%lld\n",
-                                aSource.edges.size(), aStaysInside ? 1 : 0,
-                                static_cast<long long>(std::chrono::duration_cast<
-                                    std::chrono::microseconds>(std::chrono::steady_clock::now()
-                                        - aGuardStart).count()));
-#endif
-                            if (!aStaysInside) {
-                                aResult.failureKind =
-                                    BevelFailureKind::RadiusRefused;
-                                return aResult;
-                            }
                         }
+#ifdef DEBUG
+                        if (std::getenv("SHAPEYARD_DEBUG_BEVEL_MESH_ALL") != nullptr) {
+                            DebugPrintMeshGuardReading(aSource.shape, aCandidate,
+                                aDistance, aSource.edges.size());
+                        }
+#endif
                     } else {
                         // K11 (CTO 19 Nov 12:35): a round on one part also
                         // finds the largest size that builds, for the hint.
