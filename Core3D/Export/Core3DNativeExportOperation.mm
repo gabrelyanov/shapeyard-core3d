@@ -3080,6 +3080,9 @@ void MeshPrivateExportSurfaces(
         // fifth (parametric) try keeps the old ladder's floor and, where its
         // test holds, runs instead of any under-floor try.
         constexpr double kUnderFloorMostStandardTimes = 3.0;
+        // A part may always reach 30,000 triangles below the floor (a plain 6 to 9 mm
+        // sphere needs about 27,000 at Fine; the 3x rule alone refused it).
+        constexpr double kUnderFloorAlwaysAllowedTriangles = 30000.0;
         constexpr auto kUnderFloorMostTime = std::chrono::seconds(2);
         std::int64_t standardTriangles = -1;
         // Change A: the floor-held targets this part already tried (plain
@@ -3160,9 +3163,6 @@ void MeshPrivateExportSurfaces(
                     underFloorDeadline = std::chrono::steady_clock::now() + kUnderFloorMostTime;
                 }
                 if (std::chrono::steady_clock::now() >= *underFloorDeadline) { refuseUnderFloor(); }
-                if (standardTriangles < 0) {
-                    standardTriangles = StandardExportTriangles(compound, meshingShape, state);
-                }
             }
             // Cone part 2 (CTO 30 Nov 22:08): Viewport's one retry asks for half
             // the deflection, not the same again (a small cone's side face is
@@ -3217,8 +3217,13 @@ void MeshPrivateExportSurfaces(
                     BRepTools::Triangulation(meshingShape, deflection),
                     std::chrono::duration<double>(*underFloorDeadline - std::chrono::steady_clock::now()).count());
 #endif
-                if (pieceTriangles > kUnderFloorMostStandardTimes * static_cast<double>(standardTriangles)) {
-                    refuseUnderFloor();
+                if (static_cast<double>(pieceTriangles) > kUnderFloorAlwaysAllowedTriangles) {
+                    if (standardTriangles < 0) {
+                        standardTriangles = StandardExportTriangles(compound, meshingShape, state);
+                    }
+                    if (pieceTriangles > kUnderFloorMostStandardTimes * static_cast<double>(standardTriangles)) {
+                        refuseUnderFloor();
+                    }
                 }
             }
             if (qualityPreset) {
