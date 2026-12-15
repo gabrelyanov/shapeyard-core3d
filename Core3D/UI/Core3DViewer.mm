@@ -2771,8 +2771,46 @@ bool Core3DViewer::holeSnap(const std::string& entity, std::uint32_t faceIndex, 
         if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
         TopTools_IndexedMapOfShape faces; TopExp::MapShapes(XCAFDoc_ShapeTool::GetShape(label), TopAbs_FACE, faces);
         if (faceIndex >= std::uint32_t(faces.Extent())) return false;
-        (void)reach;
-        worldPoint = worldTapped;   // red first: no snap yet
+        worldPoint = worldTapped;
+        const TopoDS_Face face = TopoDS::Face(faces(int(faceIndex) + 1));
+        BRepAdaptor_Surface surface(face, Standard_True);
+        if (surface.GetType() != GeomAbs_Plane) return true;   // a curved wall has no middle lines
+        const TopoDS_Wire outer = BRepTools::OuterWire(face);
+        if (outer.IsNull()) return true;
+        const gp_Trsf toWorld = presentation->LocalTransformation();
+        const double scale = std::abs(toWorld.ScaleFactor());
+        if (!(scale > 0)) return false;
+        // The two side directions: along the longest straight side of the outer outline (a disc: the plane's own).
+        const gp_Pln plane = surface.Plane();
+        gp_Dir along = plane.XAxis().Direction();
+        double longest = 0;
+        for (TopExp_Explorer e(outer, TopAbs_EDGE); e.More(); e.Next()) {
+            const TopoDS_Edge& edge = TopoDS::Edge(e.Current());
+            if (BRep_Tool::Degenerated(edge)) continue;
+            BRepAdaptor_Curve curve(edge);
+            if (curve.GetType() != GeomAbs_Line) continue;
+            const double length = std::abs(curve.LastParameter() - curve.FirstParameter());
+            if (length > longest) { longest = length; along = curve.Line().Direction(); }
+        }
+        const gp_Dir normal = plane.Axis().Direction();
+        if (std::abs(along.Dot(normal)) > 1e-9) return true;
+        gp_Trsf toFace; toFace.SetTransformation(gp_Ax3(plane.Location(), normal, along));
+        // The middle of the OUTER outline: holes and rounded corners inside it do not move it.
+        Bnd_Box box; BRepBndLib::AddOptimal(outer.Moved(TopLoc_Location(toFace)), box, Standard_False, Standard_False);
+        if (box.IsVoid()) return true;
+        double x0, y0, z0, x1, y1, z1; box.Get(x0, y0, z0, x1, y1, z1);
+        const gp_Pnt tapped = worldTapped.Transformed(toWorld.Inverted()).Transformed(toFace);
+        const double local = reach / scale;
+        double x = tapped.X(), y = tapped.Y(); int snapped = 0;
+        if (std::abs(x - (x0 + x1) / 2) <= std::min(local, (x1 - x0) / 5)) { x = (x0 + x1) / 2; ++snapped; }
+        if (std::abs(y - (y0 + y1) / 2) <= std::min(local, (y1 - y0) / 5)) { y = (y0 + y1) / 2; ++snapped; }
+        if (snapped == 0) return true;
+        // On the face's plane, and only onto material.
+        const gp_Pnt onFace = gp_Pnt(x, y, 0).Transformed(toFace.Inverted());
+        BRepClass_FaceClassifier inside(face, onFace, Precision::Confusion());
+        if (inside.State() != TopAbs_IN) return true;
+        worldPoint = onFace.Transformed(toWorld);
+        kind = snapped;
         return true;
     } catch (...) { return false; }
 }
