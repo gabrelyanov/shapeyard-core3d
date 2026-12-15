@@ -177,6 +177,9 @@ private:
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepAlgoAPI_Common.hxx>
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
 #include <TopExp.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_MapOfShape.hxx>
@@ -2808,9 +2811,11 @@ void SeatSpan(const TopoDS_Shape& placed, const gp_Dir& along, double& low, doub
 
 // Seat slice 2: the move (delta, applied on top of the part's place `local`) that lays the moving part's round axis on
 // the target's with the smallest turn, then slides the part along that axis from beyond the target to the first touch
-// and backs it off by `gap`. The slide steps by the two shapes' distance, so it can never pass through anything. If the
-// part would pass the target without touching (a peg through a through hole), its near end stops level with the
-// target's near end. False when a distance cannot be measured.
+// and backs it off by `gap`. The slide steps by the two shapes' distance, so it can never pass through anything. A touch
+// only from the side (a bore's wall on a shaft of the same diameter) does not stop it: when going on a hair further
+// still overlaps nothing, it scans on in small steps until the parts would overlap and halves its way back to the
+// first place they touch. If the part would pass the target without stopping (a peg through a through hole), its near
+// end stops level with the target's near end. False when a distance or an overlap cannot be measured.
 bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoDS_Shape& target,
     const gp_Ax1& axis, const gp_Ax1& targetAxis, double gap, bool& turned, gp_Trsf& delta) {
     delta = gp_Trsf(); turned = false;
@@ -2835,6 +2840,19 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
     const double size = std::max(mh - ml, th - tl);
     const double side = (ml + mh) / 2 >= (tl + th) / 2 ? 1.0 : -1.0;   // the part comes from the side it is on
     const double tolerance = std::max(1e-9, size * 1e-9);
+    const auto passed = [&](double at) { return (side > 0 && mh + at < tl) || (side < 0 && ml + at > th); };
+    // 1 when the part placed at `at` overlaps the target by more than a sliver, 0 when not, -1 when it cannot be told.
+    double volumeTolerance = 0;
+    {
+        GProp_GProps own; BRepGProp::VolumeProperties(shape, own);
+        volumeTolerance = std::max(1e-12, std::abs(own.Mass()) * 1e-7);
+    }
+    const auto overlaps = [&](double at) -> int {
+        BRepAlgoAPI_Common common(shape.Located(TopLoc_Location(moved(at) * local)), target);
+        if (!common.IsDone()) return -1;
+        GProp_GProps shared; BRepGProp::VolumeProperties(common.Shape(), shared);
+        return std::abs(shared.Mass()) > volumeTolerance ? 1 : 0;
+    };
     double t = side > 0 ? th - ml + size * 1e-3 : tl - mh - size * 1e-3;   // wholly beyond the target
     bool touched = false;
     for (int step = 0; step < 2000; ++step) {
@@ -2843,7 +2861,34 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
         const double d = distance.Value();
         if (d <= tolerance) { touched = true; break; }
         t -= side * d;
-        if ((side > 0 && mh + t < tl) || (side < 0 && ml + t > th)) break;   // passed it without a touch
+        if (passed(t)) break;   // passed it without a touch
+    }
+    if (touched) {
+        // A touch from the side only: going on a little overlaps nothing, so scan on and find where overlap starts.
+        const double nudge = std::max(tolerance * 10, size * 1e-6);
+        int ahead = overlaps(t - side * nudge);
+        if (ahead < 0) return false;
+        if (ahead == 0) {
+            touched = false;
+            double free = t;
+            const double stride = size / 64;
+            for (int step = 0; step < 256; ++step) {
+                const double next = free - side * stride;
+                if (passed(next)) break;
+                const int o = overlaps(next);
+                if (o < 0) return false;
+                if (o == 0) { free = next; continue; }
+                double blocked = next;
+                for (int half = 0; half < 48 && std::abs(blocked - free) > tolerance; ++half) {
+                    const double middle = (free + blocked) / 2;
+                    const int m = overlaps(middle);
+                    if (m < 0) return false;
+                    (m == 0 ? free : blocked) = middle;
+                }
+                t = free; touched = true;
+                break;
+            }
+        }
     }
     if (!touched) t = side > 0 ? th - ml : tl - mh;
     t += side * gap;
