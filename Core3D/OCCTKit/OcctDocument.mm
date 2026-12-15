@@ -26083,18 +26083,19 @@ bool IsPaintBinding(const TDF_Label& root, const TDF_Label& label, bool allowLoc
 } // namespace
 
 Standard_Boolean OcctDocument::SaveFacePaletteMaterials(
-    const std::vector<OcctPBRMaterialUpdate>& updates) {
+    const std::vector<OcctPBRMaterialUpdate>& updates, PicturePreset picturePreset) {
     if (!SaveObjectPBRMaterials(updates)) return Standard_False;
     TDF_LabelMap checked, joined;
     for (const auto& update : updates) {
         const auto& label = update.label;
         const auto root = label.Father();
-        // Same colour alone is insufficient. Require the very same local,
-        // texture-free material link, including all scalar authoring fields.
         OcctScalarAppearanceState face, part;
-        if (!CaptureWholeObjectScalarAppearance(myOcafDoc, root, part) || !part.localPBR
-            || !CaptureWholeObjectScalarAppearance(myOcafDoc, label, face)
-            || !face.IsEqual(part) || !IsPaintBinding(root, label, true)) continue;
+        if (!CaptureWholeObjectScalarAppearance(myOcafDoc, root, part)) continue;
+        // The palette still requires the same local, texture-free material link.
+        // Only picture removal may also restore a part with no material link.
+        if (!part.localPBR && (!picturePreset || !part.materialLabel.IsNull())) continue;
+        if (!CaptureWholeObjectScalarAppearance(myOcafDoc, label, face) || !face.localPBR
+            || (part.localPBR && !face.IsEqual(part)) || !IsPaintBinding(root, label, true)) continue;
         if (checked.Add(root)) {
             core3d::composite_recipe::Record record;
             if (core3d::composite_recipe::HasRecord(root)
@@ -26103,9 +26104,19 @@ Standard_Boolean OcctDocument::SaveFacePaletteMaterials(
                 && OriginalsFeature(record.value->definition)) joined.Add(root);
         }
         if (!joined.Contains(root)) continue;
+        if (!part.localPBR) {
+            // An unpainted Join has no material row to compare. Rebuild the
+            // exact finish Add used and compare both PBR and Common fields,
+            // including opacity and culling, before dropping this override.
+            const auto preset = picturePreset(MaterialNameForLabel(root), ColorNameForLabel(root));
+            const auto expected = CreatePersistedPBRMaterial(preset, Handle(XCAFDoc_VisMaterial)());
+            const auto saved = XCAFDoc_VisMaterialTool::GetShapeMaterial(label);
+            if (!PBRMaterialsExactlyEqual(saved, expected)) continue;
+        }
         const auto visual = XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());
         if (visual.IsNull()) return Standard_False;
         visual->UnSetShapeMaterial(label);
+        if (!part.localPBR) RemoveUnreferencedOwnedMaterial(visual, face.materialLabel);
         label.ForgetAttribute(LocalPBRMaterialAttributeID());
         if (!IsPaintBinding(root, label, false)) return Standard_False;
         RetirePaintBinding(label);

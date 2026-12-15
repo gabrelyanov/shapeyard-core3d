@@ -7069,7 +7069,7 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         // Retire that redundant face binding just as the palette does so
         // the original parts of a Join can be edited again.
         const bool saved = authoredTexture.IsNull()
-            ? doc->SaveFacePaletteMaterials(updates)
+            ? doc->SaveFacePaletteMaterials(updates, Core3DLegacyPBRMaterial)
             : doc->SaveObjectPBRMaterials(updates);
         if (!saved || !transaction->CommitCommand()) {
             Core3DAbortCommandNoThrow(transaction);
