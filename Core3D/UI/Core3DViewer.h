@@ -585,6 +585,12 @@ namespace core3d {
     //! or not on the face) and the direction into the part, in world coordinates.
     bool holeAnchor(const std::string& entity, std::uint32_t faceIndex,
         gp_Pnt& worldPoint, gp_Dir& worldDirection) noexcept;
+    //! Hole place (CTO 15 Dec 15:12): where a hole tapped at `worldTapped` on face `faceIndex` of the part goes. Along each of
+    //! the face's two side directions the centre snaps to the middle of the face's OUTER outline when it is within `reach`
+    //! (world units; never more than a fifth of the outline's width on that axis) and the snapped point is on material.
+    //! kind: 0 no snap, 1 onto one middle line, 2 onto the middle of the face. Reads only; changes nothing.
+    bool holeSnap(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldTapped, double reach,
+        gp_Pnt& worldPoint, int& kind) noexcept;
     //! Seat (release 3): turn and move `entity` so its flat face `faceIndex` lies against the flat
     //! face `targetFaceIndex` of `targetEntity`, normals opposed, the face's centre on `worldPoint`
     //! (world, document units) lifted `gap` off the target face. Turns only as far as needed.

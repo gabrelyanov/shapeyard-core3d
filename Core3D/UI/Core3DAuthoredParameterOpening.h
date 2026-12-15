@@ -513,6 +513,11 @@ __attribute__((objc_subclassing_restricted))
 //! direction into the part, world coordinates: [px, py, pz, dx, dy, dz].
 - (nullable NSArray<NSNumber *> *)holeAnchorForEntity:(NSString *)entity
     faceIndex:(uint32_t)faceIndex NS_SWIFT_NAME(holeAnchor(entity:faceIndex:));
+//! Hole place: the centre a hole tapped at (x, y, z) on face `faceIndex` goes to, world coordinates, and how it snapped:
+//! [px, py, pz, kind], kind 0 no snap, 1 onto one middle line of the face, 2 onto its middle. `reach` in world units.
+- (nullable NSArray<NSNumber *> *)holeSnapPointForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
+    pointX:(double)x y:(double)y z:(double)z reach:(double)reach
+    NS_SWIFT_NAME(holeSnapPoint(entity:faceIndex:pointX:y:z:reach:));
 //! True when the part is a Join, Cut or Overlap result that keeps its originals.
 - (BOOL)isBooleanResultEntity:(NSString *)entity NS_SWIFT_NAME(isBooleanResult(entity:));
 //! Fix list A4: true while the part keeps the Hole tool's saved hole (one Hole size can resize and a Ramp

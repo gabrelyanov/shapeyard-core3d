@@ -1522,6 +1522,21 @@ static NSString *sLastBakedBooleanPreviewRefusal = @"";
     } catch (...) { return nil; }
 }
 
+- (nullable NSArray<NSNumber *> *)holeSnapPointForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
+    pointX:(double)x y:(double)y z:(double)z reach:(double)reach {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]
+        || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(reach) || reach < 0) return nil;
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        gp_Pnt point; int kind = 0;
+        if (!viewer || !viewer->holeSnap(entity.UTF8String ?: "", faceIndex, gp_Pnt(x, y, z), reach, point, kind))
+            return nil;
+        return @[@(point.X()), @(point.Y()), @(point.Z()), @(kind)];
+    } catch (...) { return nil; }
+}
+
 - (BOOL)showRampPreviewOnEntity:(NSString *)entity brepBytes:(NSData *)bytes {
     if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class] || entity.length == 0
         || ![bytes isKindOfClass:NSData.class] || bytes.length == 0)

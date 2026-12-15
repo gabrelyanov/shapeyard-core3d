@@ -2761,6 +2761,22 @@ bool Core3DViewer::holeAnchor(const std::string& entity, std::uint32_t faceIndex
     }catch(...){return false;}
 }
 
+bool Core3DViewer::holeSnap(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldTapped, double reach,
+    gp_Pnt& worldPoint, int& kind) noexcept {
+    kind = 0;
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull()) return false;
+    try {
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation; TDF_Label label;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
+        TopTools_IndexedMapOfShape faces; TopExp::MapShapes(XCAFDoc_ShapeTool::GetShape(label), TopAbs_FACE, faces);
+        if (faceIndex >= std::uint32_t(faces.Extent())) return false;
+        (void)reach;
+        worldPoint = worldTapped;   // red first: no snap yet
+        return true;
+    } catch (...) { return false; }
+}
+
 namespace {
 // A flat face of a part: its centre and outward normal in world coordinates. False when not flat.
 bool SeatFlatFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Trsf& toWorld,
