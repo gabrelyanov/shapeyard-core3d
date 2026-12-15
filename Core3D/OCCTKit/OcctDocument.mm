@@ -25548,7 +25548,23 @@ Standard_Boolean OcctDocument::SaveObjectPBRMaterialsImpl(
     // is already at its cap. Candidate handles above preserve each label's
     // alpha/cutoff/culling before those links are removed.
     for (const PreparedUpdate& update : preparedUpdates) {
-        aTool->UnSetShapeMaterial(update.label);
+        // Forgetting and recreating a face's picture link moves it past
+        // the local PBR marker, even after Undo. Detach the existing node
+        // from its definition instead. SetShapeMaterial reuses the node
+        // in place, and the old definition can still be reclaimed below.
+        const auto previous = !exact && !update.previousMaterialLabel.IsNull()
+            && XCAFDoc_ShapeTool::IsSubShape(update.label)
+            ? XCAFDoc_VisMaterialTool::GetMaterial(update.previousMaterialLabel)
+            : Handle(XCAFDoc_VisMaterial)();
+        if (!previous.IsNull() && !previous->PbrMaterial().BaseColorTexture.IsNull()) {
+            Handle(TDataStd_TreeNode) link;
+            if (!update.label.FindAttribute(XCAFDoc::VisMaterialRefGUID(), link)
+                || link.IsNull() || !link->HasFather() || link->HasFirst()
+                || !link->Father()->Label().IsEqual(update.previousMaterialLabel)
+                || !link->Remove()) return Standard_False;
+        } else {
+            aTool->UnSetShapeMaterial(update.label);
+        }
 #if DEBUG
         if(colourProbe)++colourProbe->detachedEndpoints;
 #endif
