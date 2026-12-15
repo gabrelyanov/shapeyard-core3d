@@ -2812,16 +2812,20 @@ bool SeatRoundFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_
     return true;
 }
 
-// Where along `along` a shape reaches, world: [low, high] of its corners' projections (a box, so a little wide).
+// Where along `along` a shape reaches, world: [low, high]. The shape is turned so `along` points up (a turn keeps every
+// point's distance along it) and its tight box is read, so a part that ends level with another (a peg through a through
+// hole) ends exactly level: the plain box is padded and its corners overreach on a tilted axis.
 void SeatSpan(const TopoDS_Shape& placed, const gp_Dir& along, double& low, double& high) {
-    Bnd_Box box; BRepBndLib::Add(placed, box);
-    double x0, y0, z0, x1, y1, z1; box.Get(x0, y0, z0, x1, y1, z1);
     low = std::numeric_limits<double>::infinity(); high = -low;
-    for (int i = 0; i < 8; ++i) {
-        const gp_XYZ corner((i & 1) ? x1 : x0, (i & 2) ? y1 : y0, (i & 4) ? z1 : z0);
-        const double t = corner.Dot(along.XYZ());
-        low = std::min(low, t); high = std::max(high, t);
+    gp_Trsf upright;
+    if (along.XYZ().Dot(gp::DZ().XYZ()) < 1.0 - 1e-12) {
+        gp_Quaternion rotation; rotation.SetRotation(gp_Vec(along), gp_Vec(gp::DZ()));
+        upright.SetRotation(rotation);
     }
+    Bnd_Box box; BRepBndLib::AddOptimal(placed.Moved(TopLoc_Location(upright)), box, Standard_False, Standard_False);
+    if (box.IsVoid()) return;
+    double x0, y0, z0, x1, y1, z1; box.Get(x0, y0, z0, x1, y1, z1);
+    low = z0; high = z1;
 }
 
 // Seat slice 2: the move (delta, applied on top of the part's place `local`) that lays the moving part's round axis on
