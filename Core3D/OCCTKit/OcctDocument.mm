@@ -12116,8 +12116,9 @@ void RetirePaintBinding(const TDF_Label& label) {
 }
 
 // In the side plane the shared edge runs from (0,0) to (width,0).
-// The back stays at depth, only the front can move. With straight edges
-// containment of the endpoints implies containment of the entire face.
+// The back stays at depth. Only the front can move. Because the rectangle
+// is convex, containing the endpoints of every straight edge is enough
+// to contain the entire face.
 bool InsidePaintedSide(const TopoDS_Face& face, const OcctDocument::ExtrusionPaint::Side& side,
                        double front) {
     const double tol = Precision::Confusion();
