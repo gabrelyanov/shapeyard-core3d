@@ -48,6 +48,7 @@
 #include <NCollection_Map.hxx>
 #include <OSD_Path.hxx>
 #include <Poly_Triangulation.hxx>
+#include <gp_Pln.hxx>
 #include <Precision.hxx>
 #include <Prs3d_Drawer.hxx>
 #include <RWMesh_FaceIterator.hxx>
@@ -2749,7 +2750,14 @@ private:
 // (zero-area) triangle on the corner patch's degenerate edge. Remove such
 // triangles from each freshly meshed face of the private export document.
 // Nodes are kept, so edge polygons and node indices stay valid; a face whose
-// triangles would all be removed is left unchanged. Returns removed count.
+// triangles would all be removed is left unchanged. Returns every collapsed
+// triangle found (left out, split into a neighbour or kept); no caller uses it.
+#ifdef DEBUG
+// CTO 15 Dec 03:58: the same export with the weld and without it (the old pass left the
+// sliver out) must enclose the same volume; XCTest turns the weld off with this switch.
+std::atomic<bool> gDebugSliverWeldDisabled{false};
+#endif
+
 // Fable review f7375c7d follow-ups 1 and 5: what the pass did, for the DEBUG line.
 struct CollapsedExportTriangleCounts {
     Standard_Integer collapsed = 0;     // triangles found collapsed (left out, split or kept)
@@ -2812,6 +2820,9 @@ Standard_Integer RemoveCollapsedExportTriangles(
         // Follow-up 3: a sliver whose long edge lies on another sliver finds its neighbour only
         // after that one is split, so passes repeat until one splits nothing.
         std::vector<LineSliver> waiting = slivers;
+#ifdef DEBUG
+        if (gDebugSliverWeldDisabled.load(std::memory_order_acquire)) waiting.clear();
+#endif
         for (bool progress = true; progress && !waiting.empty();) {
           progress = false;
           std::vector<LineSliver> unsplit;
@@ -4824,6 +4835,40 @@ bool DebugMeshSavedGroupPrivateSurfaces(const TopoDS_Shape& shape) noexcept {
 
 + (void)debugE4EvictSharedCache {
     core3d::decal_layer::bake::publication::DebugEvictAll();
+}
+
++ (void)debugSetSliverWeldDisabled:(BOOL)disabled {
+    gDebugSliverWeldDisabled.store(disabled, std::memory_order_release);
+}
+
++ (NSDictionary<NSString *, id> *)debugSliverWeldOnFlatMesh:(NSArray<NSNumber *> *)points
+                                                   triangles:(NSArray<NSNumber *> *)triangles {
+    if (points.count % 3 != 0 || triangles.count % 3 != 0 || points.count == 0 || triangles.count == 0) return @{};
+    const Standard_Integer nodes = static_cast<Standard_Integer>(points.count / 3);
+    const Standard_Integer count = static_cast<Standard_Integer>(triangles.count / 3);
+    Handle(Poly_Triangulation) mesh = new Poly_Triangulation(nodes, count, false);
+    for (Standard_Integer i = 0; i < nodes; ++i) {
+        mesh->SetNode(i + 1, gp_Pnt(points[3 * i].doubleValue, points[3 * i + 1].doubleValue, points[3 * i + 2].doubleValue));
+    }
+    for (Standard_Integer i = 0; i < count; ++i) {
+        mesh->SetTriangle(i + 1, Poly_Triangle(triangles[3 * i].intValue, triangles[3 * i + 1].intValue,
+                                               triangles[3 * i + 2].intValue));
+    }
+    TopoDS_Face face = BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), -1000, 1000, -1000, 1000).Face();
+    BRep_Builder().UpdateFace(face, mesh);
+    auto state = std::make_shared<NativeExportState>();
+    CollapsedExportTriangleCounts counts;
+    RemoveCollapsedExportTriangles(face, state, &counts);
+    TopLoc_Location location;
+    const Handle(Poly_Triangulation) result = BRep_Tool::Triangulation(face, location);
+    NSMutableArray<NSNumber *> *written = [NSMutableArray array];
+    for (Standard_Integer i = 1; !result.IsNull() && i <= result->NbTriangles(); ++i) {
+        Standard_Integer a = 0, b = 0, c = 0;
+        result->Triangle(i).Get(a, b, c);
+        [written addObjectsFromArray:@[@(a), @(b), @(c)]];
+    }
+    return @{@"collapsed": @(counts.collapsed), @"slivers": @(counts.slivers), @"split": @(counts.split),
+             @"kept": @(counts.kept), @"triangles": written};
 }
 
 + (BOOL)debugBinarySTLFacetHasZeroArea:(NSArray<NSNumber *> *)corners {
