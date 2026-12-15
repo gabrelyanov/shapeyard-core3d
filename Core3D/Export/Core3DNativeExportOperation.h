@@ -206,6 +206,16 @@ NS_SWIFT_SENDABLE
 //! (three corners x, y, z), so XCTest can feed it a facet read from a file.
 + (BOOL)debugBinarySTLFacetHasZeroArea:(NSArray<NSNumber *> *)corners
     NS_SWIFT_NAME(debugBinarySTLFacetHasZeroArea(_:));
+//! Turns the export's sliver weld off (the old pass: a flat sliver in one line is left out),
+//! so XCTest can compare the same export with and without it.
++ (void)debugSetSliverWeldDisabled:(BOOL)disabled
+    NS_SWIFT_NAME(debugSetSliverWeldDisabled(_:));
+//! Runs the export's collapsed-triangle pass on a hand-made mesh in the z = 0 plane: points are
+//! x, y, z triples, triangles 1-based node triples. Returns collapsed, slivers, split, kept and
+//! the triangles written (1-based node triples).
++ (NSDictionary<NSString *, id> *)debugSliverWeldOnFlatMesh:(NSArray<NSNumber *> *)points
+                                                   triangles:(NSArray<NSNumber *> *)triangles
+    NS_SWIFT_NAME(debugSliverWeldOnFlatMesh(points:triangles:));
 //! Deterministic XCTest seam for proving that start/cancel never blocks the
 //! main run loop. Production builds do not expose or execute this barrier.
 + (void)debugSetWorkerPaused:(BOOL)paused
