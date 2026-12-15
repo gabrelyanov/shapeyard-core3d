@@ -3080,6 +3080,10 @@ void MeshPrivateExportSurfaces(
         // fifth (parametric) try keeps the old ladder's floor and, where its
         // test holds, runs instead of any under-floor try.
         constexpr double kUnderFloorMostStandardTimes = 3.0;
+        // CTO 14 Dec 23:05 (row 2, Rocket Fine refused): a small part's valid Fine mesh
+        // (4,116 triangles against a Standard 206) was refused by the 3x rule alone. A
+        // part may always reach 20,000 triangles (the per-mesh limit games such as Roblox take).
+        constexpr double kUnderFloorAlwaysAllowedTriangles = 20000.0;
         constexpr auto kUnderFloorMostTime = std::chrono::seconds(2);
         std::int64_t standardTriangles = -1;
         // Change A: the floor-held targets this part already tried (plain
@@ -3217,7 +3221,8 @@ void MeshPrivateExportSurfaces(
                     BRepTools::Triangulation(meshingShape, deflection),
                     std::chrono::duration<double>(*underFloorDeadline - std::chrono::steady_clock::now()).count());
 #endif
-                if (pieceTriangles > kUnderFloorMostStandardTimes * static_cast<double>(standardTriangles)) {
+                if (pieceTriangles > std::max(kUnderFloorMostStandardTimes * static_cast<double>(standardTriangles),
+                                              kUnderFloorAlwaysAllowedTriangles)) {
                     refuseUnderFloor();
                 }
             }
