@@ -2950,7 +2950,8 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
                     axis, round, radius, bore)
                 || !SeatRoundFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
                     targetPresentation->LocalTransformation(), targetAxis, targetRound, targetRadius, targetBore)) return false;
-            if (!round || !targetRound) { refusal = "not-flat"; return false; }
+            if (!round) { refusal = "not-flat"; return false; }
+            if (!targetRound) { refusal = "target-not-round"; return false; }
             // A peg into a bore (either way round) must not be wider than the bore.
             if (bore != targetBore) {
                 const double pegRadius = bore ? targetRadius : radius, boreRadius = bore ? radius : targetRadius;
@@ -3056,6 +3057,19 @@ bool Core3DViewer::seatFaceIsFlat(const std::string& entity, std::uint32_t faceI
         return SeatFlatFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
             face, centre, outward, flat);
     } catch (...) { flat = false; return false; }
+}
+
+bool Core3DViewer::seatFaceIsRound(const std::string& entity, std::uint32_t faceIndex, bool& round) noexcept {
+    round = false;
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull()) return false;
+    try {
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation; TDF_Label label;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
+        gp_Ax1 axis; double radius = 0; bool bore = false;
+        return SeatRoundFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
+            axis, round, radius, bore);
+    } catch (...) { round = false; return false; }
 }
 
 bool Core3DViewer::clearSeatPreview() noexcept {

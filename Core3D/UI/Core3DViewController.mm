@@ -5536,7 +5536,10 @@ core3d_visibleRawR2RoundFailureObservation {
     const auto viewer = gl ? gl.viewer : nullptr;
     bool flat = false;
     if (!viewer || !viewer->seatFaceIsFlat(entity.UTF8String ?: "", face, flat)) return -1;
-    return flat ? 1 : 0;
+    if (flat) return 1;
+    bool round = false;
+    if (!viewer->seatFaceIsRound(entity.UTF8String ?: "", face, round)) return -1;
+    return round ? 2 : 0;
 }
 
 - (BOOL)clearSeatPreview {

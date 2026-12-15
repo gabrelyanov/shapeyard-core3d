@@ -592,7 +592,8 @@ namespace core3d {
     //! Slice 2 (in progress): when both faces are round (cylinders) the axes are lined up instead, the part slides along
     //! the target's axis to the first touch and `gap` backs it off along the axis; `worldPoint` is not used then.
     //! `refusal`: not-selected (it must be the one selected part), not-flat (also: only one of the two faces is round),
-    //! target-not-flat, same-part, point-off-face, does-not-fit (a round peg wider than the bore it goes into), busy or
+    //! target-not-flat, target-not-round (a round face aimed at a face that is not round), same-part, point-off-face,
+    //! does-not-fit (a round peg wider than the bore it goes into), busy or
     //! invalid.
     bool seatPart(const std::string& entity, std::uint32_t faceIndex, const std::string& targetEntity,
         std::uint32_t targetFaceIndex, const gp_Pnt& worldPoint, double gap, bool apply,
@@ -603,6 +604,9 @@ namespace core3d {
     //! uses ("not-flat")? Reads only. False when the part or face is not found, off the main thread (flat false then),
     //! or the face is flat but has no area (flat true then; callers treat any false as "cannot tell").
     bool seatFaceIsFlat(const std::string& entity, std::uint32_t faceIndex, bool& flat) noexcept;
+    //! Slice 2: is face `faceIndex` of `entity` round (a cylinder, by the same test seatPart uses)? Reads only. False
+    //! when the part or face is not found or cannot be read.
+    bool seatFaceIsRound(const std::string& entity, std::uint32_t faceIndex, bool& round) noexcept;
     //! Where a part's drawing is placed now (its presentation's location; a preview moves only this).
     bool drawnPlace(const std::string& entity, gp_XYZ& place) noexcept;
     //! True when the part is a Join, Cut or Overlap result keeping its originals.
