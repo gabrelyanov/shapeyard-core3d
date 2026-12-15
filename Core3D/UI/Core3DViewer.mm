@@ -2894,6 +2894,19 @@ bool Core3DViewer::drawnPlace(const std::string& entity, gp_XYZ& place) noexcept
     } catch (...) { return false; }
 }
 
+bool Core3DViewer::seatFaceIsFlat(const std::string& entity, std::uint32_t faceIndex, bool& flat) noexcept {
+    flat = false;
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull()) return false;
+    try {
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation; TDF_Label label;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
+        TopoDS_Face face; gp_Pnt centre; gp_Dir outward;
+        return SeatFlatFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
+            face, centre, outward, flat);
+    } catch (...) { flat = false; return false; }
+}
+
 bool Core3DViewer::clearSeatPreview() noexcept {
     if (![NSThread isMainThread]) return false;
     if (_seatPreview.IsNull()) return true;

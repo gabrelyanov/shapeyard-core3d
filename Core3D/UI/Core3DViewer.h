@@ -596,6 +596,9 @@ namespace core3d {
         std::string& refusal) noexcept;
     //! Puts a Seat preview's part back where it was. True when nothing is shown any more.
     bool clearSeatPreview() noexcept;
+    //! Seat's first pick, before the second tap: is face `faceIndex` of `entity` flat, by the same test seatPart
+    //! uses ("not-flat")? Reads only. False (flat false) when the part or face is not found or off the main thread.
+    bool seatFaceIsFlat(const std::string& entity, std::uint32_t faceIndex, bool& flat) noexcept;
     //! Where a part's drawing is placed now (its presentation's location; a preview moves only this).
     bool drawnPlace(const std::string& entity, gp_XYZ& place) noexcept;
     //! True when the part is a Join, Cut or Overlap result keeping its originals.

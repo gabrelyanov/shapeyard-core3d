@@ -5529,6 +5529,16 @@ core3d_visibleRawR2RoundFailureObservation {
     } catch (...) { return NO; }
 }
 
+- (NSInteger)seatFaceFlatnessForEntity:(NSString *)entity face:(uint32_t)face {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return -1;
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    bool flat = false;
+    if (!viewer || !viewer->seatFaceIsFlat(entity.UTF8String ?: "", face, flat)) return -1;
+    return flat ? 1 : 0;
+}
+
 - (BOOL)clearSeatPreview {
     GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
         ? (GLViewController *)self.glController : nil;
