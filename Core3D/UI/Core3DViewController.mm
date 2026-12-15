@@ -22171,6 +22171,14 @@ static bool Core3DPublishCommittedSpatialSweep(
             }
             if(core3d::retained_boolean::RingEdit(edit)||core3d::retained_boolean::WedgeEdit(edit))
                 _lastCylindricalCutAdmissionReason=Core3DCutAdmissionReason(before.source.recipe,edit,before.source.effectiveMM);
+            // A saved list of holes takes plain holes only along the part's own drawing direction.
+            if(std::holds_alternative<core3d::retained_boolean::AppendBore>(edit)){
+                const int axis=GLController.viewer->lastProgramBoreNonparallelAxis;
+                // Drawn from the top and an earlier hole goes sideways: no further hole fits, from any face.
+                if(axis==2&&GLController.viewer->lastProgramBoreNonparallelEarlierStep)_lastCylindricalCutAdmissionReason=@"bore.EarlierSideHole";
+                else if(axis==2)_lastCylindricalCutAdmissionReason=@"bore.NonparallelUp";
+                else if(axis!=-1)_lastCylindricalCutAdmissionReason=@"bore.Nonparallel";
+            }
             CORE3D_CUT_NOTE("bridge.program.prepare");completion(Core3DProfileConstructionResultRejected);return nil;
         }
         __block BOOL delivered=NO;

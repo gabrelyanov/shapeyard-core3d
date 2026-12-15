@@ -19015,7 +19015,7 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
         core3d::g_bakeSavedCutRefusal =
             !captured ? "capture"
             : !(state.retained.value && !state.retained.label.IsNull()) ? "no-retained"
-            : !IsBakeableSavedCutRecipe(state.retained.value->envelope) ? "not-envelope"
+            : !IsBakeableSavedCutRecipe(state.retained.value->envelope) ? "not-bakeable-recipe"
             : !state.profile.label.IsNull() ? "profile"
             : !state.enclosure.label.IsNull() ? "enclosure"
             : !(state.sweep.label.IsNull() && state.loft.label.IsNull()) ? "sweep-loft"
