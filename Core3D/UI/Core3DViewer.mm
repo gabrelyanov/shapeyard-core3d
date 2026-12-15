@@ -2812,6 +2812,38 @@ bool SeatRoundFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_
     return true;
 }
 
+// Seat slice 2, rims (DEFAULT TAKEN, FOR-CTO 15 Dec 12:50): Seat's taps are face taps, so a rim is tapped as the flat
+// face it closes: a flat face whose outline is one circle (a peg's or a shaft's end). Its world axis is the circle's
+// (centre, square to the face) and it counts as a peg's end for the fit. rim false (true returned) for any other face.
+bool SeatRimFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Trsf& toWorld, gp_Ax1& axis, bool& rim,
+    double& radius) {
+    rim = false; radius = 0;
+    TopTools_IndexedMapOfShape faces; TopExp::MapShapes(shape, TopAbs_FACE, faces);
+    if (faceIndex >= std::uint32_t(faces.Extent())) return false;
+    const TopoDS_Face face = TopoDS::Face(faces(int(faceIndex) + 1));
+    if (BRepAdaptor_Surface(face, Standard_False).GetType() != GeomAbs_Plane) return true;
+    int wires = 0;
+    for (TopExp_Explorer w(face, TopAbs_WIRE); w.More(); w.Next()) ++wires;
+    if (wires != 1) return true;                       // a face with a hole in it is not one rim
+    TopTools_IndexedMapOfShape edges; TopExp::MapShapes(face, TopAbs_EDGE, edges);
+    gp_Circ circle; bool found = false;
+    for (int i = 1; i <= edges.Extent(); ++i) {
+        const TopoDS_Edge& edge = TopoDS::Edge(edges(i));
+        if (BRep_Tool::Degenerated(edge)) continue;
+        BRepAdaptor_Curve curve(edge);
+        if (curve.GetType() != GeomAbs_Circle) return true;
+        const gp_Circ c = curve.Circle();
+        if (found && (c.Location().Distance(circle.Location()) > 1e-7 * std::max(1.0, c.Radius())
+                      || std::abs(c.Radius() - circle.Radius()) > 1e-7 * std::max(1.0, c.Radius()))) return true;
+        circle = c; found = true;
+    }
+    if (!found) return true;
+    rim = true;
+    radius = circle.Radius() * std::abs(toWorld.ScaleFactor());
+    axis = circle.Axis().Transformed(toWorld);
+    return true;
+}
+
 // Where along `along` a shape reaches, world: [low, high]. The shape is turned so `along` points up (a turn keeps every
 // point's distance along it) and its tight box is read, so a part that ends level with another (a peg through a through
 // hole) ends exactly level: the plain box is padded and its corners overreach on a tilted axis.
@@ -2946,16 +2978,26 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
         if (!SeatFlatFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
                 face, centre, outward, flat)) return false;
         bool turned = false; gp_Trsf delta; bool roundSeat = false;
-        if (!flat) {
-            // Slice 2: a round face onto a round face lines the axes up and slides along them to the first touch.
-            gp_Ax1 axis, targetAxis; bool round = false, targetRound = false, bore = false, targetBore = false;
-            double radius = 0, targetRadius = 0;
-            if (!SeatRoundFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
-                    axis, round, radius, bore)
-                || !SeatRoundFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
-                    targetPresentation->LocalTransformation(), targetAxis, targetRound, targetRadius, targetBore)) return false;
-            if (!round) { refusal = "not-flat"; return false; }
-            if (!targetRound) { refusal = "target-not-round"; return false; }
+        // Slice 2: a round face onto a round face lines the axes up and slides along them to the first touch. A flat
+        // face closed by one circle (a rim) stands in for a round pick when the other pick is a round face.
+        gp_Ax1 axis, targetAxis; bool round = false, targetRound = false, bore = false, targetBore = false;
+        double radius = 0, targetRadius = 0;
+        if (!SeatRoundFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
+                axis, round, radius, bore)
+            || !SeatRoundFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
+                targetPresentation->LocalTransformation(), targetAxis, targetRound, targetRadius, targetBore)) return false;
+        if (!flat || targetRound) {
+            const bool movingCylinder = round, targetCylinder = targetRound;
+            if (!movingCylinder) {
+                if (!SeatRimFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
+                        axis, round, radius)) return false;
+                if (!round) { refusal = flat ? "target-not-flat" : "not-flat"; return false; }
+            }
+            if (!targetCylinder) {
+                if (!SeatRimFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
+                        targetPresentation->LocalTransformation(), targetAxis, targetRound, targetRadius)) return false;
+                if (!targetRound) { refusal = "target-not-round"; return false; }
+            }
             // A peg into a bore (either way round) must not be wider than the bore.
             if (bore != targetBore) {
                 const double pegRadius = bore ? targetRadius : radius, boreRadius = bore ? radius : targetRadius;
