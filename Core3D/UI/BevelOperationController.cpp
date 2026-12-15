@@ -56,6 +56,8 @@
 #include <BRepTools_History.hxx>
 #include <BRepTools.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
+#include <ShapeUpgrade_ShapeDivideClosed.hxx>
+#include <ShapeBuild_ReShape.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_LayerTool.hxx>
@@ -1379,6 +1381,106 @@ void DebugPrintBoundsGrowth(const char* theTag, const TopoDS_Shape& theSource,
             s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2],
             r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5]);
     } catch (...) {
+    }
+}
+
+// SEAM-REPAIR-NOTE choice A (CTO 15:52 15 Dec), the trigger: a face closed in U (a cylinder, cone or revolved
+// side) where another edge of the same face lies on its seam line (its 2D curve sits at the seam's U along its whole
+// length). That is the A1 lid and the reach builds whose flat side ends exactly on the seam; a round there makes
+// the kernel cover the corner with patches (lid 0.15-0.199) or refuses (box cut / Join on the seam). Returns the
+// number of such faces.
+Standard_Integer FacesWithAnEdgeOnTheSeam(const TopoDS_Shape& theShape) noexcept
+{
+    Standard_Integer aCount = 0;
+    try {
+        OCC_CATCH_SIGNALS
+        TopTools_IndexedMapOfShape aFaces;
+        TopExp::MapShapes(theShape, TopAbs_FACE, aFaces);
+        for (Standard_Integer i = 1; i <= aFaces.Extent(); ++i) {
+            const TopoDS_Face& aFace = TopoDS::Face(aFaces(i));
+            BRepAdaptor_Surface anAdaptor(aFace, Standard_False);
+            if (!anAdaptor.IsUPeriodic()) {
+                continue;
+            }
+            const Standard_Real aPeriod = anAdaptor.UPeriod();
+            Standard_Boolean aHasSeam = Standard_False;
+            Standard_Real aSeamU = 0.0;
+            for (TopExp_Explorer e(aFace, TopAbs_EDGE); e.More() && !aHasSeam; e.Next()) {
+                const TopoDS_Edge& anEdge = TopoDS::Edge(e.Current());
+                if (!BRep_Tool::IsClosed(anEdge, aFace) || BRep_Tool::Degenerated(anEdge)) {
+                    continue;
+                }
+                Standard_Real f = 0.0, l = 0.0;
+                const Handle(Geom2d_Curve) aPC = BRep_Tool::CurveOnSurface(anEdge, aFace, f, l);
+                if (!aPC.IsNull()) {
+                    aSeamU = aPC->Value(0.5 * (f + l)).X();
+                    aHasSeam = Standard_True;
+                }
+            }
+            if (!aHasSeam) {
+                continue;
+            }
+            for (TopExp_Explorer e(aFace, TopAbs_EDGE); e.More(); e.Next()) {
+                const TopoDS_Edge& anEdge = TopoDS::Edge(e.Current());
+                if (BRep_Tool::IsClosed(anEdge, aFace) || BRep_Tool::Degenerated(anEdge)) {
+                    continue;
+                }
+                Standard_Real f = 0.0, l = 0.0;
+                const Handle(Geom2d_Curve) aPC = BRep_Tool::CurveOnSurface(anEdge, aFace, f, l);
+                if (aPC.IsNull()) {
+                    continue;
+                }
+                Standard_Boolean anOnSeam = Standard_True;
+                for (const Standard_Real t : {0.0, 0.25, 0.5, 0.75, 1.0}) {
+                    const Standard_Real u = aPC->Value(f + t * (l - f)).X();
+                    const Standard_Real d = std::remainder(u - aSeamU, aPeriod);
+                    if (std::abs(d) > 1.0e-6) {
+                        anOnSeam = Standard_False;
+                        break;
+                    }
+                }
+                if (anOnSeam) {
+                    ++aCount;
+                    break;
+                }
+            }
+        }
+    } catch (...) {
+    }
+    return aCount;
+}
+
+// Choice A, the repair: split every closed face of
+// the worker's private copy in two, so no seam meets the flat side, and give back the copy with the picked edges
+// mapped onto it. No merge afterwards (OCCT 7.8 can loop merging two patches of one round face; see
+// PeriodicFaceEdgeGuard.hxx), so the rounded part keeps one more face per split face.
+Standard_Boolean SplitClosedFacesForRound(const TopoDS_Shape& theShape,
+    const std::vector<TopoDS_Edge>& theEdges, TopoDS_Shape& theSplit,
+    std::vector<TopoDS_Edge>& theSplitEdges) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        ShapeUpgrade_ShapeDivideClosed aDivide(theShape);
+        aDivide.SetNbSplitPoints(1);
+        if (!aDivide.Perform()) {
+            return Standard_False;
+        }
+        theSplit = aDivide.Result();
+        const Handle(ShapeBuild_ReShape) aContext = aDivide.GetContext();
+        theSplitEdges.clear();
+        TopTools_MapOfShape aSeen;
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            const TopoDS_Shape anImage = aContext.IsNull() ? TopoDS_Shape(anEdge) : aContext->Value(anEdge);
+            for (TopExp_Explorer e(anImage, TopAbs_EDGE); e.More(); e.Next()) {
+                if (aSeen.Add(e.Current())) {
+                    theSplitEdges.push_back(TopoDS::Edge(e.Current()));
+                }
+            }
+        }
+        BRepCheck_Analyzer aCheck(theSplit);
+        return !theSplit.IsNull() && aCheck.IsValid() && !theSplitEdges.empty();
+    } catch (...) {
+        return Standard_False;
     }
 }
 
@@ -2713,8 +2815,44 @@ private:
                             std::chrono::steady_clock::now() - aBuildStart).count()));
 #endif
                 } else {
-                    BRepFilletAPI_MakeFillet aBuilder(aSource.shape);
-                    for (const TopoDS_Edge& anEdge : aSource.edges) {
+                    TopoDS_Shape aRoundShape = aSource.shape;
+                    std::vector<TopoDS_Edge> aRoundEdges = aSource.edges;
+                    // SEAM-REPAIR-NOTE choice A (CTO 15:52 15 Dec): a round face whose seam line carries another
+                    // edge (the A1 lid, a flat side ending on a cylinder's seam) is split in two on this worker's
+                    // copy before the round, so no seam meets that edge. Measured 15 Dec (iPad
+                    // boolean-20261215-164119-59876): the trigger fires only on the lid and seam-reach parts of the
+                    // 213 Bevel checks, in 9-25 us; the exact lid's 0.10 / 0.15 / 0.19 then round inside (0.04 /
+                    // 0.11 / 0.20 mm3 removed) instead of the patches. Other parts take the path they took before.
+                    {
+#ifdef DEBUG
+                        const auto aSeamStart = std::chrono::steady_clock::now();
+#endif
+                        const Standard_Integer anOnSeam = FacesWithAnEdgeOnTheSeam(aSource.shape);
+#ifdef DEBUG
+                        if (anOnSeam > 0 || std::getenv("SHAPEYARD_DEBUG_BEVEL_SEAM") != nullptr) {
+                            std::fprintf(stderr, "BEVELSEAM trigger faces=%d edges=%zu r=%g us=%lld\n",
+                                anOnSeam, aSource.edges.size(), aDistance,
+                                static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - aSeamStart).count()));
+                        }
+#endif
+                        if (anOnSeam > 0) {
+                            TopoDS_Shape aSplit;
+                            std::vector<TopoDS_Edge> aSplitEdges;
+                            const Standard_Boolean aMade = SplitClosedFacesForRound(
+                                aSource.shape, aSource.edges, aSplit, aSplitEdges);
+#ifdef DEBUG
+                            std::fprintf(stderr, "BEVELSEAM split made=%d edges %zu->%zu\n", aMade ? 1 : 0,
+                                aSource.edges.size(), aSplitEdges.size());
+#endif
+                            if (aMade) {
+                                aRoundShape = aSplit;
+                                aRoundEdges = aSplitEdges;
+                            }
+                        }
+                    }
+                    BRepFilletAPI_MakeFillet aBuilder(aRoundShape);
+                    for (const TopoDS_Edge& anEdge : aRoundEdges) {
                         aBuilder.Add(aDistance, anEdge);
                     }
 #ifdef DEBUG
