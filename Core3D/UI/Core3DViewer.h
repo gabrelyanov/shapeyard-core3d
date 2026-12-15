@@ -592,7 +592,8 @@ namespace core3d {
     //! Slice 2 (in progress): when both faces are round (cylinders) the axes are lined up instead, the part slides along
     //! the target's axis to the first touch and `gap` backs it off along the axis; `worldPoint` is not used then.
     //! `refusal`: not-selected (it must be the one selected part), not-flat (also: only one of the two faces is round),
-    //! target-not-flat, same-part, point-off-face, busy or invalid.
+    //! target-not-flat, same-part, point-off-face, does-not-fit (a round peg wider than the bore it goes into), busy or
+    //! invalid.
     bool seatPart(const std::string& entity, std::uint32_t faceIndex, const std::string& targetEntity,
         std::uint32_t targetFaceIndex, const gp_Pnt& worldPoint, double gap, bool apply,
         std::string& refusal) noexcept;

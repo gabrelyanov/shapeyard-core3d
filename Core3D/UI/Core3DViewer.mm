@@ -2784,16 +2784,31 @@ bool SeatFlatFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_T
     return true;
 }
 
-// Seat slice 2 (round into round): the world axis of a round (cylindrical) face. False when the face is not found;
+// Seat slice 2 (round into round): the world axis and radius of a round (cylindrical) face, and whether it is a bore
+// (its outside faces the axis: concave) or a peg's side (convex). False when the face is not found or cannot be read;
 // round false (and true returned) when the face is not a cylinder.
-bool SeatRoundFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Trsf& toWorld, gp_Ax1& axis, bool& round) {
-    round = false;
+bool SeatRoundFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Trsf& toWorld, gp_Ax1& axis, bool& round,
+    double& radius, bool& bore) {
+    round = false; bore = false; radius = 0;
     TopTools_IndexedMapOfShape faces; TopExp::MapShapes(shape, TopAbs_FACE, faces);
     if (faceIndex >= std::uint32_t(faces.Extent())) return false;
-    BRepAdaptor_Surface surface(TopoDS::Face(faces(int(faceIndex) + 1)), Standard_False);
+    const TopoDS_Face face = TopoDS::Face(faces(int(faceIndex) + 1));
+    BRepAdaptor_Surface surface(face, Standard_False);
     if (surface.GetType() != GeomAbs_Cylinder) return true;
     round = true;
-    axis = surface.Cylinder().Axis().Transformed(toWorld);
+    const gp_Cylinder cylinder = surface.Cylinder();
+    // The face's outside at the middle of its parameters, against the direction away from the axis.
+    const double u = (surface.FirstUParameter() + surface.LastUParameter()) / 2;
+    const double v = (surface.FirstVParameter() + surface.LastVParameter()) / 2;
+    gp_Pnt point; gp_Vec du, dv; surface.D1(u, v, point, du, dv);
+    gp_Vec outside = du.Crossed(dv);
+    if (outside.Magnitude() <= gp::Resolution()) return false;
+    if (face.Orientation() == TopAbs_REVERSED) outside.Reverse();
+    gp_Vec away(cylinder.Axis().Location(), point);
+    away -= gp_Vec(cylinder.Axis().Direction()) * away.Dot(gp_Vec(cylinder.Axis().Direction()));
+    bore = outside.Dot(away) < 0;
+    radius = cylinder.Radius() * std::abs(toWorld.ScaleFactor());
+    axis = cylinder.Axis().Transformed(toWorld);
     return true;
 }
 
@@ -2929,12 +2944,18 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
         bool turned = false; gp_Trsf delta; bool roundSeat = false;
         if (!flat) {
             // Slice 2: a round face onto a round face lines the axes up and slides along them to the first touch.
-            gp_Ax1 axis, targetAxis; bool round = false, targetRound = false;
+            gp_Ax1 axis, targetAxis; bool round = false, targetRound = false, bore = false, targetBore = false;
+            double radius = 0, targetRadius = 0;
             if (!SeatRoundFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
-                    axis, round)
+                    axis, round, radius, bore)
                 || !SeatRoundFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
-                    targetPresentation->LocalTransformation(), targetAxis, targetRound)) return false;
+                    targetPresentation->LocalTransformation(), targetAxis, targetRound, targetRadius, targetBore)) return false;
             if (!round || !targetRound) { refusal = "not-flat"; return false; }
+            // A peg into a bore (either way round) must not be wider than the bore.
+            if (bore != targetBore) {
+                const double pegRadius = bore ? targetRadius : radius, boreRadius = bore ? radius : targetRadius;
+                if (pegRadius > boreRadius * (1 + 1e-9) + 1e-9) { refusal = "does-not-fit"; return false; }
+            }
             if (!SeatRoundPlace(XCAFDoc_ShapeTool::GetShape(label), presentation->LocalTransformation(),
                     XCAFDoc_ShapeTool::GetShape(targetLabel).Located(TopLoc_Location(targetPresentation->LocalTransformation())),
                     axis, targetAxis, gap, turned, delta)) return false;
