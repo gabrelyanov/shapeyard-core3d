@@ -156,7 +156,9 @@ public:
     //! variable SHAPEYARD_BEVEL_MAX_EDGES (1...1024) to measure what a larger
     //! limit costs (CTO 22 Nov 18:47). A user's build always takes kMaxSelectedEdges.
     static Standard_Size MaxSelectedEdges() noexcept;
-    static constexpr Standard_Size kMaxSourceTopologyNodes = 2'048;
+    //! Pieces of one part, counted with repeats (a shared edge twice, its corners each time). 4,096 since
+    //! 14 Dec 2026: the joined hollow square bottle (240 faces, 3,546 counted, 1,264 distinct) opens Bevel.
+    static constexpr Standard_Size kMaxSourceTopologyNodes = 4'096;
     static constexpr Standard_Size kMaxCaptureTopologyNodes = 8'192;
     static constexpr Standard_Size kMaxStyledSubshapeLabels = 1'024;
     static constexpr Standard_Size kMaxResultTopologyNodes = 32'768;

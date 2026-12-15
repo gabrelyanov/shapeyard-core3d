@@ -24,6 +24,8 @@
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
 #include <BRep_Tool.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <Poly_Triangulation.hxx>
 #include <cstdlib>
 #include <TopTools_ListIteratorOfListOfShape.hxx>
 #include <gp_Pnt2d.hxx>
@@ -52,6 +54,7 @@
 #include <TopTools_ListOfShape.hxx>
 #include <TopTools_MapOfShape.hxx>
 #include <BRepTools_History.hxx>
+#include <BRepTools.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
@@ -1110,6 +1113,436 @@ TopoDS_Shape BevelledWithFlatSeamsRestored(
         return aCurrent;
     } catch (...) {
         return theBevelled;
+    }
+}
+
+//! Fix list A1, the lid (Fable diagnosis 30 Nov, N/OWNERS/base/
+//! FABLE-LID-DIAGNOSIS-20261130.md; first written as 877363fd, taken out in
+//! dcb7c2be until a general result check existed, CTO 30 Nov 22:08): a round
+//! whose landing line falls exactly on the smooth border where its support
+//! face runs on into the next face. On the 50 mm lid rounded 0.8 with a 0.6 mm
+//! inset, Bevel 0.2 on the two arcs of the inset wall lands exactly where the
+//! rim round meets the flat top (24.4 - 0.2 = 25 - 0.8). OCCT starts a round
+//! only where its first section lies strictly inside both faces
+//! (ChFi3d_Builder::StartSol); on a border the point is ON, never IN, so
+//! exactly that size is refused while a hair less starts. After such a refusal
+//! (fillet_failure::IsClearanceRefusal) the same edges are built once more a
+//! hair smaller: by 1/256 of the radius, at least 0.001 stored units and at
+//! most a fiftieth of the step the HintLine names (0.002 mm on a 0.1 mm step,
+//! so the size reads the same to two decimals). Called only after the builder
+//! has refused, so a round that builds today is never touched. The result is
+//! kept only when HairRoundIsPlausible says so; otherwise null and the old
+//! refusal stands.
+//!
+//! HairRoundIsPlausible, the general result check the CTO asked for (30 Nov
+//! 22:08 point 1). Every test must hold, else the retry is thrown away:
+//! (a) one valid solid (BRepCheck), counted with the caller's limits;
+//! (b) inside the old solid's bounds on every axis (allowance radius/100: a
+//!     round removes or fills along an edge, it never pushes a side out);
+//! (c) the volume goes down: the retry is only for rounds on outside edges;
+//!     a round on an inside edge adds material and is not retried;
+//! (d) what it removes is at most 2.5 x r^2 x the total length of the rounded
+//!     edges. Why 2.5: a round of radius r on an outside edge whose faces meet
+//!     at angle a removes (cot(a/2) - (pi - a)/2) x r^2 per unit length:
+//!     0.21 r^2 at 90 degrees, 1.24 r^2 at 45, 2.42 r^2 at 30. So the band
+//!     covers every edge down to 30 degrees, plus the corner patches, which
+//!     are smaller still. A whole-part round takes every edge of the part:
+//!     on the 50 mm lid that is about 239 mm, so the band there is about
+//!     23.7 mm3 (CTO 22:14 14 Dec; not 3.8, which counted the inset's two
+//!     arcs only). The seam lid's retry result is thrown away on the bounds
+//!     (b) before this is reached, so its volume was never measured here;
+//! (e) the same face count class: at least the old count minus the rounded
+//!     edges (a round may swallow the thin strip it lands on) and at most the
+//!     old count plus three per rounded edge (its round and two corner
+//!     patches).
+//! Test (b) of HairRoundIsPlausible, also the guard on the direct round
+//! build (CTO 23:09 14 Dec, pass 23:05 item 3): a round never pushes a side of
+//! its part out. True when the result lies inside the source's bounds on every
+//! axis, with an allowance of theRadius / 100 + Precision::Confusion(). On the
+//! exact rounded lid (the inset's flat side on the cylinder's seam) the kernel
+//! replaces the flat top and bottom with corner fillers that stand 0.0172 mm
+//! out at 0.19 and 0.0044 mm at 0.15 (BENCHMARK-FINDINGS 14 Dec 23:50); such a
+//! part is refused instead of kept.
+Standard_Boolean RoundStaysInsideItsPart(
+    const TopoDS_Shape& theSource,
+    const TopoDS_Shape& theResult,
+    const Standard_Real theRadius) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theSource.IsNull() || theResult.IsNull() || !(theRadius > 0.0)) {
+            return Standard_False;
+        }
+        Bnd_Box aSourceBounds;
+        Bnd_Box aResultBounds;
+        BRepBndLib::AddOptimal(theSource, aSourceBounds,
+            Standard_False, Standard_False);
+        BRepBndLib::AddOptimal(theResult, aResultBounds,
+            Standard_False, Standard_False);
+        if (aSourceBounds.IsVoid() || aResultBounds.IsVoid()) {
+            return Standard_False;
+        }
+        Standard_Real aS[6];
+        Standard_Real aR[6];
+        aSourceBounds.Get(aS[0], aS[1], aS[2], aS[3], aS[4], aS[5]);
+        aResultBounds.Get(aR[0], aR[1], aR[2], aR[3], aR[4], aR[5]);
+        const Standard_Real aGrowth = theRadius / 100.0 + Precision::Confusion();
+        for (int anAxis = 0; anAxis < 3; ++anAxis) {
+            if (aR[anAxis] < aS[anAxis] - aGrowth
+                || aR[anAxis + 3] > aS[anAxis + 3] + aGrowth) {
+#ifdef DEBUG
+                std::fprintf(stderr,
+                    "BEVELBOUNDS thrown away: axis %d grows %.6g / %.6g (allowance %.6g)\n",
+                    anAxis, aS[anAxis] - aR[anAxis],
+                    aR[anAxis + 3] - aS[anAxis + 3], aGrowth);
+#endif
+                return Standard_False;
+            }
+        }
+        return Standard_True;
+    } catch (...) {
+        return Standard_False;
+    }
+}
+
+Standard_Boolean HairRoundIsPlausible(
+    const TopoDS_Shape& theSource,
+    const TopoDS_Shape& theResult,
+    const std::vector<TopoDS_Edge>& theEdges,
+    const Standard_Real theRadius) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theSource.IsNull() || theResult.IsNull() || theEdges.empty()
+            || !(theRadius > 0.0) || theResult.IsSame(theSource)) {
+            return Standard_False;
+        }
+        if (!RoundStaysInsideItsPart(theSource, theResult, theRadius)) {
+#ifdef DEBUG
+            std::fprintf(stderr, "BEVELHAIR thrown away (b) bounds\n");
+#endif
+            return Standard_False;
+        }
+        GProp_GProps aSourceProps;
+        GProp_GProps aResultProps;
+        BRepGProp::VolumeProperties(theSource, aSourceProps);
+        BRepGProp::VolumeProperties(theResult, aResultProps);
+        const Standard_Real aRemoved = aSourceProps.Mass() - aResultProps.Mass();
+        Standard_Real aLength = 0.0;
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            GProp_GProps anEdgeProps;
+            BRepGProp::LinearProperties(anEdge, anEdgeProps);
+            aLength += anEdgeProps.Mass();
+        }
+        const Standard_Real aBand = 2.5 * theRadius * theRadius * aLength;
+        if (!std::isfinite(aRemoved) || !std::isfinite(aBand)
+            || !(aRemoved > 0.0) || aRemoved > aBand) {
+#ifdef DEBUG
+            std::fprintf(stderr,
+                "BEVELHAIR thrown away (c/d) volume: removed %.6g, band 0..%.6g (edges %.6g long)\n",
+                aRemoved, aBand, aLength);
+#endif
+            return Standard_False;
+        }
+        TopTools_IndexedMapOfShape aSourceFaces;
+        TopTools_IndexedMapOfShape aResultFaces;
+        TopExp::MapShapes(theSource, TopAbs_FACE, aSourceFaces);
+        TopExp::MapShapes(theResult, TopAbs_FACE, aResultFaces);
+        const Standard_Integer anEdgeCount =
+            static_cast<Standard_Integer>(theEdges.size());
+        if (aResultFaces.Extent() < aSourceFaces.Extent() - anEdgeCount
+            || aResultFaces.Extent()
+                > aSourceFaces.Extent() + 3 * anEdgeCount) {
+#ifdef DEBUG
+            std::fprintf(stderr,
+                "BEVELHAIR thrown away (e) faces: %d -> %d for %d edges\n",
+                aSourceFaces.Extent(), aResultFaces.Extent(), anEdgeCount);
+#endif
+            return Standard_False;
+        }
+#ifdef DEBUG
+        std::fprintf(stderr,
+            "BEVELHAIR kept: removed %.6g (band %.6g), faces %d -> %d\n",
+            aRemoved, aBand, aSourceFaces.Extent(), aResultFaces.Extent());
+#endif
+        return Standard_True;
+    } catch (...) {
+        return Standard_False;
+    }
+}
+
+#ifdef DEBUG
+//! CTO 22:14 14 Dec step 2 (proof of the exact-lid cause, no repair): every
+//! face of a round's result with its box, surface kind (GeomAbs_SurfaceType),
+//! UV range and the picked edge it was made from (-1 = an old face or a corner
+//! patch), plus BRepCheck and the volume removed. Debug builds only.
+// Debug only: the box of a face's (or a shape's) fine mesh points, which lie
+// on the surface, so it never reads larger than the shape really is. A bounds
+// growth that shows in the exact box but not here is a loose box, not a bump.
+Standard_Boolean DebugMeshPointBox(const TopoDS_Shape& theMeshed, Standard_Real theBox[6]) noexcept
+{
+    Standard_Boolean aAny = Standard_False;
+    for (TopExp_Explorer anExp(theMeshed, TopAbs_FACE); anExp.More(); anExp.Next()) {
+        TopLoc_Location aLocation;
+        const Handle(Poly_Triangulation) aMesh =
+            BRep_Tool::Triangulation(TopoDS::Face(anExp.Current()), aLocation);
+        if (aMesh.IsNull()) {
+            continue;
+        }
+        for (Standard_Integer i = 1; i <= aMesh->NbNodes(); ++i) {
+            const gp_Pnt aPoint = aMesh->Node(i).Transformed(aLocation.Transformation());
+            const Standard_Real c[3] = {aPoint.X(), aPoint.Y(), aPoint.Z()};
+            for (int a = 0; a < 3; ++a) {
+                if (!aAny || c[a] < theBox[a]) theBox[a] = c[a];
+                if (!aAny || c[a] > theBox[a + 3]) theBox[a + 3] = c[a];
+            }
+            aAny = Standard_True;
+        }
+    }
+    return aAny;
+}
+
+// Debug only (CTO 07:15 15 Dec): for every round result, the growth per axis
+// of the exact box and of the mesh points (a mesh as fine as the display's:
+// 0.001 of the part's size, at least 0.005 mm, 0.2 rad), each with its time,
+// so a guard on the mesh points can be judged on every Bevel check.
+void DebugPrintMeshGuardReading(const TopoDS_Shape& theSource,
+    const TopoDS_Shape& theResult, const Standard_Real theRadius,
+    const std::size_t theEdgeCount) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theSource.IsNull() || theResult.IsNull()) {
+            return;
+        }
+        const auto anExactStart = std::chrono::steady_clock::now();
+        Bnd_Box aSourceBox;
+        Bnd_Box aResultBox;
+        BRepBndLib::AddOptimal(theSource, aSourceBox, Standard_False, Standard_False);
+        BRepBndLib::AddOptimal(theResult, aResultBox, Standard_False, Standard_False);
+        const long long anExactUs = static_cast<long long>(std::chrono::duration_cast<
+            std::chrono::microseconds>(std::chrono::steady_clock::now() - anExactStart).count());
+        if (aSourceBox.IsVoid() || aResultBox.IsVoid()) {
+            return;
+        }
+        Standard_Real s6[6];
+        Standard_Real r6[6];
+        aSourceBox.Get(s6[0], s6[1], s6[2], s6[3], s6[4], s6[5]);
+        aResultBox.Get(r6[0], r6[1], r6[2], r6[3], r6[4], r6[5]);
+        const auto aMeshStart = std::chrono::steady_clock::now();
+        const Standard_Real aSize = std::sqrt(aResultBox.SquareExtent());
+        const Standard_Real aDeflection = std::max(0.001 * aSize, 0.005);
+        const TopoDS_Shape aMeshed =
+            BRepBuilderAPI_Copy(theResult, Standard_True, Standard_False).Shape();
+        BRepMesh_IncrementalMesh aMesher(aMeshed, aDeflection, Standard_False, 0.2, Standard_False);
+        Standard_Real m6[6] = {0, 0, 0, 0, 0, 0};
+        const Standard_Boolean aHasPoints = DebugMeshPointBox(aMeshed, m6);
+        const long long aMeshUs = static_cast<long long>(std::chrono::duration_cast<
+            std::chrono::microseconds>(std::chrono::steady_clock::now() - aMeshStart).count());
+        std::fprintf(stderr,
+            "BEVELMESH r=%.6g edges=%zu allowance=%.6g exact=[%.6g %.6g %.6g %.6g %.6g %.6g] exactus=%lld "
+            "mesh=[%.6g %.6g %.6g %.6g %.6g %.6g] points=%d deflection=%.4g meshus=%lld\n",
+            theRadius, theEdgeCount, theRadius / 100.0,
+            s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2], r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5],
+            anExactUs,
+            s6[0] - m6[0], s6[1] - m6[1], s6[2] - m6[2], m6[3] - s6[3], m6[4] - s6[4], m6[5] - s6[5],
+            aHasPoints ? 1 : 0, aDeflection, aMeshUs);
+    } catch (...) {
+    }
+}
+
+void DebugPrintBoundsGrowth(const char* theTag, const TopoDS_Shape& theSource,
+    const TopoDS_Shape& theResult) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theResult.IsNull()) {
+            std::fprintf(stderr, "BEVELTOGETHER %s does not build\n", theTag);
+            return;
+        }
+        Bnd_Box aSourceBox;
+        Bnd_Box aResultBox;
+        BRepBndLib::AddOptimal(theSource, aSourceBox, Standard_False, Standard_False);
+        BRepBndLib::AddOptimal(theResult, aResultBox, Standard_False, Standard_False);
+        Standard_Real s6[6] = {0, 0, 0, 0, 0, 0};
+        Standard_Real r6[6] = {0, 0, 0, 0, 0, 0};
+        if (!aSourceBox.IsVoid()) aSourceBox.Get(s6[0], s6[1], s6[2], s6[3], s6[4], s6[5]);
+        if (!aResultBox.IsVoid()) aResultBox.Get(r6[0], r6[1], r6[2], r6[3], r6[4], r6[5]);
+        GProp_GProps aBefore;
+        GProp_GProps anAfter;
+        BRepGProp::VolumeProperties(theSource, aBefore);
+        BRepGProp::VolumeProperties(theResult, anAfter);
+        BRepCheck_Analyzer aCheck(theResult, Standard_True);
+        std::fprintf(stderr,
+            "BEVELTOGETHER %s builds valid=%d removed=%.9g growth low=[%.6g %.6g %.6g] high=[%.6g %.6g %.6g]\n",
+            theTag, aCheck.IsValid() ? 1 : 0, aBefore.Mass() - anAfter.Mass(),
+            s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2],
+            r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5]);
+    } catch (...) {
+    }
+}
+
+void DebugPrintRoundFaces(const char* theTag,
+    const TopoDS_Shape& theShape,
+    const TopoDS_Shape& aResult,
+    BRepFilletAPI_MakeFillet& aRetry,
+    const std::vector<TopoDS_Edge>& theEdges) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (!aResult.IsNull()) {
+            TopTools_IndexedMapOfShape aFaces;
+            TopExp::MapShapes(aResult, TopAbs_FACE, aFaces);
+            GProp_GProps aBefore;
+            GProp_GProps anAfter;
+            BRepGProp::VolumeProperties(theShape, aBefore);
+            BRepGProp::VolumeProperties(aResult, anAfter);
+            BRepCheck_Analyzer aCheck(aResult, Standard_True);
+            Bnd_Box aSourceBox;
+            Bnd_Box aResultBox;
+            BRepBndLib::AddOptimal(theShape, aSourceBox, Standard_False, Standard_False);
+            BRepBndLib::AddOptimal(aResult, aResultBox, Standard_False, Standard_False);
+            Standard_Real s6[6] = {0, 0, 0, 0, 0, 0};
+            Standard_Real r6[6] = {0, 0, 0, 0, 0, 0};
+            if (!aSourceBox.IsVoid()) aSourceBox.Get(s6[0], s6[1], s6[2], s6[3], s6[4], s6[5]);
+            if (!aResultBox.IsVoid()) aResultBox.Get(r6[0], r6[1], r6[2], r6[3], r6[4], r6[5]);
+            std::fprintf(stderr,
+                "BEVELHAIRFACES %s result faces=%d valid=%d removed=%.9g growth low=[%.6g %.6g %.6g] high=[%.6g %.6g %.6g]\n",
+                theTag, aFaces.Extent(), aCheck.IsValid() ? 1 : 0,
+                aBefore.Mass() - anAfter.Mass(),
+                s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2],
+                r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5]);
+            // The mesh points only on request (SHAPEYARD_DEBUG_BEVEL_MESH): meshing
+            // the exact lid's free-form fillers is slow.
+            const Standard_Boolean aMeshAsked = std::getenv("SHAPEYARD_DEBUG_BEVEL_MESH") != nullptr;
+            const TopoDS_Shape aMeshed = aMeshAsked
+                ? BRepBuilderAPI_Copy(aResult, Standard_True, Standard_False).Shape() : TopoDS_Shape();
+            if (aMeshAsked) {
+                BRepMesh_IncrementalMesh aMesher(aMeshed, 0.02, Standard_False, 0.3, Standard_False);
+            }
+            Standard_Real m6[6] = {0, 0, 0, 0, 0, 0};
+            if (aMeshAsked && DebugMeshPointBox(aMeshed, m6)) {
+                std::fprintf(stderr,
+                    "BEVELHAIRFACES %s mesh points growth low=[%.6g %.6g %.6g] high=[%.6g %.6g %.6g]\n",
+                    theTag, s6[0] - m6[0], s6[1] - m6[1], s6[2] - m6[2],
+                    m6[3] - s6[3], m6[4] - s6[4], m6[5] - s6[5]);
+            }
+            TopTools_IndexedMapOfShape aMeshedFaces;
+            if (aMeshAsked) {
+                TopExp::MapShapes(aMeshed, TopAbs_FACE, aMeshedFaces);
+            }
+            for (Standard_Integer i = 1; i <= aFaces.Extent(); ++i) {
+                const TopoDS_Face aFace = TopoDS::Face(aFaces(i));
+                Bnd_Box aBox;
+                BRepBndLib::AddOptimal(aFace, aBox, Standard_False, Standard_False);
+                Standard_Real b[6] = {0, 0, 0, 0, 0, 0};
+                if (!aBox.IsVoid()) {
+                    aBox.Get(b[0], b[1], b[2], b[3], b[4], b[5]);
+                }
+                Standard_Real u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+                BRepTools::UVBounds(aFace, u0, u1, v0, v1);
+                int aFrom = -1;
+                for (std::size_t e = 0; e < theEdges.size() && aFrom < 0; ++e) {
+                    const TopTools_ListOfShape& aMade = aRetry.Generated(theEdges[e]);
+                    for (TopTools_ListIteratorOfListOfShape it(aMade); it.More(); it.Next()) {
+                        if (it.Value().IsSame(aFace)) {
+                            aFrom = static_cast<int>(e);
+                            break;
+                        }
+                    }
+                }
+                Standard_Real fm[6] = {0, 0, 0, 0, 0, 0};
+                if (aMeshAsked && i <= aMeshedFaces.Extent()) {
+                    (void)DebugMeshPointBox(aMeshedFaces(i), fm);
+                }
+                std::fprintf(stderr,
+                    "BEVELHAIRFACES %s face %d type=%d from=%d box=[%.6f %.6f %.6f | %.6f %.6f %.6f] mesh=[%.6f %.6f %.6f | %.6f %.6f %.6f] uv=[%.6f %.6f | %.6f %.6f]\n",
+                    theTag, i, static_cast<int>(BRepAdaptor_Surface(aFace).GetType()), aFrom,
+                    b[0], b[1], b[2], b[3], b[4], b[5], fm[0], fm[1], fm[2], fm[3], fm[4], fm[5],
+                    u0, u1, v0, v1);
+            }
+        }
+    } catch (...) {
+    }
+}
+#endif
+
+TopoDS_Shape RoundAHairInsideAnExactLanding(
+    const BRepFilletAPI_MakeFillet& theFailed,
+    const TopoDS_Shape& theShape,
+    const std::vector<TopoDS_Edge>& theEdges,
+    const Standard_Real theRadius,
+    const Standard_Real theNamedSizeStep,
+    const std::shared_ptr<std::atomic_bool>& theCancellation) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theShape.IsNull() || theEdges.empty() || theCancellation == nullptr
+            || theCancellation->load(std::memory_order_relaxed)
+            || !std::isfinite(theRadius)
+            || !fillet_failure::IsClearanceRefusal(theFailed)) {
+            return TopoDS_Shape();
+        }
+        constexpr Standard_Real kLeastHair = 1.0e-3;
+        Standard_Real aHair = std::max(theRadius / 256.0, kLeastHair);
+        if (std::isfinite(theNamedSizeStep)
+            && theNamedSizeStep > Precision::Confusion()) {
+            aHair = std::min(aHair,
+                std::max(kLeastHair, theNamedSizeStep / 50.0));
+        }
+        if (!(aHair < theRadius / 8.0)) {
+            return TopoDS_Shape();
+        }
+        const Standard_Real aRadius = theRadius - aHair;
+        if (fillet_reach::ReachesFarBorder(
+                theShape, theEdges, aRadius, Standard_False)) {
+            return TopoDS_Shape();
+        }
+        Handle(BevelCancellationIndicator) aProgress =
+            new BevelCancellationIndicator(theCancellation);
+        BRepFilletAPI_MakeFillet aRetry(theShape);
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            aRetry.Add(aRadius, anEdge);
+        }
+        aRetry.Build(aProgress->Start());
+#ifdef DEBUG
+        const Standard_Boolean aRetryDone = aRetry.IsDone();
+        const Standard_Integer aRetryFaulty =
+            aRetryDone ? 0 : aRetry.NbFaultyContours();
+        std::fprintf(stderr,
+            "BEVELHAIR round %.9g could not start, tried %.9g: done=%d contours=%d faulty=%d status=%d faultyVertices=%d\n",
+            theRadius, aRadius, aRetryDone ? 1 : 0,
+            static_cast<int>(aRetry.NbContours()),
+            static_cast<int>(aRetryFaulty),
+            aRetryFaulty > 0
+                ? static_cast<int>(
+                      aRetry.StripeStatus(aRetry.FaultyContour(1)))
+                : -1,
+            aRetryDone ? 0 : static_cast<int>(aRetry.NbFaultyVertices()));
+#endif
+        if (!aRetry.IsDone()
+            || theCancellation->load(std::memory_order_relaxed)) {
+            return TopoDS_Shape();
+        }
+        const TopoDS_Shape aResult =
+            PlainBevelResultWithoutWrapper(aRetry.Shape());
+#ifdef DEBUG
+        DebugPrintRoundFaces("retry", theShape, aResult, aRetry, theEdges);
+        // DEBUG only: a check may keep the retry's result whatever the result
+        // check says, to measure it as a part (never in a user's build).
+        if (!aResult.IsNull()
+            && std::getenv("SHAPEYARD_DEBUG_BEVEL_HAIR_KEEP_ANY") != nullptr) {
+            (void)HairRoundIsPlausible(theShape, aResult, theEdges, aRadius);
+            std::fprintf(stderr, "BEVELHAIR kept for measurement (DEBUG switch)\n");
+            return aResult;
+        }
+#endif
+        if (!HairRoundIsPlausible(theShape, aResult, theEdges, aRadius)) {
+            return TopoDS_Shape();
+        }
+        return aResult;
+    } catch (...) {
+        return TopoDS_Shape();
     }
 }
 
@@ -2302,7 +2735,73 @@ private:
                         && RoundTogetherWithEarlierRounds(aSource.shape,
                                aSource.edges, aDistance, aRoundedTogether)) {
                         aCandidate = aRoundedTogether;
-                    } else if (!aBuilder.IsDone()) {
+                    }
+                    // Fix list A1, the lid: a round refused only because it
+                    // could not start is tried once a hair smaller (see
+                    // RoundAHairInsideAnExactLanding); kept only when it is
+                    // one valid solid within the limits that passes
+                    // HairRoundIsPlausible. Anything else refuses as before.
+                    TopoDS_Shape aHairInside;
+                    if (!aBuilder.IsDone() && aCandidate.IsNull()
+                        && !wasCancelled()) {
+                        aHairInside = RoundAHairInsideAnExactLanding(
+                            aBuilder, aSource.shape, aSource.edges, aDistance,
+                            theRequest.namedSizeStep, theRequest.cancellation);
+                        Standard_Size aHairNodes = 0;
+                        Standard_Size aHairSolids = 0;
+                        if (!aHairInside.IsNull()
+                            && (!IsValidSolidResult(aHairInside,
+                                    theRequest.maximumResultTopologyNodes,
+                                    theRequest.maximumResultSolids,
+                                    aHairNodes, aHairSolids)
+                                || aHairSolids != 1)) {
+                            aHairInside.Nullify();
+                        }
+                        if (!aHairInside.IsNull()) {
+                            aCandidate = aHairInside;
+                        }
+                    }
+                    if (aBuilder.IsDone() || !aCandidate.IsNull()) {
+                        if (aCandidate.IsNull()) {
+                            aCandidate = PlainBevelResultWithoutWrapper(aBuilder.Shape());
+#ifdef DEBUG
+                            if (std::getenv("SHAPEYARD_DEBUG_BEVEL_FACES") != nullptr) {
+                                DebugPrintRoundFaces("direct", aSource.shape, aCandidate,
+                                    aBuilder, aSource.edges);
+                            }
+#endif
+#ifdef DEBUG
+                            // CTO rule 15 Dec: the bounds guard of 23:09 14 Dec
+                            // (refuse a direct round that stands out of its part)
+                            // also refused a right part, the orange+grey Join at
+                            // 2.0, whose exact box is loose (0.053 mm) while its
+                            // points stay inside (0.0036 mm); it is out of the
+                            // hand-in. Debug runs can still read what it would
+                            // say, with its time, and the round-together build.
+                            if (std::getenv("SHAPEYARD_DEBUG_BEVEL_BOUNDS") != nullptr) {
+                                TopoDS_Shape aTogether;
+                                const Standard_Boolean aMade = RoundTogetherWithEarlierRounds(
+                                    aSource.shape, aSource.edges, aDistance, aTogether);
+                                DebugPrintBoundsGrowth("together", aSource.shape,
+                                    aMade ? aTogether : TopoDS_Shape());
+                                const auto aGuardStart = std::chrono::steady_clock::now();
+                                const Standard_Boolean aStaysInside = RoundStaysInsideItsPart(
+                                    aSource.shape, aCandidate, aDistance);
+                                std::fprintf(stderr, "BEVELTIME bounds reading edges=%zu inside=%d us=%lld\n",
+                                    aSource.edges.size(), aStaysInside ? 1 : 0,
+                                    static_cast<long long>(std::chrono::duration_cast<
+                                        std::chrono::microseconds>(std::chrono::steady_clock::now()
+                                            - aGuardStart).count()));
+                            }
+#endif
+                        }
+#ifdef DEBUG
+                        if (std::getenv("SHAPEYARD_DEBUG_BEVEL_MESH_ALL") != nullptr) {
+                            DebugPrintMeshGuardReading(aSource.shape, aCandidate,
+                                aDistance, aSource.edges.size());
+                        }
+#endif
+                    } else {
                         // K11 (CTO 19 Nov 12:35): a round on one part also
                         // finds the largest size that builds, for the hint.
                         Standard_Real* aLargest =
@@ -2331,8 +2830,6 @@ private:
                                 aLargest, theRequest.namedSizeStep);
                         }
                         return aResult;
-                    } else {
-                        aCandidate = PlainBevelResultWithoutWrapper(aBuilder.Shape());
                     }
                 }
                 if (wasCancelled()) {
