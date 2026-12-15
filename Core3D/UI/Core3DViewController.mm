@@ -5214,6 +5214,8 @@ bool B1Placement(Core3DRetainedBooleanInputPlacementR2 *dto,core3d::composite_re
     (double)metersPerLocalUnit;
 @end
 
+std::string Core3DDebugLastHoleResizeRoute();   // OcctDocument.mm (Hole size route, DEBUG checks)
+
 @implementation Core3DViewController {
     __weak dispatch_cancelable_block_t _uiStateChangingBlock;
     UIStateChanging _sendingState;
@@ -5504,6 +5506,11 @@ core3d_visibleRawR2RoundFailureObservation {
 }
 
 #if DEBUG
++ (NSString *)debugLastHoleResizeRoute {
+    const std::string route = Core3DDebugLastHoleResizeRoute();
+    return [NSString stringWithUTF8String:route.c_str()] ?: @"";
+}
+
 + (NSDictionary<NSString *,NSNumber *> *)debugNativeDocumentSessionLifecycleProbe {
     if (!NSThread.isMainThread) return @{};
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
@@ -5768,6 +5775,11 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     // Neither is owned (Fable 0398542e follow-up 1): an owning copy in these blocks could make the background thread
     // let go of the last reference and tear the document down off the main thread when the editor closes mid-import.
     // The document's address is only compared, never used, and only while the same viewer is still alive.
+    // An address can repeat only if this viewer loaded a second project (Fable e26d7e47 follow-ups 1-2): the app never
+    // does that. Its editor reads one project per life (ModelEditorViewModel.swift `private let assetId`, set once in
+    // init; loadAsset() only from ModelEditorViewController.viewDidLoad) and calls neither setAssetData nor
+    // setAssetFileURL; opening another project always makes a new editor, so a new viewer, which the weak viewer
+    // compare above already tells apart.
     const std::weak_ptr<core3d::Core3DViewer> startViewer = GLController.viewer;
     const void* const startDocument = GLController.viewer->getDocument().get();
     __weak __typeof(self) weakSelf = self;
@@ -8711,6 +8723,11 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     return [GLController debugSelectedPartHighlightRGB];
 }
 
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState {
+    if (![NSThread isMainThread] || GLController == nil) { return @{}; }
+    return [GLController debugPickedEdgeDrawState];
+}
+
 - (NSInteger)debugPartsWithOwnHighlightStyle {
     if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return -1; }
     const Handle(AIS_InteractiveContext) context = GLController.viewer->AisContext();
@@ -10319,7 +10336,8 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     // the normal of each point of a result face must be the source normal moved by the transform,
     // and the point itself must sit where the transform puts it.
     int overrun = 0, checked = 0, wrong = 0, missing = 0, wrongPoints = 0, sourceKept = 1, done = 1;
-    int rowFacesMoved = -1, rowSharedMeshes = -1, zeroDone = 0, zeroKept = 0;
+    int rowFacesMoved = -1, rowSharedMeshes = -1, zeroDone = 0, zeroKept = 0, floatFarDone = 0, farStage = 0, farSourceDouble = -1, farResultDouble = -1;
+    std::string farError;
     try {
         const TopoDS_Shape ball = BRepPrimAPI_MakeSphere(10.0).Shape();
         const TopoDS_Shape ring = BRepPrimAPI_MakeTorus(12.0, 4.0).Shape();
@@ -10421,11 +10439,67 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
                 }
             }
         }
+        // Review 353bc312 follow-up 1: a GLB import keeps its points as floats. A ball whose float points sit
+        // near (1000, 0, 0), under a place that moves it by (-1000, 0, 0), scaled 0,9: the move must be done.
+        try {
+            farStage = 1;
+            const TopoDS_Shape far = BRepPrimAPI_MakeSphere(gp_Pnt(1000.1234, 0.4567, 0.789), 10.0).Shape();
+            BRepMesh_IncrementalMesh(far, 0.05, Standard_False, 0.2);
+            for (TopExp_Explorer faces(far, TopAbs_FACE); faces.More(); faces.Next()) {
+                farStage = 2;
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                if (mesh.IsNull()) { farStage = 20; continue; }
+                farStage = 3;
+                // A GLB-like mesh: points kept as floats (chosen before the points are allocated, as OCCT
+                // asks) and normals pointing out from the ball's centre.
+                Handle(Poly_Triangulation) floats = new Poly_Triangulation();
+                floats->SetDoublePrecision(Standard_False);
+                floats->ResizeNodes(mesh->NbNodes(), Standard_False);
+                floats->ResizeTriangles(mesh->NbTriangles(), Standard_False);
+                floats->AddNormals();
+                const gp_Pnt centre(1000.1234, 0.4567, 0.789); // off the float grid: points round
+                for (int node = 1; node <= mesh->NbNodes(); ++node) {
+                    const gp_Pnt point = mesh->Node(node);
+                    floats->SetNode(node, point);
+                    floats->SetNormal(node, gp_Dir(point.XYZ() - centre.XYZ()));
+                }
+                for (int triangle = 1; triangle <= mesh->NbTriangles(); ++triangle)
+                    floats->SetTriangle(triangle, mesh->Triangle(triangle));
+                farStage = 4;
+                BRep_Builder().UpdateFace(TopoDS::Face(faces.Current()), floats);
+            }
+            farStage = 5;
+            gp_Trsf back; back.SetTranslation(gp_Vec(-1000.1234, -0.4567, -0.789));
+            gp_Trsf shrink; shrink.SetScale(gp_Pnt(0, 0, 0), 0.9);
+            core3d::MeshSafeTransform farMoved(far.Moved(TopLoc_Location(back)), shrink);
+            farStage = farMoved.IsDone() ? 7 : 6;
+            floatFarDone = farMoved.IsDone() && farMoved.FacesMovedHere() > 0 ? 1 : 0;
+            // Which precision the points have before and after the move (1 = doubles): if the move gives
+            // doubles, float rounding never reaches the pairing proof.
+            {
+                TopExp_Explorer sourceFace(far, TopAbs_FACE);
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) sourceMesh =
+                    BRep_Tool::Triangulation(TopoDS::Face(sourceFace.Current()), location);
+                farSourceDouble = sourceMesh.IsNull() ? -1 : (sourceMesh->IsDoublePrecision() ? 1 : 0);
+                if (farMoved.IsDone()) {
+                    TopExp_Explorer resultFace(farMoved.Shape(), TopAbs_FACE);
+                    const Handle(Poly_Triangulation) resultMesh =
+                        BRep_Tool::Triangulation(TopoDS::Face(resultFace.Current()), location);
+                    farResultDouble = resultMesh.IsNull() ? -1 : (resultMesh->IsDoublePrecision() ? 1 : 0);
+                }
+            }
+        } catch (const Standard_Failure& failure) {
+            farError = failure.GetMessageString() ? failure.GetMessageString() : "";
+            farError = std::string(failure.DynamicType()->Name()) + ": " + farError;
+        }
+        if (!farError.empty()) NSLog(@"MESHSAFE-FAR stage=%d %s", farStage, farError.c_str());
     } catch (const Standard_Failure&) { done = 0; }
     return @{@"overrunFaces": @(overrun), @"checkedNormals": @(checked), @"wrongNormals": @(wrong),
              @"facesWithoutNormals": @(missing), @"wrongPoints": @(wrongPoints),
              @"rowFacesMoved": @(rowFacesMoved), @"rowSharedMeshes": @(rowSharedMeshes),
-             @"zeroNormalDone": @(zeroDone), @"zeroNormalKept": @(zeroKept),
+             @"zeroNormalDone": @(zeroDone), @"zeroNormalKept": @(zeroKept), @"floatFarDone": @(floatFarDone), @"farStage": @(farStage), @"farSourceDouble": @(farSourceDouble), @"farResultDouble": @(farResultDouble),
              @"sourceKept": @(sourceKept), @"done": @(done)};
 }
 + (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformTotals {

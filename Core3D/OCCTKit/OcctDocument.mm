@@ -13726,6 +13726,34 @@ Standard_Boolean OcctDocument::JoinFaceLooks(const TDF_Label& target,
     } catch (...) { looks.clear(); return Standard_False; }
 }
 
+// Boxes of faces from their exact geometry (never a drawing, which can lie inside a curved face), widened by
+// `tolerance`; an empty box when OCCT cannot bound a face, which then meets everything.
+static std::vector<Bnd_Box> ExactFaceBoxes(
+    const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& faces, const double tolerance) noexcept {
+    std::vector<Bnd_Box> boxes;
+    for (const auto& entry : faces) {
+        Bnd_Box box;
+        try { BRepBndLib::Add(entry.first, box, Standard_False); } catch (...) { box.SetWhole(); }
+        if (box.IsVoid()) box.SetWhole();
+        box.Enlarge(tolerance * 2);
+        boxes.push_back(box);
+    }
+    return boxes;
+}
+
+// True when `face`'s exact box meets one of `boxes` (or when it cannot be bounded).
+static bool FaceBoxMeetsAny(const TopoDS_Face& face, const std::vector<Bnd_Box>& boxes, const double tolerance) noexcept {
+    try {
+        Bnd_Box box;
+        BRepBndLib::Add(face, box, Standard_False);
+        if (box.IsVoid()) return true;
+        box.Enlarge(tolerance * 2);
+        for (const Bnd_Box& other : boxes)
+            if (!box.IsOut(other)) return true;
+        return false;
+    } catch (...) { return true; }
+}
+
 std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> OcctDocument::MatchFaceLooks(
     const TopoDS_Shape& result,
     const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& looks,
@@ -13735,13 +13763,21 @@ std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> OcctDocument::MatchF
         if (result.IsNull() || looks.empty()) return matched;
         Bnd_Box box; BRepBndLib::Add(result, box);
         const double tolerance = box.IsVoid() ? 1.0e-6 : 1.0e-5 * std::sqrt(box.SquareExtent());
+        // Row A (14 Dec): a face can only match a look whose face it meets, so a face whose box (from its exact
+        // geometry, never the drawing) is clear of every look's box is skipped before its inside point is sought.
+        // On a thousand-face part with a few painted faces this was most of the time Hole size took to commit.
+        const std::vector<Bnd_Box> lookBoxes = ExactFaceBoxes(looks, tolerance);
         for (TopExp_Explorer face(result, TopAbs_FACE); face.More(); face.Next()) {
+            if (!FaceBoxMeetsAny(TopoDS::Face(face.Current()), lookBoxes, tolerance)) continue;
             gp_Pnt point;
             const bool hasPoint = InteriorPointOfFace(TopoDS::Face(face.Current()), point);
             if (!hasPoint && !eitherWay) continue;
-            for (const auto& [coloured, material] : looks) {
+            for (std::size_t look = 0; look < looks.size(); ++look) {
+                const TopoDS_Face& coloured = looks[look].first;
+                const XCAFDoc_VisMaterialPBR& material = looks[look].second;
                 gp_Pnt lookPoint;
-                if (!(hasPoint && PointOnFace(point, coloured, tolerance))
+                // A point outside a look's box cannot lie on its face (the box is the face's exact one, widened).
+                if (!(hasPoint && !lookBoxes[look].IsOut(point) && PointOnFace(point, coloured, tolerance))
                     // The look side stays on the coarse grid: it runs once per result face.
                     && !(eitherWay && InteriorPointOfFace(coloured, lookPoint, false)
                          && PointOnFace(lookPoint, TopoDS::Face(face.Current()), tolerance))) continue;
@@ -15322,14 +15358,268 @@ static Standard_Boolean CloseHoleKeepingLines(
     } catch (...) { kept.Nullify(); redrew = false; return Standard_False; }
 }
 
+// Row A (CTO 13-14 Dec 2026): Hole size smaller on a part with about a thousand faces took 1.8 s, and across a Join
+// seam it was refused after 1.4 s: closing the old hole (Defeaturing) works on the whole part and gave back no face
+// there. A smaller THROUGH hole whose two mouths are flat and square to it is now made by filling the ring between the
+// two radii: a tube (new radius to old radius, the hole's length) is fused into the part, and only the faces at the two
+// mouths merge, every other line and corner of the part is kept. A straight line across a mouth (a Join seam, a colour
+// border, a Split line) is drawn again across the ring (N3's pairing), so each side merges into its own face. Anything
+// else (a slanted or round mouth, a blind hole, a line that does not pair) returns false and the caller closes and
+// drills as before. `redrawCrossed` false (a part with a picture): a crossed line is not drawn again, so the check
+// below fails and the caller's route decides, as before.
+static Standard_Boolean NarrowHoleByRing(
+    const TopoDS_Shape& source, const RoundHoleOfSolid& hole, const double radius, const double linear,
+    const bool redrawCrossed, TopoDS_Shape& output) noexcept {
+    output.Nullify();
+    try {
+        OCC_CATCH_SIGNALS
+        if (source.IsNull() || hole.walls.empty() || hole.depth > 0 || !(radius > linear)
+            || !(radius < hole.radius - linear) || !(hole.length > linear)) return Standard_False;
+        const gp_Lin axis(hole.entry, hole.into);
+        const double angular = 1.0e-7;
+        TopTools_IndexedMapOfShape wallFaces, removedEdges, removedVertices;
+        for (const TopoDS_Face& wall : hole.walls) {
+            wallFaces.Add(wall);
+            TopExp::MapShapes(wall, TopAbs_EDGE, removedEdges);
+            TopExp::MapShapes(wall, TopAbs_VERTEX, removedVertices);
+        }
+        // Both mouths flat and square to the hole: every rim edge is an arc of the hole's own circle at either end,
+        // and every kept face along it is a plane square to the axis. A line along the wall is the wall's own seam.
+        TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
+        TopExp::MapShapesAndAncestors(source, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+        for (Standard_Integer i = 1; i <= removedEdges.Extent(); ++i) {
+            const TopoDS_Edge edge = TopoDS::Edge(removedEdges(i));
+            if (BRep_Tool::Degenerated(edge) || !edgeFaces.Contains(edge)) return Standard_False;
+            const TopTools_ListOfShape& faces = edgeFaces.FindFromKey(edge);
+            const BRepAdaptor_Curve curve(edge);
+            if (curve.GetType() == GeomAbs_Line) {
+                for (TopTools_ListIteratorOfListOfShape f(faces); f.More(); f.Next())
+                    if (!wallFaces.Contains(f.Value())) return Standard_False;
+                if (!curve.Line().Direction().IsParallel(hole.into, angular)) return Standard_False;
+                continue;
+            }
+            if (curve.GetType() != GeomAbs_Circle) return Standard_False;
+            const gp_Circ circle = curve.Circle();
+            if (std::abs(circle.Radius() - hole.radius) > linear
+                || !circle.Axis().Direction().IsParallel(hole.into, angular)
+                || axis.Distance(circle.Location()) > linear) return Standard_False;
+            const double at = gp_Vec(hole.entry, circle.Location()).Dot(gp_Vec(hole.into));
+            if (std::abs(at) > linear && std::abs(at - hole.length) > linear) return Standard_False;
+            for (TopTools_ListIteratorOfListOfShape f(faces); f.More(); f.Next()) {
+                if (wallFaces.Contains(f.Value())) continue;
+                const BRepAdaptor_Surface surface(TopoDS::Face(f.Value()), Standard_False);
+                if (surface.GetType() != GeomAbs_Plane
+                    || !surface.Plane().Axis().Direction().IsParallel(hole.into, angular)) return Standard_False;
+            }
+        }
+        // The ring: the old hole's cylinder less the new one (the new one a little longer, so no skin is left).
+        const double skin = std::max(linear * 10, hole.length * 1e-3);
+        BRepPrimAPI_MakeCylinder outer(gp_Ax2(hole.entry, hole.into), hole.radius, hole.length);
+        BRepPrimAPI_MakeCylinder inner(gp_Ax2(hole.entry.Translated(gp_Vec(hole.into) * -skin), hole.into), radius,
+                                       hole.length + 2 * skin);
+        outer.Build(); inner.Build();
+        if (!outer.IsDone() || !inner.IsDone()) return Standard_False;
+        BRepAlgoAPI_Cut ringCut(outer.Shape(), inner.Shape());
+        if (!ringCut.IsDone() || ringCut.HasErrors()) return Standard_False;
+        const TopoDS_Shape ring = SingleSolidOf(ringCut.Shape());
+        if (ring.IsNull() || ring.ShapeType() != TopAbs_SOLID) return Standard_False;
+        TopTools_ListOfShape arguments, tools;
+        arguments.Append(source); tools.Append(ring);
+        BRepAlgoAPI_Fuse fuse;
+        fuse.SetArguments(arguments); fuse.SetTools(tools);
+        fuse.SetRunParallel(Standard_False);
+        fuse.SetNonDestructive(Standard_True);
+        fuse.SetFuzzyValue(Precision::Confusion());
+        fuse.Build();
+        if (!fuse.IsDone() || fuse.HasErrors()) return Standard_False;
+        TopoDS_Shape fused = SingleSolidOf(fuse.Shape());
+        if (fused.IsNull() || fused.ShapeType() != TopAbs_SOLID) return Standard_False;
+        // The crossed lines, cut back to the ring (a chord of the old mouth crosses the new hole when it passes
+        // closer to the middle than the new radius).
+        TopTools_ListOfShape crossed;
+        if (redrawCrossed) {
+            const TopTools_ListOfShape chords = CrossedLinePieces(source, wallFaces, removedEdges, removedVertices);
+            for (TopTools_ListIteratorOfListOfShape c(chords); c.More(); c.Next()) {
+                TopoDS_Vertex va, vb; TopExp::Vertices(TopoDS::Edge(c.Value()), va, vb);
+                const gp_Pnt a = BRep_Tool::Pnt(va), b = BRep_Tool::Pnt(vb);
+                const double length = a.Distance(b);
+                if (!(length > linear)) continue;
+                const gp_Dir along(gp_Vec(a, b));
+                const gp_Pnt middle = axis.Location().Translated(
+                    gp_Vec(hole.into) * gp_Vec(axis.Location(), a).Dot(gp_Vec(hole.into)));
+                const double foot = gp_Vec(a, middle).Dot(gp_Vec(along));
+                const gp_Pnt nearest = a.Translated(gp_Vec(along) * foot);
+                const double off = nearest.Distance(middle);
+                std::vector<std::pair<gp_Pnt, gp_Pnt>> parts;
+                if (off < radius) {
+                    const double half = std::sqrt(radius * radius - off * off);
+                    if (foot - half > linear) parts.emplace_back(a, a.Translated(gp_Vec(along) * (foot - half)));
+                    if (length - (foot + half) > linear) parts.emplace_back(a.Translated(gp_Vec(along) * (foot + half)), b);
+                } else {
+                    parts.emplace_back(a, b);
+                }
+                for (const auto& part : parts) {
+                    BRepBuilderAPI_MakeEdge piece(part.first, part.second);
+                    if (piece.IsDone()) crossed.Append(piece.Edge());
+                }
+            }
+        }
+        BRepAlgoAPI_Splitter across;
+        bool redrawn = false;
+        if (!crossed.IsEmpty()) {
+            TopTools_ListOfShape splitArguments; splitArguments.Append(fused);
+            across.SetArguments(splitArguments); across.SetTools(crossed);
+            across.SetRunParallel(Standard_False);
+            across.SetNonDestructive(Standard_True);
+            across.SetFuzzyValue(Precision::Confusion());
+            across.Build();
+            if (!across.IsDone() || across.HasErrors()) return Standard_False;
+            const TopoDS_Shape split = SingleSolidOf(across.Shape());
+            if (split.IsNull() || split.ShapeType() != TopAbs_SOLID) return Standard_False;
+            fused = split; redrawn = true;
+        }
+        const auto imagesOf = [&](const TopoDS_Shape& shape, TopTools_ListOfShape& images) -> bool {
+            images.Clear();
+            TopTools_ListOfShape fusedImages;
+            const TopTools_ListOfShape& modified = fuse.Modified(shape);
+            if (modified.IsEmpty()) { if (fuse.IsDeleted(shape)) return false; fusedImages.Append(shape); }
+            else fusedImages.Assign(modified);
+            for (TopTools_ListIteratorOfListOfShape it(fusedImages); it.More(); it.Next()) {
+                if (!redrawn) { images.Append(it.Value()); continue; }
+                const TopTools_ListOfShape& pieces = across.Modified(it.Value());
+                if (pieces.IsEmpty()) { if (!across.IsDeleted(it.Value())) images.Append(it.Value()); continue; }
+                for (TopTools_ListIteratorOfListOfShape p(pieces); p.More(); p.Next()) images.Append(p.Value());
+            }
+            return !images.IsEmpty();
+        };
+        TopTools_MapOfShape keep;
+        const auto keepImages = [&](const TopoDS_Shape& shape) {
+            TopTools_ListOfShape images;
+            if (!imagesOf(shape, images)) return;
+            for (TopTools_ListIteratorOfListOfShape it(images); it.More(); it.Next()) keep.Add(it.Value());
+        };
+        if (redrawn) {
+            for (TopTools_ListIteratorOfListOfShape c(crossed); c.More(); c.Next()) {
+                const TopTools_ListOfShape& pieces = across.Modified(c.Value());
+                if (pieces.IsEmpty()) { if (!across.IsDeleted(c.Value())) keep.Add(c.Value()); continue; }
+                for (TopTools_ListIteratorOfListOfShape p(pieces); p.More(); p.Next()) keep.Add(p.Value());
+            }
+        }
+        TopTools_IndexedMapOfShape sourceFaces, sourceEdges, sourceVertices;
+        TopExp::MapShapes(source, TopAbs_FACE, sourceFaces);
+        TopExp::MapShapes(source, TopAbs_EDGE, sourceEdges);
+        TopExp::MapShapes(source, TopAbs_VERTEX, sourceVertices);
+        for (Standard_Integer i = 1; i <= sourceEdges.Extent(); ++i)
+            if (!removedEdges.Contains(sourceEdges(i))) keepImages(sourceEdges(i));
+        for (Standard_Integer i = 1; i <= sourceVertices.Extent(); ++i)
+            if (!removedVertices.Contains(sourceVertices(i))) keepImages(sourceVertices(i));
+        ShapeUpgrade_UnifySameDomain unify(fused, Standard_True, Standard_True, Standard_False);
+        unify.AllowInternalEdges(Standard_False);
+        if (!keep.IsEmpty()) unify.KeepShapes(keep);
+        core3d::KeepPeriodicFaceEdges(unify, fused);
+        unify.Build();
+        const TopoDS_Shape merged = SingleSolidOf(unify.Shape());
+        if (merged.IsNull() || merged.ShapeType() != TopAbs_SOLID
+            || !BRepCheck_Analyzer(merged, Standard_True).IsValid()) return Standard_False;
+        // Every face of the part but the old wall is still there, plus the new wall.
+        TopTools_IndexedMapOfShape mergedFaces, mergedEdges;
+        TopExp::MapShapes(merged, TopAbs_FACE, mergedFaces);
+        TopExp::MapShapes(merged, TopAbs_EDGE, mergedEdges);
+        Standard_Integer newWalls = 0;
+        for (Standard_Integer i = 1; i <= mergedFaces.Extent(); ++i) {
+            const BRepAdaptor_Surface surface(TopoDS::Face(mergedFaces(i)), Standard_False);
+            if (surface.GetType() == GeomAbs_Cylinder && std::abs(surface.Cylinder().Radius() - radius) <= linear
+                && surface.Cylinder().Axis().Direction().IsParallel(hole.into, angular)
+                && axis.Distance(surface.Cylinder().Location()) <= linear) ++newWalls;
+        }
+        if (newWalls < 1 || mergedFaces.Extent() != sourceFaces.Extent() - wallFaces.Extent() + newWalls)
+            return Standard_False;
+        for (TopExp_Explorer edge(merged, TopAbs_EDGE); edge.More(); edge.Next())
+            if (edge.Current().Orientation() == TopAbs_INTERNAL || edge.Current().Orientation() == TopAbs_EXTERNAL)
+                return Standard_False;
+        // Every kept line is still an edge (itself or its pieces); no rim of the old hole is left.
+        const Handle(BRepTools_History)& unified = unify.History();
+        const auto survives = [&](const TopoDS_Shape& edge) {
+            if (mergedEdges.Contains(edge)) return true;
+            if (unified.IsNull() || unified->IsRemoved(edge)) return false;
+            const TopTools_ListOfShape& pieces = unified->Modified(edge);
+            if (pieces.IsEmpty()) return false;
+            for (TopTools_ListIteratorOfListOfShape it(pieces); it.More(); it.Next())
+                if (!mergedEdges.Contains(it.Value())) return false;
+            return true;
+        };
+        const auto leftOver = [&](const TopoDS_Shape& edge) {
+            if (mergedEdges.Contains(edge)) return true;
+            if (unified.IsNull() || unified->IsRemoved(edge)) return false;
+            for (TopTools_ListIteratorOfListOfShape it(unified->Modified(edge)); it.More(); it.Next())
+                if (mergedEdges.Contains(it.Value())) return true;
+            return false;
+        };
+        for (TopTools_MapIteratorOfMapOfShape it(keep); it.More(); it.Next())
+            if (it.Key().ShapeType() == TopAbs_EDGE && !survives(it.Key())) return Standard_False;
+        for (Standard_Integer i = 1; i <= removedEdges.Extent(); ++i) {
+            TopTools_ListOfShape images;
+            if (!imagesOf(removedEdges(i), images)) continue;
+            for (TopTools_ListIteratorOfListOfShape it(images); it.More(); it.Next())
+                if (leftOver(it.Value())) return Standard_False;
+        }
+        // The part gains the ring and nothing else.
+        GProp_GProps before, after;
+        BRepGProp::VolumeProperties(source, before);
+        BRepGProp::VolumeProperties(merged, after);
+        const double ringVolume = M_PI * (hole.radius * hole.radius - radius * radius) * hole.length;
+        // A volume tolerance (Fable 13c39669 item 5: was `linear`, a length): the part's own 1e-6 plus a layer
+        // `linear` thick over the mouth's area.
+        if (std::abs(after.Mass() - before.Mass() - ringVolume)
+            > 1.0e-6 * before.Mass() + linear * M_PI * hole.radius * hole.radius) return Standard_False;
+#ifdef DEBUG
+        fprintf(stderr, "HOLE_RESIZE ring filled: faces %d -> %d, %d line piece(s) drawn again\n",
+                sourceFaces.Extent(), mergedFaces.Extent(), crossed.Extent());
+#endif
+        output = merged;
+        return Standard_True;
+    } catch (...) { output.Nullify(); return Standard_False; }
+}
+
+// DEBUG builds: which route the last Hole size took ("ring", "close-and-drill", "widen" or "refused"), so the checks
+// can name the route they prove (Fable 13c39669 follow-ups 1-3). Main thread only, like Hole size itself.
+static std::string& Core3DLastHoleResizeRouteStorage() { static std::string route; return route; }
+std::string Core3DDebugLastHoleResizeRoute() {
+#ifdef DEBUG
+    return Core3DLastHoleResizeRouteStorage();
+#else
+    return std::string();
+#endif
+}
+
 Standard_Boolean OcctDocument::BuildHoleResize(
     const TDF_Label& label, double radius, const gp_Pnt* nearPoint,
     TopoDS_Shape& output, std::string& refusal) const noexcept {
     output.Nullify();
+#ifdef DEBUG
+    // Row A timing (CTO 13 Dec): where Hole size spends its time on a thousand-face part.
+    const CFAbsoluteTime holeT0 = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime holeLast = holeT0;
+    const auto holeMark = [&](const char* stage) {
+        const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        fprintf(stderr, "HOLE_RESIZE_TIMING %s %.3f s (total %.3f s)\n", stage, now - holeLast, now - holeT0);
+        holeLast = now;
+    };
+#else
+    const auto holeMark = [](const char*) {};
+#endif
+#ifdef DEBUG
+    Core3DLastHoleResizeRouteStorage() = "refused";
+    const auto route = [](const char* name) { Core3DLastHoleResizeRouteStorage() = name; };
+#else
+    const auto route = [](const char*) {};
+#endif
     try {
         TopoDS_Shape source;
         if (!HoleEditSource(label, source, refusal, Standard_True)) return Standard_False;
+        holeMark("source");
         const std::vector<RoundHoleOfSolid> holes = RoundHolesOfSolid(source);
+        holeMark("round-holes");
         const RoundHoleOfSolid* chosen = NearestRoundHole(holes, nearPoint);
         if (!chosen) { refusal = "no-hole"; return Standard_False; }
         const RoundHoleOfSolid hole = *chosen;
@@ -15386,6 +15676,7 @@ Standard_Boolean OcctDocument::BuildHoleResize(
             if (widerFaces.Extent() < sourceFaceMap.Extent()) { refusal = "merges-faces"; return Standard_False; }
             output = widerSolid;
             refusal.clear();
+            route("widen");
             return Standard_True;
         };
         const auto cannotClose = [&](const char* where) -> Standard_Boolean {
@@ -15398,6 +15689,23 @@ Standard_Boolean OcctDocument::BuildHoleResize(
             if (canWiden) return widen(where);
             refusal = "cannot-close"; return Standard_False;
         };
+        // Row A: a smaller through hole with flat square mouths fills the ring (no closing of the whole part).
+        if (radius < hole.radius && hole.depth <= 0) {
+            TopoDS_Shape narrowed;
+            const bool filled = NarrowHoleByRing(source, hole, radius, linear,
+                                                 !JoinInputCarriesPicture(myOcafDoc, label), narrowed);
+            holeMark(filled ? "ring-filled" : "ring-not-possible");
+            if (filled) {
+                const std::vector<RoundHoleOfSolid> after = RoundHolesOfSolid(narrowed);
+                holeMark("ring-holes-read");
+                if (HasWholeRoundHole(after, hole.entry, hole.into, radius, linear) && after.size() == holes.size()) {
+                    output = narrowed;
+                    refusal.clear();
+                    route("ring");
+                    return Standard_True;
+                }
+            }
+        }
         // 1. Close the hole: its wall goes (and the floor of a blind hole: the face whose
         //    every edge is an edge of the wall); the faces around it grow over the gap.
         TopTools_IndexedMapOfShape wallEdges;
@@ -15420,7 +15728,9 @@ Standard_Boolean OcctDocument::BuildHoleResize(
             }
         }
         closing.SetRunParallel(Standard_False);
+        holeMark("closing-setup");
         closing.Build();
+        holeMark("defeaturing");
         if (!closing.IsDone() || closing.HasErrors()) return cannotClose("closing failed");
         TopoDS_Shape closed = SingleSolidOf(closing.Shape());
         if (closed.IsNull() || closed.ShapeType() != TopAbs_SOLID
@@ -15447,6 +15757,11 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         }
         // Build 11 S2F1: a smaller hole, or a blind hole, first tries closing that keeps every line the hole does
         // not cross (a Join's flat seam, a Split line beside it); only when that too loses a line is it refused.
+        holeMark("closed-check");
+#ifdef DEBUG
+        fprintf(stderr, "HOLE_RESIZE_TIMING faces source %d removed %d closed %d radius %g -> %g depth %g\n",
+                sourceFaces.Extent(), removed, closedFaces.Extent(), hole.radius, radius, hole.depth);
+#endif
         TopoDS_Shape keptLines;
         bool redrewLines = false;
         if (closedFaces.Extent() < sourceFaces.Extent() - removed
@@ -15456,6 +15771,7 @@ Standard_Boolean OcctDocument::BuildHoleResize(
             if (!(radius > hole.radius) || hole.depth > 0) { refusal = "merges-faces"; return Standard_False; }
             return widen("merges-faces");
         }
+        holeMark(keptLines.IsNull() ? "kept-lines-not-needed" : (redrewLines ? "kept-lines-redrawn" : "kept-lines"));
         if (!keptLines.IsNull()) closed = keptLines;
         GProp_GProps before, between;
         BRepGProp::VolumeProperties(source, before);
@@ -15476,7 +15792,10 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         const double depth = hole.depth > 0 ? hole.depth + (reach - enter) : 0;
         if (hole.depth > 0 && !(depth > linear)) { refusal = "cannot-close"; return Standard_False; }
         TopoDS_Shape result; std::string code;
-        if (!DrillRoundHole(closed, start, hole.into, radius, depth, result, code)) {
+        holeMark("volume-and-entry");
+        const Standard_Boolean drilledAgain = DrillRoundHole(closed, start, hole.into, radius, depth, result, code);
+        holeMark("drill");
+        if (!drilledAgain) {
             refusal = code == "empty-result" ? "hole-leaves-part" : "invalid-result";
             return Standard_False;
         }
@@ -15487,6 +15806,7 @@ Standard_Boolean OcctDocument::BuildHoleResize(
         if (after.size() != holes.size()) { refusal = "holes-overlap"; return Standard_False; }
         output = result;
         refusal.clear();
+        route("close-and-drill");
         return Standard_True;
     } catch (...) { output.Nullify(); refusal = "invalid-result"; return Standard_False; }
 }
@@ -15498,6 +15818,14 @@ Standard_Boolean OcctDocument::CommitDrilledShape(
     const TDF_Label& label, const Handle(AIS_Shape)& presentation,
     const TopoDS_Shape& result, std::string& refusal,
     const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>* decidedLooks) noexcept {
+#ifdef DEBUG
+    const CFAbsoluteTime commitT0 = CFAbsoluteTimeGetCurrent();
+    const auto commitMark = [&](const char* stage) {
+        fprintf(stderr, "HOLE_COMMIT_TIMING %s at %.3f s\n", stage, CFAbsoluteTimeGetCurrent() - commitT0);
+    };
+#else
+    const auto commitMark = [](const char*) {};
+#endif
     try {
         if (presentation.IsNull() || result.IsNull() || myOcafDoc.IsNull()
             || myOcafDoc->HasOpenCommand()) { refusal = "unsupported-source"; return Standard_False; }
@@ -15520,6 +15848,7 @@ Standard_Boolean OcctDocument::CommitDrilledShape(
             refusal = "invalid-result";
             return Standard_False;
         }
+        commitMark("captured-colours");
         // First match wins in CarryFaceColours: a face of `result` listed here matches itself before any old face.
         if (decidedLooks && !decidedLooks->empty())
             colouredFaces.insert(colouredFaces.begin(), decidedLooks->begin(), decidedLooks->end());
@@ -15535,14 +15864,19 @@ Standard_Boolean OcctDocument::CommitDrilledShape(
             return Standard_False;
         }
         ForgetInspectorPrimitiveRecord(label);
-        if (!ReplaceShape(label, shown)
-            || !XCAFDoc_ShapeTool::GetShape(label).IsEqual(result)
+        commitMark("prepared");
+        if (!ReplaceShape(label, shown)) { myOcafDoc->AbortCommand(); return Standard_False; }
+        commitMark("replaced");
+        if (!XCAFDoc_ShapeTool::GetShape(label).IsEqual(result)
             || !CarryFaceColours(label, result, oldFaceLabels, colouredFaces)) {
             myOcafDoc->AbortCommand();
             return Standard_False;
         }
+        commitMark("carried-colours");
         myOcafDoc->CommitCommand();
+        commitMark("command");
         NotifyChanges();
+        commitMark("notified");
         refusal.clear();
         return Standard_True;
     } catch (...) {
@@ -15641,9 +15975,12 @@ void HoleResizeLooks(const TopoDS_Shape& before, const TopoDS_Shape& result, con
         const gp_Lin axis(was->entry, was->into);
         const gp_Vec along(axis.Direction());
         const double clear = std::max(was->radius, now->radius) + tolerance;
-        const auto lookAt = [&painted, tolerance](const gp_Pnt& point, XCAFDoc_VisMaterialPBR& look) {
-            for (const auto& entry : painted)
-                if (PointOnFace(point, entry.first, tolerance)) { look = entry.second; return true; }
+        const std::vector<Bnd_Box> paintedBoxes = ExactFaceBoxes(painted, tolerance);
+        const auto lookAt = [&painted, &paintedBoxes, tolerance](const gp_Pnt& point, XCAFDoc_VisMaterialPBR& look) {
+            for (std::size_t i = 0; i < painted.size(); ++i)
+                if (!paintedBoxes[i].IsOut(point) && PointOnFace(point, painted[i].first, tolerance)) {
+                    look = painted[i].second; return true;
+                }
             return false;
         };
         TopTools_MapOfShape wallFaces;
@@ -15684,6 +16021,8 @@ void HoleResizeLooks(const TopoDS_Shape& before, const TopoDS_Shape& result, con
                             along.Multiplied(gp_Vec(axis.Location(), plane.Location()).Dot(normal) / slope));
                         asked = middle.Translated(gp_Vec(middle, point).Multiplied(was->radius / now->radius));
                     } else {
+                        // Asked at its own inside point: a face clear of every painted face takes no look here.
+                        if (!FaceBoxMeetsAny(face, paintedBoxes, tolerance)) continue;
                         if (!InteriorPointClearOfAxis(face, axis, clear, point)) continue;
                         asked = point;
                     }
@@ -15701,8 +16040,18 @@ Standard_Boolean OcctDocument::ApplyHoleResize(
     double radius, const gp_Pnt* nearPoint, std::string& refusal) noexcept {
     try {
         if (presentation.IsNull()) { refusal = "unsupported-source"; return Standard_False; }
+#ifdef DEBUG
+        // Row A timing: the steps after the new solid is built (colours, the Undo step, the new drawing).
+        const CFAbsoluteTime applyT0 = CFAbsoluteTimeGetCurrent();
+        const auto applyMark = [&](const char* stage) {
+            fprintf(stderr, "HOLE_RESIZE_APPLY_TIMING %s at %.3f s\n", stage, CFAbsoluteTimeGetCurrent() - applyT0);
+        };
+#else
+        const auto applyMark = [](const char*) {};
+#endif
         TopoDS_Shape result;
         if (!BuildHoleResize(label, radius, nearPoint, result, refusal)) return Standard_False;
+        applyMark("built");
         // A part with no painted face takes none of this (the list stays empty).
         std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> decidedLooks;
         {
@@ -15713,7 +16062,10 @@ Standard_Boolean OcctDocument::ApplyHoleResize(
                 && HoleEditSource(label, before, unusedCode, Standard_False))
                 HoleResizeLooks(before, result, radius, painted, decidedLooks);
         }
-        return CommitDrilledShape(label, presentation, result, refusal, &decidedLooks);
+        applyMark("looks");
+        const Standard_Boolean committed = CommitDrilledShape(label, presentation, result, refusal, &decidedLooks);
+        applyMark("committed");
+        return committed;
     } catch (...) { refusal = "invalid-result"; return Standard_False; }
 }
 
@@ -18623,6 +18975,15 @@ Standard_Boolean OcctDocument::HasNoSavedSweepForTopology(const TDF_Label& label
         && core3d::loft_persistence::Read(myOcafDoc,label,loft) && loft.label.IsNull();
 }
 
+namespace {
+// Row 112: a part with two or more saved holes carries a program of bores, not
+// the one-hole envelope; both are plain saved cuts whose stored shape is current.
+bool IsBakeableSavedCutRecipe(const core3d::retained_boolean::Recipe& recipe) noexcept {
+    return std::holds_alternative<core3d::retained_solid::Envelope>(recipe)
+        || std::holds_alternative<core3d::retained_boolean::Program>(recipe);
+}
+} // namespace
+
 Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
     const TDF_Label& label) const noexcept {
     try {
@@ -18642,8 +19003,11 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
             return Standard_False;
 
         // The existing capture validates the carrier, current shape, identities,
-        // units and immutable base. Only the legacy cut envelope is consumed;
-        // programs and companion treatments retain their own replay contracts.
+        // units and immutable base. A saved cut is baked whether it holds one
+        // hole (the legacy envelope) or several (a program of bores, made by a
+        // second saved hole): the stored shape is the current one either way,
+        // and the Apply command that removes the record restores it on Undo.
+        // Companion treatments still retain their own replay contracts.
         OcctObjectTransformState state;
         const bool captured = CaptureObjectTransformStateForLabel(label, state);
 #if DEBUG
@@ -18651,7 +19015,7 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
         core3d::g_bakeSavedCutRefusal =
             !captured ? "capture"
             : !(state.retained.value && !state.retained.label.IsNull()) ? "no-retained"
-            : !std::holds_alternative<core3d::retained_solid::Envelope>(state.retained.value->envelope) ? "not-envelope"
+            : !IsBakeableSavedCutRecipe(state.retained.value->envelope) ? "not-envelope"
             : !state.profile.label.IsNull() ? "profile"
             : !state.enclosure.label.IsNull() ? "enclosure"
             : !(state.sweep.label.IsNull() && state.loft.label.IsNull()) ? "sweep-loft"
@@ -18663,8 +19027,7 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
 #endif
         return captured
             && state.retained.value && !state.retained.label.IsNull()
-            && std::holds_alternative<core3d::retained_solid::Envelope>(
-                state.retained.value->envelope)
+            && IsBakeableSavedCutRecipe(state.retained.value->envelope)
             && state.profile.label.IsNull() && state.enclosure.label.IsNull()
             && state.sweep.label.IsNull() && state.loft.label.IsNull()
             && !state.edgeTreatment && !state.edgeTreatmentR2
@@ -24538,17 +24901,31 @@ bool CutPlacementStableRootEqual(const PBRRootEntry& before,const PBRRootEntry& 
 bool OcctDocument::SealSavedCutPlacementState(const std::shared_ptr<const OcctSavedCutSceneState>& previous,
     const gp_Trsf& expected,std::shared_ptr<const OcctSavedCutSceneState>& candidate)const noexcept {
     candidate.reset();if(!previous||!previous->scene)return false;
+    // DEBUG only: names the first comparison that refuses the seal (PASS 13 Dec 20:12 item 4).
+    const auto refuse=[](const char* what){
+#ifdef DEBUG
+        NSLog(@"SEAL-CUT-PLACEMENT refused: %s (expected before == found after)",what);
+#endif
+        (void)what;return false;
+    };
     try {
-        const auto& before=*previous->scene;const auto selected=before.roots.find(before.target);if(selected==before.roots.end())return false;
-        const auto after=CaptureSavedCutSceneState(selected->second.object.object.object.label);if(!after||!after->scene)return false;const auto& now=*after->scene;
-        if(before.data!=now.data||before.target!=now.target||std::memcmp(&before.metersPerUnit,&now.metersPerUnit,8)
-            ||before.materials!=now.materials||before.links!=now.links||before.objectMaterialAttributes!=now.objectMaterialAttributes
-            ||!before.groups.IsEqual(now.groups)||!before.receipts.matches(now.receipts)||before.roots.size()!=now.roots.size()
-            ||previous->layers!=after->layers||previous->layerGraph!=after->layerGraph)return false;
+        const auto& before=*previous->scene;const auto selected=before.roots.find(before.target);if(selected==before.roots.end())return refuse("target root");
+        const auto after=CaptureSavedCutSceneState(selected->second.object.object.object.label);if(!after||!after->scene)return refuse("capture after");const auto& now=*after->scene;
+        if(before.data!=now.data)return refuse("data");
+        if(before.target!=now.target)return refuse("target");
+        if(std::memcmp(&before.metersPerUnit,&now.metersPerUnit,8))return refuse("metersPerUnit");
+        if(before.materials!=now.materials)return refuse("materials");
+        if(before.links!=now.links)return refuse("links");
+        if(before.objectMaterialAttributes!=now.objectMaterialAttributes)return refuse("objectMaterialAttributes");
+        if(!before.groups.IsEqual(now.groups))return refuse("groups");
+        if(!before.receipts.matches(now.receipts))return refuse("receipts");
+        if(before.roots.size()!=now.roots.size())return refuse("root count");
+        if(previous->layers!=after->layers)return refuse("layers");
+        if(previous->layerGraph!=after->layerGraph)return refuse("layerGraph");
         for(const auto& [key,old]:before.roots) {
             auto at=now.roots.find(key);auto extra=after->roots.find(key);auto prior=previous->roots.find(key);
-            if(at==now.roots.end()||extra==after->roots.end()||prior==previous->roots.end())return false;
-            if(key!=before.target){if(!old.equals(at->second)||!prior->second.equals(extra->second))return false;continue;}
+            if(at==now.roots.end()||extra==after->roots.end()||prior==previous->roots.end())return refuse("root missing");
+            if(key!=before.target){if(!old.equals(at->second)||!prior->second.equals(extra->second))return refuse("other root");continue;}
             const auto& source=old.object.object.object;const auto& actual=at->second.object.object.object;
             double beforeRadius=0,afterRadius=0;
             if(!source.retained.value||!actual.retained.value
@@ -24563,10 +24940,10 @@ bool OcctDocument::SealSavedCutPlacementState(const std::shared_ptr<const OcctSa
                 if(!core3d::retained_boolean::OccurrenceRadiiMM(source.retained.value->envelope,source.transform)
                     ||!core3d::retained_boolean::OccurrenceRadiiMM(actual.retained.value->envelope,actual.transform))return false;
             }
-            if(!CutPlacementStableRootEqual(old,at->second,expected)
-                ||!CutPlacementRawEqual(prior->second.stableRaw,extra->second.stableRaw,source,actual))return false;
+            if(!CutPlacementStableRootEqual(old,at->second,expected))return refuse("target placement");
+            if(!CutPlacementRawEqual(prior->second.stableRaw,extra->second.stableRaw,source,actual))return refuse("target raw");
             auto stable=prior->second;stable.stableRaw=extra->second.stableRaw;
-            if(!stable.equals(extra->second))return false; // exact base/envelope and complete frame archive
+            if(!stable.equals(extra->second))return refuse("target frame archive"); // exact base/envelope and complete frame archive
         }
         candidate=after;return true;
     }catch(...){return false;}

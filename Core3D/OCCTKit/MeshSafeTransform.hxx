@@ -155,10 +155,15 @@ private:
                 if (target.IsNull() || target->NbNodes() != static_cast<int>(normals.size())) return;
                 // The pairing by walk order must be right: the first point of the result face sits where
                 // the transform puts the first point of the copy's face. If not, the move is not done.
-                const gp_Pnt want = moved[i].mesh->Node(1)
-                    .Transformed(moved[i].location.Transformation()).Transformed(trsf);
+                // The allowed distance follows the size of the points in the mesh's own frame too: a mesh
+                // kept as floats (a GLB import) far from its place's origin rounds there, not in the world.
+                const gp_Pnt local = moved[i].mesh->Node(1);
+                const gp_Pnt want = local.Transformed(moved[i].location.Transformation()).Transformed(trsf);
                 const gp_Pnt got = target->Node(1).Transformed(location.Transformation());
-                if (got.Distance(want) > 1.0e-6 * (1.0 + want.XYZ().Modulus())) return;
+                const double size = 1.0 + want.XYZ().Modulus() + local.XYZ().Modulus()
+                    + target->Node(1).XYZ().Modulus();
+                const double allowed = (moved[i].mesh->IsDoublePrecision() ? 1.0e-6 : 1.0e-5) * size;
+                if (got.Distance(want) > allowed) return;
                 ++myFacesMoved;
                 if (target->HasNormals()) continue; // the same mesh, already given back at another place
                 // A point p of the copy's mesh sits at Lcopy * p; it ends at T * Lcopy * p, and the
