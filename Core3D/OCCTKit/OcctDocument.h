@@ -2387,6 +2387,11 @@ public:
     //! table without allocating thousands of definitions.
     void SetMaximumVisualMaterialDefinitionsForTesting(
         Standard_Size maximumDefinitions);
+#ifdef DEBUG
+    void SetAdditionalCopyLabelLimitForTesting(Standard_Size limit) {
+        myAdditionalCopyLabelLimit = limit;
+    }
+#endif
     //! Remove a canonical XCAF material assignment before applying a legacy
     //! preset/color. Existing legacy projects continue to load unchanged.
     Standard_Boolean ClearObjectVisualMaterial(const TDF_Label& label);
@@ -2676,10 +2681,21 @@ public:
     //! this to remove the record. Read-only.
     Standard_Boolean CanCopySpatialSweepAsPlainSolid(const TDF_Label& label) const noexcept;
 
+    //! Only Split and Push-pull can carry the picked face's paint while
+    //! baking a Cut. Check the new bindings before closing the same command.
+    struct ExtrusionPaint {
+        const TopoDS_Face& picked;
+        OcctScalarAppearanceState material;
+    };
+    Standard_Boolean CheckExtrusionPaint(const TDF_Label& label,
+        const TopoDS_Face& expected, const OcctScalarAppearanceState& paint,
+        bool split) const noexcept;
+
     //! Bake a saved Join/Cut/Overlap or standalone older cut before a face edit.
     //! Requires the face edit's open command: abort/undo restores the record.
     //! Other saved feature families are never removed by this operation.
-    Standard_Boolean PrepareBooleanResultForFaceEdit(const TDF_Label& label) noexcept;
+    Standard_Boolean PrepareBooleanResultForFaceEdit(const TDF_Label& label,
+        ExtrusionPaint* extrusion = nullptr) noexcept;
 
     //! M15-1 (CTO 1 Dec 01:00, choice a): a Case or Profile part that keeps its
     //! Bevel as a record (the B1 carrier on its Case or Profile record) loses
@@ -2996,6 +3012,7 @@ private:
   Standard_Size myMaximumDecodedTextureResourceBytes;
 #ifdef DEBUG
   mutable std::string myColourFailure;
+  Standard_Size myAdditionalCopyLabelLimit = static_cast<Standard_Size>(-1);
 #endif
   Standard_Size myMaximumVisualMaterialDefinitions;
   std::uint64_t myNextExactIdentityReservation = 0;

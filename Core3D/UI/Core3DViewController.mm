@@ -5765,8 +5765,11 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     const double targetMeters = GLController.viewer->importTargetLengthMeters();
     // The parts belong to the model that was open when the file was chosen: if the editor is closed or another
     // project is loaded before they are ready, they are dropped (the app hears 0), never added to that other model.
+    // Neither is owned (Fable 0398542e follow-up 1): an owning copy in these blocks could make the background thread
+    // let go of the last reference and tear the document down off the main thread when the editor closes mid-import.
+    // The document's address is only compared, never used, and only while the same viewer is still alive.
     const std::weak_ptr<core3d::Core3DViewer> startViewer = GLController.viewer;
-    const Handle(OcctDocument) startDocument = GLController.viewer->getDocument();
+    const void* const startDocument = GLController.viewer->getDocument().get();
     __weak __typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         const auto prepared = core3d::Core3DViewer::prepareImportedDocument(path, targetMeters, /*solidify*/ true);
@@ -5785,13 +5788,14 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
 // (its sentence "The file could not be added. Nothing changed.").
 - (void)core3d_publishPreparedImportWhenTheEditorIsFree:(std::shared_ptr<const core3d::PreparedImportedDocument>)prepared
                                                  viewer:(std::weak_ptr<core3d::Core3DViewer>)startViewer
-                                               document:(Handle(OcctDocument))startDocument
+                                               document:(const void*)startDocument
                                                deadline:(CFAbsoluteTime)deadline
                                              completion:(void (^)(NSInteger, NSInteger, NSInteger))completion {
     // A closed editor (its view no longer in a window, even if it is not freed yet) never takes the parts either.
     const auto viewer = GLController.viewer;
     if (!self.isViewLoaded || !self.view.window
-        || !viewer || viewer != startViewer.lock() || startDocument.IsNull() || viewer->getDocument() != startDocument) {
+        || !viewer || viewer != startViewer.lock() || !startDocument
+        || static_cast<const void*>(viewer->getDocument().get()) != startDocument) {
         completion(0, 0, 0);
         return;
     }
@@ -14454,6 +14458,12 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         result[role] = record;
     }
     return result;
+}
+
+- (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) return;
+    const Handle(OcctDocument) document = GLController.viewer->getDocument();
+    if (!document.IsNull()) document->SetAdditionalCopyLabelLimitForTesting(limit);
 }
 
 - (void)debugSetMaximumVisualMaterialDefinitions:(NSUInteger)limit {
