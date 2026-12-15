@@ -1153,16 +1153,22 @@ TopoDS_Shape BevelledWithFlatSeamsRestored(
 //!     edges (a round may swallow the thin strip it lands on) and at most the
 //!     old count plus three per rounded edge (its round and two corner
 //!     patches).
-Standard_Boolean HairRoundIsPlausible(
+//! Test (b) of HairRoundIsPlausible, also the guard on the direct round
+//! build (CTO 23:09 14 Dec, pass 23:05 item 3): a round never pushes a side of
+//! its part out. True when the result lies inside the source's bounds on every
+//! axis, with an allowance of theRadius / 100 + Precision::Confusion(). On the
+//! exact rounded lid (the inset's flat side on the cylinder's seam) the kernel
+//! replaces the flat top and bottom with corner fillers that stand 0.0172 mm
+//! out at 0.19 and 0.0044 mm at 0.15 (BENCHMARK-FINDINGS 14 Dec 23:50); such a
+//! part is refused instead of kept.
+Standard_Boolean RoundStaysInsideItsPart(
     const TopoDS_Shape& theSource,
     const TopoDS_Shape& theResult,
-    const std::vector<TopoDS_Edge>& theEdges,
     const Standard_Real theRadius) noexcept
 {
     try {
         OCC_CATCH_SIGNALS
-        if (theSource.IsNull() || theResult.IsNull() || theEdges.empty()
-            || !(theRadius > 0.0) || theResult.IsSame(theSource)) {
+        if (theSource.IsNull() || theResult.IsNull() || !(theRadius > 0.0)) {
             return Standard_False;
         }
         Bnd_Box aSourceBounds;
@@ -1184,12 +1190,36 @@ Standard_Boolean HairRoundIsPlausible(
                 || aR[anAxis + 3] > aS[anAxis + 3] + aGrowth) {
 #ifdef DEBUG
                 std::fprintf(stderr,
-                    "BEVELHAIR thrown away (b) bounds: axis %d grows %.6g / %.6g (allowance %.6g)\n",
+                    "BEVELBOUNDS thrown away: axis %d grows %.6g / %.6g (allowance %.6g)\n",
                     anAxis, aS[anAxis] - aR[anAxis],
                     aR[anAxis + 3] - aS[anAxis + 3], aGrowth);
 #endif
                 return Standard_False;
             }
+        }
+        return Standard_True;
+    } catch (...) {
+        return Standard_False;
+    }
+}
+
+Standard_Boolean HairRoundIsPlausible(
+    const TopoDS_Shape& theSource,
+    const TopoDS_Shape& theResult,
+    const std::vector<TopoDS_Edge>& theEdges,
+    const Standard_Real theRadius) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theSource.IsNull() || theResult.IsNull() || theEdges.empty()
+            || !(theRadius > 0.0) || theResult.IsSame(theSource)) {
+            return Standard_False;
+        }
+        if (!RoundStaysInsideItsPart(theSource, theResult, theRadius)) {
+#ifdef DEBUG
+            std::fprintf(stderr, "BEVELHAIR thrown away (b) bounds\n");
+#endif
+            return Standard_False;
         }
         GProp_GProps aSourceProps;
         GProp_GProps aResultProps;
@@ -2608,6 +2638,16 @@ private:
                                     aBuilder, aSource.edges);
                             }
 #endif
+                            // CTO 23:09 14 Dec: a direct round that stands out of
+                            // its part on any axis is a wrong part (the exact
+                            // lid); it gets the same "too large" answer as a
+                            // round the kernel refuses, naming no size.
+                            if (!RoundStaysInsideItsPart(
+                                    aSource.shape, aCandidate, aDistance)) {
+                                aResult.failureKind =
+                                    BevelFailureKind::RadiusRefused;
+                                return aResult;
+                            }
                         }
                     } else {
                         // K11 (CTO 19 Nov 12:35): a round on one part also
