@@ -1190,6 +1190,9 @@ __attribute__((objc_subclassing_restricted))
 //! DEBUG checks: the route the last Hole size took on the main thread: "ring" (a smaller through hole filled by its
 //! ring), "close-and-drill", "widen" or "refused". Empty in Release builds.
 + (NSString *)debugLastHoleResizeRoute NS_SWIFT_NAME(debugLastHoleResizeRoute());
+//! DEBUG checks: where a part is drawn now ([x, y, z] of its drawing's placement, scene units); a Seat preview moves
+//! only this, the document keeps the part's place. nil when the part is not drawn.
+- (nullable NSArray<NSNumber *> *)debugDrawnPlaceOfEntity:(NSString *)entity NS_SWIFT_NAME(debugDrawnPlace(entity:));
 //! UI-test fixture: asset data for one retained box with one adopted E3 image
 //! resource and one committed face-image binding in the requested unit
 //! system. nil on any failure; never mutates an open document.
@@ -1245,6 +1248,26 @@ __attribute__((objc_subclassing_restricted))
 + (nullable NSData *)debugFaceImageUnsupportedDownstreamFixtureAssetData:(double)metersPerUnit
     NS_SWIFT_NAME(debugFaceImageUnsupportedDownstreamFixtureAssetData(metersPerUnit:));
 #endif
+//! Seat (CTO 14 Dec, slice 1: flat on flat). Moves `entity` so its flat face `face` lies on the flat face
+//! `targetFace` of `target`, faces touching with opposed normals and `gap` (scene units) between them, the centre
+//! of `face` on the world point (x, y, z) of the target face. apply NO: live preview only (no history, the part's
+//! drawing moves; clearSeatPreview puts it back). apply YES: one Undo step. NO with a refusal code on failure:
+//! "not-selected" (the part must be the one selected), "not-flat" (pick 1), "target-not-flat" (pick 2), "same-part", "point-off-face", "busy", "invalid".
+- (BOOL)seatEntity:(NSString *)entity
+              face:(uint32_t)face
+        ontoEntity:(NSString *)target
+              face:(uint32_t)targetFace
+            pointX:(double)x y:(double)y z:(double)z
+               gap:(double)gap
+             apply:(BOOL)apply
+           refusal:(NSString *_Nullable *_Nullable)refusal
+    NS_SWIFT_NAME(seat(entity:face:onto:face:pointX:y:z:gap:apply:refusal:));
+//! Puts a Seat preview back where the part was. YES when there was none or it was cleared.
+- (BOOL)clearSeatPreview NS_SWIFT_NAME(clearSeatPreview());
+//! Seat's first pick (CTO 15 Dec 03:05 item 6): 1 when face `face` of `entity` is flat, 0 when it is not (Seat would
+//! refuse it "not-flat"), -1 when it cannot be told (no such part or face, off the main thread). Reads only.
+- (NSInteger)seatFaceFlatnessForEntity:(NSString *)entity face:(uint32_t)face
+    NS_SWIFT_NAME(seatFaceFlatness(entity:face:));
 - (nullable Core3DStoredRectangularLoftSnapshot *)storedRectangularLoftWithEntityIdentifier:(NSString *)entityIdentifier
     expected:(Core3DSceneSnapshot *)expected NS_SWIFT_NAME(storedRectangularLoft(entityIdentifier:expected:));
 - (void)rebuildStoredRectangularLoft:(Core3DStoredRectangularLoftSnapshot *)original

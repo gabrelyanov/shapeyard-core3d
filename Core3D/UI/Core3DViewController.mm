@@ -5505,7 +5505,63 @@ core3d_visibleRawR2RoundFailureObservation {
     return !_visibleRawR2BevelActive;
 }
 
+- (BOOL)seatEntity:(NSString *)entity face:(uint32_t)face ontoEntity:(NSString *)target face:(uint32_t)targetFace
+            pointX:(double)x y:(double)y z:(double)z gap:(double)gap apply:(BOOL)apply
+           refusal:(NSString *_Nullable *_Nullable)refusal {
+    if (refusal) *refusal = @"invalid";
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class] || ![target isKindOfClass:NSString.class])
+        return NO;
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        if (!viewer) return NO;
+        std::string why;
 #if DEBUG
+        const auto diagnostic = std::make_shared<core3d::cylindrical_cut::DebugRefusalRecord>();
+        core3d::cylindrical_cut::DebugRefusalScope diagnosticScope(diagnostic);
+#endif
+        const bool done = viewer->seatPart(entity.UTF8String ?: "", face, target.UTF8String ?: "", targetFace,
+            gp_Pnt(x, y, z), gap, apply, why);
+#if DEBUG
+        if (!done && why.rfind("invalid", 0) == 0 && diagnostic->reason.load())
+            why += std::string(" at ") + diagnostic->reason.load();
+#endif
+        if (refusal) *refusal = done ? nil : ([NSString stringWithUTF8String:why.c_str()] ?: @"invalid");
+        if (done && apply) [self sendNotifyUIState:UIStateChangingHistory];
+        return done;
+    } catch (...) { return NO; }
+}
+
+- (NSInteger)seatFaceFlatnessForEntity:(NSString *)entity face:(uint32_t)face {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return -1;
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    bool flat = false;
+    if (!viewer || !viewer->seatFaceIsFlat(entity.UTF8String ?: "", face, flat)) return -1;
+    return flat ? 1 : 0;
+}
+
+- (BOOL)clearSeatPreview {
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    return viewer ? viewer->clearSeatPreview() : YES;
+}
+
+#if DEBUG
+
+- (nullable NSArray<NSNumber *> *)debugDrawnPlaceOfEntity:(NSString *)entity {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return nil;
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    gp_XYZ place;
+    if (!viewer || !viewer->drawnPlace(entity.UTF8String ?: "", place)) return nil;
+    return @[@(place.X()), @(place.Y()), @(place.Z())];
+}
+
 + (NSString *)debugLastHoleResizeRoute {
     const std::string route = Core3DDebugLastHoleResizeRoute();
     return [NSString stringWithUTF8String:route.c_str()] ?: @"";
