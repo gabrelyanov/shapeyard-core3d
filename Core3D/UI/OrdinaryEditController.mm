@@ -744,9 +744,7 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
                 // Seat: one part turned and moved in one step. Only its placement may change:
                 // the same shape, the same size, no mirror, alone, never collective or permitted.
                 if (permit || changes.size() != 1 || request.collectiveWorldDelta
-                    || !record.previous.shape.IsEqual(request.shape)
-                    || record.previous.transform.ScaleFactor() != request.transform.ScaleFactor()
-                    || record.previous.transform.IsNegative() != request.transform.IsNegative()) {
+                    || !OrdinaryPlacementIsRigid(record.previous, request)) {
                     CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
                 }
             }
@@ -3485,6 +3483,13 @@ OrdinaryEditResult OrdinaryEditController::reconcileImpl() noexcept {
         _state = OrdinaryEditState::OutcomeUnknown;
         return OrdinaryEditResult::OutcomeUnknown;
     }
+}
+
+
+bool OrdinaryPlacementIsRigid(const OcctObjectTransformState& previous, const OrdinaryTransformChange& request) noexcept {
+    return previous.shape.IsEqual(request.shape)
+        && previous.transform.ScaleFactor() == request.transform.ScaleFactor()
+        && previous.transform.IsNegative() == request.transform.IsNegative();
 }
 
 } // namespace core3d

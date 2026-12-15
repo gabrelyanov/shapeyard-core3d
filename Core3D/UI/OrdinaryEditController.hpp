@@ -291,6 +291,11 @@ struct OrdinaryTransformRecord {
     OrdinaryTransformChange requested;
 };
 
+//! The rigid-placement rules, in one function for every caller that turns and moves a part in one step (Seat's
+//! Place, editor's By numbers; CTO 14 Dec 22:08): only the placement may change - the same shape, the same size
+//! (scale), no mirror flip. The caller keeps its own rules about who may ask (permits, how many parts, collective).
+bool OrdinaryPlacementIsRigid(const OcctObjectTransformState& previous, const OrdinaryTransformChange& request) noexcept;
+
 struct SweepRebuildGuard; // Main-owned bounded catalog; never dispatched to geometry workers.
 struct OrdinaryTransformLedger {
     std::shared_ptr<SweepRebuildGuard> sweepGuard;
