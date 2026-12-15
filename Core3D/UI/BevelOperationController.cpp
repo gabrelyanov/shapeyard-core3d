@@ -24,6 +24,8 @@
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
 #include <BRep_Tool.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
+#include <Poly_Triangulation.hxx>
 #include <cstdlib>
 #include <TopTools_ListIteratorOfListOfShape.hxx>
 #include <gp_Pnt2d.hxx>
@@ -1274,6 +1276,63 @@ Standard_Boolean HairRoundIsPlausible(
 //! face of a round's result with its box, surface kind (GeomAbs_SurfaceType),
 //! UV range and the picked edge it was made from (-1 = an old face or a corner
 //! patch), plus BRepCheck and the volume removed. Debug builds only.
+// Debug only: the box of a face's (or a shape's) fine mesh points, which lie
+// on the surface, so it never reads larger than the shape really is. A bounds
+// growth that shows in the exact box but not here is a loose box, not a bump.
+Standard_Boolean DebugMeshPointBox(const TopoDS_Shape& theMeshed, Standard_Real theBox[6]) noexcept
+{
+    Standard_Boolean aAny = Standard_False;
+    for (TopExp_Explorer anExp(theMeshed, TopAbs_FACE); anExp.More(); anExp.Next()) {
+        TopLoc_Location aLocation;
+        const Handle(Poly_Triangulation) aMesh =
+            BRep_Tool::Triangulation(TopoDS::Face(anExp.Current()), aLocation);
+        if (aMesh.IsNull()) {
+            continue;
+        }
+        for (Standard_Integer i = 1; i <= aMesh->NbNodes(); ++i) {
+            const gp_Pnt aPoint = aMesh->Node(i).Transformed(aLocation.Transformation());
+            const Standard_Real c[3] = {aPoint.X(), aPoint.Y(), aPoint.Z()};
+            for (int a = 0; a < 3; ++a) {
+                if (!aAny || c[a] < theBox[a]) theBox[a] = c[a];
+                if (!aAny || c[a] > theBox[a + 3]) theBox[a + 3] = c[a];
+            }
+            aAny = Standard_True;
+        }
+    }
+    return aAny;
+}
+
+void DebugPrintBoundsGrowth(const char* theTag, const TopoDS_Shape& theSource,
+    const TopoDS_Shape& theResult) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (theResult.IsNull()) {
+            std::fprintf(stderr, "BEVELTOGETHER %s does not build\n", theTag);
+            return;
+        }
+        Bnd_Box aSourceBox;
+        Bnd_Box aResultBox;
+        BRepBndLib::AddOptimal(theSource, aSourceBox, Standard_False, Standard_False);
+        BRepBndLib::AddOptimal(theResult, aResultBox, Standard_False, Standard_False);
+        Standard_Real s6[6] = {0, 0, 0, 0, 0, 0};
+        Standard_Real r6[6] = {0, 0, 0, 0, 0, 0};
+        if (!aSourceBox.IsVoid()) aSourceBox.Get(s6[0], s6[1], s6[2], s6[3], s6[4], s6[5]);
+        if (!aResultBox.IsVoid()) aResultBox.Get(r6[0], r6[1], r6[2], r6[3], r6[4], r6[5]);
+        GProp_GProps aBefore;
+        GProp_GProps anAfter;
+        BRepGProp::VolumeProperties(theSource, aBefore);
+        BRepGProp::VolumeProperties(theResult, anAfter);
+        BRepCheck_Analyzer aCheck(theResult, Standard_True);
+        std::fprintf(stderr,
+            "BEVELTOGETHER %s builds valid=%d removed=%.9g growth low=[%.6g %.6g %.6g] high=[%.6g %.6g %.6g]\n",
+            theTag, aCheck.IsValid() ? 1 : 0, aBefore.Mass() - anAfter.Mass(),
+            s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2],
+            r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5]);
+    } catch (...) {
+    }
+}
+
 void DebugPrintRoundFaces(const char* theTag,
     const TopoDS_Shape& theShape,
     const TopoDS_Shape& aResult,
@@ -1304,6 +1363,17 @@ void DebugPrintRoundFaces(const char* theTag,
                 aBefore.Mass() - anAfter.Mass(),
                 s6[0] - r6[0], s6[1] - r6[1], s6[2] - r6[2],
                 r6[3] - s6[3], r6[4] - s6[4], r6[5] - s6[5]);
+            const TopoDS_Shape aMeshed = BRepBuilderAPI_Copy(aResult, Standard_True, Standard_False).Shape();
+            BRepMesh_IncrementalMesh aMesher(aMeshed, 0.002, Standard_False, 0.05, Standard_False);
+            Standard_Real m6[6] = {0, 0, 0, 0, 0, 0};
+            if (DebugMeshPointBox(aMeshed, m6)) {
+                std::fprintf(stderr,
+                    "BEVELHAIRFACES %s mesh points growth low=[%.6g %.6g %.6g] high=[%.6g %.6g %.6g]\n",
+                    theTag, s6[0] - m6[0], s6[1] - m6[1], s6[2] - m6[2],
+                    m6[3] - s6[3], m6[4] - s6[4], m6[5] - s6[5]);
+            }
+            TopTools_IndexedMapOfShape aMeshedFaces;
+            TopExp::MapShapes(aMeshed, TopAbs_FACE, aMeshedFaces);
             for (Standard_Integer i = 1; i <= aFaces.Extent(); ++i) {
                 const TopoDS_Face aFace = TopoDS::Face(aFaces(i));
                 Bnd_Box aBox;
@@ -1324,10 +1394,15 @@ void DebugPrintRoundFaces(const char* theTag,
                         }
                     }
                 }
+                Standard_Real fm[6] = {0, 0, 0, 0, 0, 0};
+                if (i <= aMeshedFaces.Extent()) {
+                    (void)DebugMeshPointBox(aMeshedFaces(i), fm);
+                }
                 std::fprintf(stderr,
-                    "BEVELHAIRFACES %s face %d type=%d from=%d box=[%.6f %.6f %.6f | %.6f %.6f %.6f] uv=[%.6f %.6f | %.6f %.6f]\n",
+                    "BEVELHAIRFACES %s face %d type=%d from=%d box=[%.6f %.6f %.6f | %.6f %.6f %.6f] mesh=[%.6f %.6f %.6f | %.6f %.6f %.6f] uv=[%.6f %.6f | %.6f %.6f]\n",
                     theTag, i, static_cast<int>(BRepAdaptor_Surface(aFace).GetType()), aFrom,
-                    b[0], b[1], b[2], b[3], b[4], b[5], u0, u1, v0, v1);
+                    b[0], b[1], b[2], b[3], b[4], b[5], fm[0], fm[1], fm[2], fm[3], fm[4], fm[5],
+                    u0, u1, v0, v1);
             }
         }
     } catch (...) {
@@ -2642,8 +2717,26 @@ private:
                             // its part on any axis is a wrong part (the exact
                             // lid); it gets the same "too large" answer as a
                             // round the kernel refuses, naming no size.
-                            if (!RoundStaysInsideItsPart(
-                                    aSource.shape, aCandidate, aDistance)) {
+#ifdef DEBUG
+                            if (std::getenv("SHAPEYARD_DEBUG_BEVEL_BOUNDS") != nullptr) {
+                                TopoDS_Shape aTogether;
+                                const Standard_Boolean aMade = RoundTogetherWithEarlierRounds(
+                                    aSource.shape, aSource.edges, aDistance, aTogether);
+                                DebugPrintBoundsGrowth("together", aSource.shape,
+                                    aMade ? aTogether : TopoDS_Shape());
+                            }
+                            const auto aGuardStart = std::chrono::steady_clock::now();
+#endif
+                            const Standard_Boolean aStaysInside = RoundStaysInsideItsPart(
+                                aSource.shape, aCandidate, aDistance);
+#ifdef DEBUG
+                            std::fprintf(stderr, "BEVELTIME bounds guard edges=%zu inside=%d us=%lld\n",
+                                aSource.edges.size(), aStaysInside ? 1 : 0,
+                                static_cast<long long>(std::chrono::duration_cast<
+                                    std::chrono::microseconds>(std::chrono::steady_clock::now()
+                                        - aGuardStart).count()));
+#endif
+                            if (!aStaysInside) {
                                 aResult.failureKind =
                                     BevelFailureKind::RadiusRefused;
                                 return aResult;
