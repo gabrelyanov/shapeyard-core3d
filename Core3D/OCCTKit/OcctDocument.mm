@@ -18978,9 +18978,12 @@ Standard_Boolean OcctDocument::HasNoSavedSweepForTopology(const TDF_Label& label
 namespace {
 // Row 112: a part with two or more saved holes carries a program of bores, not
 // the one-hole envelope; both are plain saved cuts whose stored shape is current.
+// A program that also holds rounds made in the hole editor (filletSteps) is not
+// a plain saved cut and stays refused, as it was before row 112 (b8f7e12d rule).
 bool IsBakeableSavedCutRecipe(const core3d::retained_boolean::Recipe& recipe) noexcept {
-    return std::holds_alternative<core3d::retained_solid::Envelope>(recipe)
-        || std::holds_alternative<core3d::retained_boolean::Program>(recipe);
+    if (std::holds_alternative<core3d::retained_solid::Envelope>(recipe)) return true;
+    const auto* program = std::get_if<core3d::retained_boolean::Program>(&recipe);
+    return program && program->filletSteps.empty();
 }
 } // namespace
 
