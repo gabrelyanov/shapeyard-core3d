@@ -589,8 +589,10 @@ namespace core3d {
     //! face `targetFaceIndex` of `targetEntity`, normals opposed, the face's centre on `worldPoint`
     //! (world, document units) lifted `gap` off the target face. Turns only as far as needed.
     //! apply=false shows it without changing the document; apply=true is one Undo step.
-    //! `refusal`: not-selected (it must be the one selected part), not-flat, target-not-flat,
-    //! same-part, point-off-face, busy or invalid.
+    //! Slice 2 (in progress): when both faces are round (cylinders) the axes are lined up instead, the part slides along
+    //! the target's axis to the first touch and `gap` backs it off along the axis; `worldPoint` is not used then.
+    //! `refusal`: not-selected (it must be the one selected part), not-flat (also: only one of the two faces is round),
+    //! target-not-flat, same-part, point-off-face, busy or invalid.
     bool seatPart(const std::string& entity, std::uint32_t faceIndex, const std::string& targetEntity,
         std::uint32_t targetFaceIndex, const gp_Pnt& worldPoint, double gap, bool apply,
         std::string& refusal) noexcept;

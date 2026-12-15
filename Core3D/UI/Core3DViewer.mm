@@ -176,6 +176,7 @@ private:
 #include <ShapeAnalysis_Surface.hxx>
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
 #include <TopExp.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_MapOfShape.hxx>
@@ -2779,6 +2780,76 @@ bool SeatFlatFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_T
     outward = normal.Transformed(toWorld);
     return true;
 }
+
+// Seat slice 2 (round into round): the world axis of a round (cylindrical) face. False when the face is not found;
+// round false (and true returned) when the face is not a cylinder.
+bool SeatRoundFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Trsf& toWorld, gp_Ax1& axis, bool& round) {
+    round = false;
+    TopTools_IndexedMapOfShape faces; TopExp::MapShapes(shape, TopAbs_FACE, faces);
+    if (faceIndex >= std::uint32_t(faces.Extent())) return false;
+    BRepAdaptor_Surface surface(TopoDS::Face(faces(int(faceIndex) + 1)), Standard_False);
+    if (surface.GetType() != GeomAbs_Cylinder) return true;
+    round = true;
+    axis = surface.Cylinder().Axis().Transformed(toWorld);
+    return true;
+}
+
+// Where along `along` a shape reaches, world: [low, high] of its corners' projections (a box, so a little wide).
+void SeatSpan(const TopoDS_Shape& placed, const gp_Dir& along, double& low, double& high) {
+    Bnd_Box box; BRepBndLib::Add(placed, box);
+    double x0, y0, z0, x1, y1, z1; box.Get(x0, y0, z0, x1, y1, z1);
+    low = std::numeric_limits<double>::infinity(); high = -low;
+    for (int i = 0; i < 8; ++i) {
+        const gp_XYZ corner((i & 1) ? x1 : x0, (i & 2) ? y1 : y0, (i & 4) ? z1 : z0);
+        const double t = corner.Dot(along.XYZ());
+        low = std::min(low, t); high = std::max(high, t);
+    }
+}
+
+// Seat slice 2: the move (delta, applied on top of the part's place `local`) that lays the moving part's round axis on
+// the target's with the smallest turn, then slides the part along that axis from beyond the target to the first touch
+// and backs it off by `gap`. The slide steps by the two shapes' distance, so it can never pass through anything. If the
+// part would pass the target without touching (a peg through a through hole), its near end stops level with the
+// target's near end. False when a distance cannot be measured.
+bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoDS_Shape& target,
+    const gp_Ax1& axis, const gp_Ax1& targetAxis, double gap, bool& turned, gp_Trsf& delta) {
+    delta = gp_Trsf(); turned = false;
+    const gp_Vec from(axis.Direction());
+    gp_Vec to(targetAxis.Direction());
+    if (from.Dot(to) < 0) to.Reverse();   // a line has two ways along it: take the smaller turn
+    if (from.Dot(to) < 1.0 - 1e-12) {
+        gp_Quaternion rotation; rotation.SetRotation(from, to);
+        delta.SetRotation(rotation); turned = true;
+    }
+    const gp_Dir along = targetAxis.Direction();
+    gp_XYZ across = targetAxis.Location().XYZ() - axis.Location().Transformed(delta).XYZ();
+    across -= along.XYZ() * across.Dot(along.XYZ());   // onto the target's axis line
+    const auto moved = [&](double t) {
+        gp_Trsf move = delta; move.SetTranslationPart(gp_Vec(across + along.XYZ() * t));
+        return move;
+    };
+    double ml = 0, mh = 0, tl = 0, th = 0;
+    SeatSpan(shape.Located(TopLoc_Location(moved(0) * local)), along, ml, mh);
+    SeatSpan(target, along, tl, th);
+    if (!std::isfinite(ml) || !std::isfinite(mh) || !std::isfinite(tl) || !std::isfinite(th)) return false;
+    const double size = std::max(mh - ml, th - tl);
+    const double side = (ml + mh) / 2 >= (tl + th) / 2 ? 1.0 : -1.0;   // the part comes from the side it is on
+    const double tolerance = std::max(1e-9, size * 1e-9);
+    double t = side > 0 ? th - ml + size * 1e-3 : tl - mh - size * 1e-3;   // wholly beyond the target
+    bool touched = false;
+    for (int step = 0; step < 2000; ++step) {
+        BRepExtrema_DistShapeShape distance(shape.Located(TopLoc_Location(moved(t) * local)), target);
+        if (!distance.IsDone()) return false;
+        const double d = distance.Value();
+        if (d <= tolerance) { touched = true; break; }
+        t -= side * d;
+        if ((side > 0 && mh + t < tl) || (side < 0 && ml + t > th)) break;   // passed it without a touch
+    }
+    if (!touched) t = side > 0 ? th - ml : tl - mh;
+    t += side * gap;
+    delta = moved(t);
+    return true;
+}
 }
 
 bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, const std::string& targetEntity,
@@ -2810,42 +2881,56 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
         TopoDS_Face face, targetFace; gp_Pnt centre, targetCentre; gp_Dir outward, targetOutward; bool flat = false;
         if (!SeatFlatFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
                 face, centre, outward, flat)) return false;
-        if (!flat) { refusal = "not-flat"; return false; }
-        if (!SeatFlatFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
-                targetPresentation->LocalTransformation(), targetFace, targetCentre, targetOutward, flat)) return false;
-        if (!flat) { refusal = "target-not-flat"; return false; }
-        // The point must lie on the target face (in its plane, inside its outline).
-        {
-            const gp_Trsf toLocal = targetPresentation->LocalTransformation().Inverted();
-            const gp_Pnt local = worldPoint.Transformed(toLocal);
-            BRepAdaptor_Surface surface(targetFace, Standard_False);
-            const gp_Pln plane = surface.Plane();
-            Bnd_Box box; BRepBndLib::Add(targetFace, box);
-            const double size = box.IsVoid() ? 0 : std::sqrt(box.SquareExtent());
-            double u = 0, v = 0; ElSLib::Parameters(plane, local, u, v);
-            BRepClass_FaceClassifier inside(targetFace, gp_Pnt2d(u, v), std::max(Precision::Confusion(), size * 1e-9));
-            if (plane.Distance(local) > std::max(Precision::Confusion(), size * 1e-6)
-                || inside.State() == TopAbs_OUT) { refusal = "point-off-face"; return false; }
+        bool turned = false; gp_Trsf delta; bool roundSeat = false;
+        if (!flat) {
+            // Slice 2: a round face onto a round face lines the axes up and slides along them to the first touch.
+            gp_Ax1 axis, targetAxis; bool round = false, targetRound = false;
+            if (!SeatRoundFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
+                    axis, round)
+                || !SeatRoundFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
+                    targetPresentation->LocalTransformation(), targetAxis, targetRound)) return false;
+            if (!round || !targetRound) { refusal = "not-flat"; return false; }
+            if (!SeatRoundPlace(XCAFDoc_ShapeTool::GetShape(label), presentation->LocalTransformation(),
+                    XCAFDoc_ShapeTool::GetShape(targetLabel).Located(TopLoc_Location(targetPresentation->LocalTransformation())),
+                    axis, targetAxis, gap, turned, delta)) return false;
+            roundSeat = true;
         }
-        // The turn: the face's outward normal onto the opposite of the target's, the shortest way.
-        const gp_Vec from(outward), to(targetOutward.Reversed());
-        // Parallel within 1e-12 on the dot product (a tilt under about 1.4e-6 rad) counts as no turn: the faces then
-        // stay that far from parallel, far below what a part can show (review 8b55ccb1 item 5).
-        const bool turned = from.Dot(to) < 1.0 - 1e-12;
-        gp_Trsf delta;
-        if (turned) {
-            gp_Quaternion rotation;
-            if (from.Dot(to) < -1.0 + 1e-12) {
-                // Facing the same way: half a turn about any line in the face.
-                const gp_Vec helper = std::abs(outward.Z()) < 0.9 ? gp_Vec(0, 0, 1) : gp_Vec(1, 0, 0);
-                rotation.SetVectorAndAngle(from.Crossed(helper).Normalized(), M_PI);
-            } else {
-                rotation.SetRotation(from, to);
+        if (!roundSeat) {
+            if (!SeatFlatFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
+                    targetPresentation->LocalTransformation(), targetFace, targetCentre, targetOutward, flat)) return false;
+            if (!flat) { refusal = "target-not-flat"; return false; }
+            // The point must lie on the target face (in its plane, inside its outline).
+            {
+                const gp_Trsf toLocal = targetPresentation->LocalTransformation().Inverted();
+                const gp_Pnt local = worldPoint.Transformed(toLocal);
+                BRepAdaptor_Surface surface(targetFace, Standard_False);
+                const gp_Pln plane = surface.Plane();
+                Bnd_Box box; BRepBndLib::Add(targetFace, box);
+                const double size = box.IsVoid() ? 0 : std::sqrt(box.SquareExtent());
+                double u = 0, v = 0; ElSLib::Parameters(plane, local, u, v);
+                BRepClass_FaceClassifier inside(targetFace, gp_Pnt2d(u, v), std::max(Precision::Confusion(), size * 1e-9));
+                if (plane.Distance(local) > std::max(Precision::Confusion(), size * 1e-6)
+                    || inside.State() == TopAbs_OUT) { refusal = "point-off-face"; return false; }
             }
-            delta.SetRotation(rotation);
+            // The turn: the face's outward normal onto the opposite of the target's, the shortest way.
+            const gp_Vec from(outward), to(targetOutward.Reversed());
+            // Parallel within 1e-12 on the dot product (a tilt under about 1.4e-6 rad) counts as no turn: the faces then
+            // stay that far from parallel, far below what a part can show (review 8b55ccb1 item 5).
+            turned = from.Dot(to) < 1.0 - 1e-12;
+            if (turned) {
+                gp_Quaternion rotation;
+                if (from.Dot(to) < -1.0 + 1e-12) {
+                    // Facing the same way: half a turn about any line in the face.
+                    const gp_Vec helper = std::abs(outward.Z()) < 0.9 ? gp_Vec(0, 0, 1) : gp_Vec(1, 0, 0);
+                    rotation.SetVectorAndAngle(from.Crossed(helper).Normalized(), M_PI);
+                } else {
+                    rotation.SetRotation(from, to);
+                }
+                delta.SetRotation(rotation);
+            }
+            const gp_XYZ goal = worldPoint.XYZ() + gp_XYZ(targetOutward.XYZ()) * gap;
+            delta.SetTranslationPart(gp_Vec(goal - centre.Transformed(delta).XYZ()));   // delta has no move yet
         }
-        const gp_XYZ goal = worldPoint.XYZ() + gp_XYZ(targetOutward.XYZ()) * gap;
-        delta.SetTranslationPart(gp_Vec(goal - centre.Transformed(delta).XYZ()));   // delta has no move yet
         OrdinaryTransformChange request;
         request.label = label;
         request.presentation = presentation;
