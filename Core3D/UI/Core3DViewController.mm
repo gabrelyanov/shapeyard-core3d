@@ -7009,7 +7009,13 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
             }
             updates.push_back({label, picture.material, authoredTexture, picture.emissive});
         }
-        if (!doc->SaveObjectPBRMaterials(updates) || !transaction->CommitCommand()) {
+        // Clearing the last picture can restore the part's own finish.
+        // Retire that redundant face binding just as the palette does so
+        // the original parts of a Join can be edited again.
+        const bool saved = authoredTexture.IsNull()
+            ? doc->SaveFacePaletteMaterials(updates)
+            : doc->SaveObjectPBRMaterials(updates);
+        if (!saved || !transaction->CommitCommand()) {
             Core3DAbortCommandNoThrow(transaction);
             return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
                 @"The texture edit could not be saved.");

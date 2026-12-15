@@ -2371,8 +2371,8 @@ public:
         const std::vector<Handle(AIS_Shape)>&) noexcept;
     Standard_Boolean SaveObjectPBRMaterials(
         const std::vector<OcctPBRMaterialUpdate>& updates);
-    //! Face palette only. Restoring a Join's own material clears the override
-    //! in the same paint command, leaving the saved inputs editable.
+    //! Face palette and picture removal. Restoring a Join's own material
+    //! clears the override in the same command, leaving its inputs editable.
     Standard_Boolean SaveFacePaletteMaterials(
         const std::vector<OcctPBRMaterialUpdate>& updates);
     //! DEBUG seam for exercising aggregate occurrence limits with small valid
