@@ -177,6 +177,7 @@ private:
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepGProp.hxx>
 #include <GProp_GProps.hxx>
@@ -2758,6 +2759,36 @@ bool Core3DViewer::holeAnchor(const std::string& entity, std::uint32_t faceIndex
     }catch(...){return false;}
 }
 
+namespace {
+// Hole place: a flat face's frame (on its plane, X along the longest straight side of the outer outline; a disc: the
+// plane's own X) and the outer outline's limits in it. False (and nothing set) for a face that is not flat.
+bool HoleFaceFrame(const TopoDS_Face& face, gp_Ax3& frame, double& x0, double& x1, double& y0, double& y1) {
+    BRepAdaptor_Surface surface(face, Standard_True);
+    if (surface.GetType() != GeomAbs_Plane) return false;
+    const TopoDS_Wire outer = BRepTools::OuterWire(face);
+    if (outer.IsNull()) return false;
+    const gp_Pln plane = surface.Plane();
+    gp_Dir along = plane.XAxis().Direction();
+    double longest = 0;
+    for (TopExp_Explorer e(outer, TopAbs_EDGE); e.More(); e.Next()) {
+        const TopoDS_Edge& edge = TopoDS::Edge(e.Current());
+        if (BRep_Tool::Degenerated(edge)) continue;
+        BRepAdaptor_Curve curve(edge);
+        if (curve.GetType() != GeomAbs_Line) continue;
+        const double length = std::abs(curve.LastParameter() - curve.FirstParameter());
+        if (length > longest) { longest = length; along = curve.Line().Direction(); }
+    }
+    const gp_Dir normal = plane.Axis().Direction();
+    if (std::abs(along.Dot(normal)) > 1e-9) return false;
+    frame = gp_Ax3(plane.Location(), normal, along);
+    gp_Trsf toFace; toFace.SetTransformation(frame);
+    Bnd_Box box; BRepBndLib::AddOptimal(outer.Moved(TopLoc_Location(toFace)), box, Standard_False, Standard_False);
+    if (box.IsVoid()) return false;
+    double z0, z1; box.Get(x0, y0, z0, x1, y1, z1);
+    return true;
+}
+}
+
 bool Core3DViewer::holeSnap(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldTapped, double reach,
     gp_Pnt& worldPoint, int& kind) noexcept {
     kind = 0;
@@ -2770,32 +2801,12 @@ bool Core3DViewer::holeSnap(const std::string& entity, std::uint32_t faceIndex, 
         if (faceIndex >= std::uint32_t(faces.Extent())) return false;
         worldPoint = worldTapped;
         const TopoDS_Face face = TopoDS::Face(faces(int(faceIndex) + 1));
-        BRepAdaptor_Surface surface(face, Standard_True);
-        if (surface.GetType() != GeomAbs_Plane) return true;   // a curved wall has no middle lines
-        const TopoDS_Wire outer = BRepTools::OuterWire(face);
-        if (outer.IsNull()) return true;
+        gp_Ax3 frame; double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        if (!HoleFaceFrame(face, frame, x0, x1, y0, y1)) return true;   // a curved wall has no middle lines
         const gp_Trsf toWorld = presentation->LocalTransformation();
         const double scale = std::abs(toWorld.ScaleFactor());
         if (!(scale > 0)) return false;
-        // The two side directions: along the longest straight side of the outer outline (a disc: the plane's own).
-        const gp_Pln plane = surface.Plane();
-        gp_Dir along = plane.XAxis().Direction();
-        double longest = 0;
-        for (TopExp_Explorer e(outer, TopAbs_EDGE); e.More(); e.Next()) {
-            const TopoDS_Edge& edge = TopoDS::Edge(e.Current());
-            if (BRep_Tool::Degenerated(edge)) continue;
-            BRepAdaptor_Curve curve(edge);
-            if (curve.GetType() != GeomAbs_Line) continue;
-            const double length = std::abs(curve.LastParameter() - curve.FirstParameter());
-            if (length > longest) { longest = length; along = curve.Line().Direction(); }
-        }
-        const gp_Dir normal = plane.Axis().Direction();
-        if (std::abs(along.Dot(normal)) > 1e-9) return true;
-        gp_Trsf toFace; toFace.SetTransformation(gp_Ax3(plane.Location(), normal, along));
-        // The middle of the OUTER outline: holes and rounded corners inside it do not move it.
-        Bnd_Box box; BRepBndLib::AddOptimal(outer.Moved(TopLoc_Location(toFace)), box, Standard_False, Standard_False);
-        if (box.IsVoid()) return true;
-        double x0, y0, z0, x1, y1, z1; box.Get(x0, y0, z0, x1, y1, z1);
+        gp_Trsf toFace; toFace.SetTransformation(frame);
         const gp_Pnt tapped = worldTapped.Transformed(toWorld.Inverted()).Transformed(toFace);
         const double local = reach / scale;
         double x = tapped.X(), y = tapped.Y(); int snapped = 0;
@@ -2808,6 +2819,62 @@ bool Core3DViewer::holeSnap(const std::string& entity, std::uint32_t faceIndex, 
         if (inside.State() != TopAbs_IN) return true;
         worldPoint = onFace.Transformed(toWorld);
         kind = snapped;
+        return true;
+    } catch (...) { return false; }
+}
+
+bool Core3DViewer::holePlaceFrame(const std::string& entity, std::uint32_t faceIndex, gp_Ax3& worldFrame,
+    double& x0, double& x1, double& y0, double& y1) noexcept {
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull()) return false;
+    try {
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation; TDF_Label label;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
+        TopTools_IndexedMapOfShape faces; TopExp::MapShapes(XCAFDoc_ShapeTool::GetShape(label), TopAbs_FACE, faces);
+        if (faceIndex >= std::uint32_t(faces.Extent())) return false;
+        gp_Ax3 frame;
+        if (!HoleFaceFrame(TopoDS::Face(faces(int(faceIndex) + 1)), frame, x0, x1, y0, y1)) return false;
+        const gp_Trsf toWorld = presentation->LocalTransformation();
+        const double scale = std::abs(toWorld.ScaleFactor());
+        if (!(scale > 0)) return false;
+        worldFrame = frame.Transformed(toWorld);
+        x0 *= scale; x1 *= scale; y0 *= scale; y1 *= scale;
+        return true;
+    } catch (...) { return false; }
+}
+
+bool Core3DViewer::holeFits(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldCentre, double radius,
+    std::string& refusal) noexcept {
+    refusal = "invalid";
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull() || !(radius > 0) || !std::isfinite(radius))
+        return false;
+    try {
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation; TDF_Label label;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
+        TopTools_IndexedMapOfShape faces; TopExp::MapShapes(XCAFDoc_ShapeTool::GetShape(label), TopAbs_FACE, faces);
+        if (faceIndex >= std::uint32_t(faces.Extent())) return false;
+        const TopoDS_Face face = TopoDS::Face(faces(int(faceIndex) + 1));
+        const gp_Trsf toWorld = presentation->LocalTransformation();
+        const double scale = std::abs(toWorld.ScaleFactor());
+        if (!(scale > 0)) return false;
+        const gp_Pnt centre = worldCentre.Transformed(toWorld.Inverted());
+        const double r = radius / scale;
+        const double tolerance = std::max(1e-9, r * 1e-9);
+        BRepClass_FaceClassifier inside(face, centre, Precision::Confusion());
+        if (inside.State() != TopAbs_IN) { refusal = "past-edge"; return false; }
+        // The whole circle on material: no outline of the face nearer to the centre than the radius.
+        const TopoDS_Wire outer = BRepTools::OuterWire(face);
+        const TopoDS_Vertex point = BRepBuilderAPI_MakeVertex(centre);
+        for (TopExp_Explorer w(face, TopAbs_WIRE); w.More(); w.Next()) {
+            BRepExtrema_DistShapeShape distance(point, w.Current());
+            if (!distance.IsDone()) return false;
+            if (distance.Value() < r - tolerance) {
+                refusal = w.Current().IsSame(outer) ? "past-edge" : "hits-hole";
+                return false;
+            }
+        }
+        refusal.clear();
         return true;
     } catch (...) { return false; }
 }

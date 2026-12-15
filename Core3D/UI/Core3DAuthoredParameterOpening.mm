@@ -1537,6 +1537,35 @@ static NSString *sLastBakedBooleanPreviewRefusal = @"";
     } catch (...) { return nil; }
 }
 
+- (nullable NSArray<NSNumber *> *)holePlaceFrameForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return nil;
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        gp_Ax3 frame; double x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        if (!viewer || !viewer->holePlaceFrame(entity.UTF8String ?: "", faceIndex, frame, x0, x1, y0, y1)) return nil;
+        const gp_Pnt o = frame.Location(); const gp_Dir u = frame.XDirection(), v = frame.YDirection();
+        return @[@(o.X()), @(o.Y()), @(o.Z()), @(u.X()), @(u.Y()), @(u.Z()), @(v.X()), @(v.Y()), @(v.Z()),
+                 @(x0), @(x1), @(y0), @(y1)];
+    } catch (...) { return nil; }
+}
+
+- (nullable NSString *)holeFitRefusalForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
+    pointX:(double)x y:(double)y z:(double)z radius:(double)radius {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]
+        || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(radius)) return @"invalid";
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        std::string refusal;
+        if (!viewer) return @"invalid";
+        if (viewer->holeFits(entity.UTF8String ?: "", faceIndex, gp_Pnt(x, y, z), radius, refusal)) return nil;
+        return [NSString stringWithUTF8String:refusal.c_str()] ?: @"invalid";
+    } catch (...) { return @"invalid"; }
+}
+
 - (BOOL)showRampPreviewOnEntity:(NSString *)entity brepBytes:(NSData *)bytes {
     if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class] || entity.length == 0
         || ![bytes isKindOfClass:NSData.class] || bytes.length == 0)

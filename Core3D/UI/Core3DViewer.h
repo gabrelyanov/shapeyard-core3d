@@ -591,6 +591,14 @@ namespace core3d {
     //! kind: 0 no snap, 1 onto one middle line, 2 onto the middle of the face. Reads only; changes nothing.
     bool holeSnap(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldTapped, double reach,
         gp_Pnt& worldPoint, int& kind) noexcept;
+    //! Hole place step 2: the flat face's frame in world space (origin on its plane, X along its longest straight outer
+    //! side, Z its normal) and the outer outline's limits along X and Y in world units. False for a face that is not flat.
+    bool holePlaceFrame(const std::string& entity, std::uint32_t faceIndex, gp_Ax3& worldFrame,
+        double& x0, double& x1, double& y0, double& y1) noexcept;
+    //! Hole place point 5: true when a hole of `radius` (world units) centred at `worldCentre` lies wholly on the face's
+    //! material; else refusal "past-edge" (off the face or over its outer edge) or "hits-hole" (into a hole of the face).
+    bool holeFits(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldCentre, double radius,
+        std::string& refusal) noexcept;
     //! Seat (release 3): turn and move `entity` so its flat face `faceIndex` lies against the flat
     //! face `targetFaceIndex` of `targetEntity`, normals opposed, the face's centre on `worldPoint`
     //! (world, document units) lifted `gap` off the target face. Turns only as far as needed.

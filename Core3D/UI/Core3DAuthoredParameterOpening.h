@@ -518,6 +518,15 @@ __attribute__((objc_subclassing_restricted))
 - (nullable NSArray<NSNumber *> *)holeSnapPointForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
     pointX:(double)x y:(double)y z:(double)z reach:(double)reach
     NS_SWIFT_NAME(holeSnapPoint(entity:faceIndex:pointX:y:z:reach:));
+//! Hole place step 2: [ox, oy, oz, ux, uy, uz, vx, vy, vz, x0, x1, y0, y1]: the flat face's frame (origin, its two side
+//! directions u and v, world) and its outer outline's limits along u and v (world units). Nil for a face that is not flat.
+- (nullable NSArray<NSNumber *> *)holePlaceFrameForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
+    NS_SWIFT_NAME(holePlaceFrame(entity:faceIndex:));
+//! Hole place: nil when a hole of `radius` at (x, y, z) lies wholly on the face's material, else why not:
+//! "past-edge", "hits-hole" or "invalid".
+- (nullable NSString *)holeFitRefusalForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
+    pointX:(double)x y:(double)y z:(double)z radius:(double)radius
+    NS_SWIFT_NAME(holeFitRefusal(entity:faceIndex:pointX:y:z:radius:));
 //! True when the part is a Join, Cut or Overlap result that keeps its originals.
 - (BOOL)isBooleanResultEntity:(NSString *)entity NS_SWIFT_NAME(isBooleanResult(entity:));
 //! Fix list A4: true while the part keeps the Hole tool's saved hole (one Hole size can resize and a Ramp
