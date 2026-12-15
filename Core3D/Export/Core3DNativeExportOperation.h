@@ -65,6 +65,11 @@ NS_SWIFT_SENDABLE
 @property(nonatomic, readonly, copy) NSURL *primaryURL;
 @property(nonatomic, readonly, copy) NSURL *packageRootURL;
 @property(nonatomic, readonly, copy) NSURL *cleanupURL;
+//! STL only: for each part written, in file order, its entity identifier
+//! ("entity"), its first triangle in the file ("first", 0-based), how many
+//! triangles it has there ("count") and whether the model holds it closed
+//! ("closedInModel"), so the written file can be checked part by part.
+@property(nonatomic, readonly, copy, nullable) NSArray<NSDictionary<NSString *, id> *> *stlParts;
 
 - (instancetype)init NS_UNAVAILABLE;
 

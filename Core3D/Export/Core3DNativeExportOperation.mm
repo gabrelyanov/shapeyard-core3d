@@ -136,7 +136,17 @@ constexpr std::uint64_t kMaximumSTLArtifactBytes =
 constexpr std::uint64_t kMaximumSTEPArtifactBytes =
     256ULL * 1024ULL * 1024ULL;
 
+// Print sprint (pass 15 Dec 14:00 change B): which triangles of the written STL
+// belong to which part, so the app can check each part on its own range.
+struct STLPartRange {
+    std::string entity;
+    std::int64_t first = 0;
+    std::int64_t count = 0;
+    bool closedInModel = true;
+};
+
 struct NativeExportState {
+    std::vector<STLPartRange> stlPartRanges;
     std::string snapshotPath;
     std::string snapshotCleanupPath;
     std::string packageRootPath;
@@ -1704,7 +1714,9 @@ Handle(Poly_Triangulation) BuildBinarySTLMesh(
     const TopoDS_Shape& shape,
     const double millimetersPerUnit,
     const std::shared_ptr<NativeExportState>& state,
-    const Message_ProgressRange& progress) {
+    const Message_ProgressRange& progress,
+    const std::vector<std::int64_t>* facesPerPart = nullptr,
+    std::vector<STLPartRange>* ranges = nullptr) {
     Message_ProgressScope buildScope(progress, "Flatten STL mesh", 2);
     std::int64_t nodeCount = 0;
     std::int64_t triangleCount = 0;
@@ -1766,6 +1778,23 @@ Handle(Poly_Triangulation) BuildBinarySTLMesh(
         Standard_False);
     Standard_Integer nodeOffset = 0;
     Standard_Integer triangleOffset = 0;
+    // The compound's faces come part after part, in the order of its children;
+    // facesPerPart says where each part ends (change B).
+    const bool tracksParts = facesPerPart != nullptr && ranges != nullptr
+        && ranges->size() == facesPerPart->size();
+    std::size_t part = 0;
+    std::int64_t facesLeftInPart = tracksParts && !facesPerPart->empty() ? (*facesPerPart)[0] : 0;
+    const auto closeParts = [&] {
+        while (tracksParts && part < facesPerPart->size() && facesLeftInPart == 0) {
+            (*ranges)[part].count = triangleOffset - (*ranges)[part].first;
+            ++part;
+            if (part < facesPerPart->size()) {
+                (*ranges)[part].first = triangleOffset;
+                facesLeftInPart = (*facesPerPart)[part];
+            }
+        }
+    };
+    if (tracksParts && !ranges->empty()) { (*ranges)[0].first = 0; closeParts(); }
     for (TopExp_Explorer faceExplorer(shape, TopAbs_FACE);
          faceExplorer.More();
          faceExplorer.Next()) {
@@ -1865,7 +1894,9 @@ Handle(Poly_Triangulation) BuildBinarySTLMesh(
                     nodeOffset + third));
         }
         nodeOffset += triangulation->NbNodes();
+        if (tracksParts) { --facesLeftInPart; closeParts(); }
     }
+    if (tracksParts && part != facesPerPart->size()) { ranges->clear(); }
     if (triangleOffset <= 0) {
         throw NativeExportFailure(
             Core3DNativeExportErrorNoGeometry,
@@ -3747,12 +3778,35 @@ NativeExportResult RunNativeExport(
                     whole.Next(5),
                     "Binary STL export",
                     2);
+                // Per part: its entity, how many faces it has (in the compound's
+                // order) and whether the model already holds it closed (every
+                // face in a shell whose every edge has two faces).
+                std::vector<std::int64_t> facesPerPart;
+                std::vector<STLPartRange> partRanges;
+                for (Standard_Integer index = 1; index <= rootLabels.Length(); ++index) {
+                    const TopoDS_Shape partShape = shapeTool->GetShape(rootLabels.Value(index));
+                    STLPartRange range;
+                    range.entity = document->EntityIdentifierForLabel(rootLabels.Value(index));
+                    std::int64_t faces = 0, facesInShells = 0;
+                    for (TopExp_Explorer f(partShape, TopAbs_FACE); f.More(); f.Next()) { ++faces; }
+                    for (TopExp_Explorer sh(partShape, TopAbs_SHELL); sh.More(); sh.Next()) {
+                        const TopoDS_Shell shell = TopoDS::Shell(sh.Current());
+                        if (!BRep_Tool::IsClosed(shell)) { range.closedInModel = false; }
+                        for (TopExp_Explorer f(shell, TopAbs_FACE); f.More(); f.Next()) { ++facesInShells; }
+                    }
+                    if (facesInShells != faces) { range.closedInModel = false; }
+                    facesPerPart.push_back(faces);
+                    partRanges.push_back(range);
+                }
                 const Handle(Poly_Triangulation) stlMesh =
                     BuildBinarySTLMesh(
                         compound,
                         millimetersPerUnit,
                         state,
-                        stlScope.Next(1));
+                        stlScope.Next(1),
+                        &facesPerPart,
+                        &partRanges);
+                state->stlPartRanges = partRanges;
                 const OSD_Path outputPath(
                     TCollection_AsciiString(state->primaryPath.c_str()));
                 const bool writerSucceeded = RWStl::WriteBinary(
@@ -4378,6 +4432,7 @@ bool DebugMeshSavedGroupPrivateSurfaces(const TopoDS_Shape& shape) noexcept {
 @property(nonatomic, readwrite, copy) NSURL *primaryURL;
 @property(nonatomic, readwrite, copy) NSURL *packageRootURL;
 @property(nonatomic, readwrite, copy) NSURL *cleanupURL;
+@property(nonatomic, readwrite, copy, nullable) NSArray<NSDictionary<NSString *, id> *> *stlParts;
 
 - (instancetype)initWithPrimaryURL:(NSURL *)primaryURL
                      packageRootURL:(NSURL *)packageRootURL
@@ -4650,6 +4705,18 @@ bool DebugMeshSavedGroupPrivateSurfaces(const TopoDS_Shape& shape) noexcept {
                         initWithPrimaryURL:primaryURL
                         packageRootURL:packageRootURL
                         cleanupURL:cleanupURL];
+                if (!state->stlPartRanges.empty()) {
+                    NSMutableArray<NSDictionary<NSString *, id> *> *parts = [NSMutableArray array];
+                    for (const STLPartRange& range : state->stlPartRanges) {
+                        [parts addObject:@{
+                            @"entity": [NSString stringWithUTF8String:range.entity.c_str()] ?: @"",
+                            @"first": @(range.first),
+                            @"count": @(range.count),
+                            @"closedInModel": @(range.closedInModel),
+                        }];
+                    }
+                    artifact.stlParts = parts;
+                }
                 completionCopy(artifact, nil);
                 return;
             }
