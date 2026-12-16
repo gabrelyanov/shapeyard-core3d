@@ -372,6 +372,7 @@ namespace core3d {
         std::map<std::string,bool> debugSavedCutSourceViewerQualification(const CylindricalCutSnapshot&,
             const ObjectFrameIdentity&,std::uint64_t,std::uint32_t,std::uint32_t);
     bool debugSetCutDisplayCoefficient(double coefficient,bool pending) noexcept;
+    NSString *debugAppendCrossAxisSavedHole(const std::string& entity,int axis,double a,double b,double radiusMM);
 #endif
     std::shared_ptr<NativeSolidWork> prepareCylindricalCut(const CylindricalCutSnapshot&,
         const std::optional<cylindrical_cut::CreateEdit>&,const std::optional<cylindrical_cut::RadiusEdit>&,

@@ -10953,6 +10953,59 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutRingEdit(con
 }
 
 #if DEBUG
+NSString *Core3DViewer::debugAppendCrossAxisSavedHole(const std::string& entity,int axis,double a,double b,double r) {
+    if(!NSThread.isMainThread||entity.empty()||entity.size()>128||axis<0||axis>2
+        ||!std::isfinite(a)||!std::isfinite(b)||!std::isfinite(r)||r<=0)return @"input";
+    if(myDoc.IsNull()||myDoc->Document().IsNull())return @"document";
+    const auto document=myDoc->Document();if(document->HasOpenCommand()||!canBeginCommittedEdit())return @"busy";
+    const auto abort=[&]{try{if(document->HasOpenCommand())document->AbortCommand();}catch(...) {}};
+    try {
+        namespace rb=retained_boolean;namespace rs=retained_solid;namespace ab=analytic_boolean;
+        const auto shapes=XCAFDoc_DocumentTool::ShapeTool(document->Main());if(shapes.IsNull())return @"document";
+        TDF_LabelSequence roots;shapes->GetFreeShapes(roots);if(roots.Length()>50000)return @"budget";
+        TDF_Label target;for(int i=1;i<=roots.Length();++i)if(myDoc->EntityIdentifierForLabel(roots.Value(i))==entity){
+            if(!target.IsNull())return @"entity";target=roots.Value(i);}
+        OcctCylindricalCutProgramSource source;
+        if(target.IsNull()||!myDoc->CaptureCylindricalCutProgramSource(target,source))return @"source";
+        rb::Program original;
+        if(const auto* legacy=std::get_if<rs::Envelope>(&source.recipe)){
+            if(!rb::Promote(*legacy,original))return @"record";
+        }else original=std::get<rb::Program>(source.recipe);
+        if(original.codecMinor!=1||original.steps.size()!=1||!original.filletSteps.empty()
+            ||original.steps[0].operand.kind!=ab::OperandKind::Cylinder
+            ||static_cast<int>(original.steps[0].operand.axis)==axis)return @"record";
+        const double mm=original.source.metersPerUnit*1000;
+        cylindrical_cut::CreateEdit create;create.axis=static_cast<ab::Axis>(axis);create.worldRadiusMM=r;
+        create.localCenter=axis==0?std::array<double,3>{0,a/mm,b/mm}:
+            axis==1?std::array<double,3>{a/mm,0,b/mm}:std::array<double,3>{a/mm,b/mm,0};
+        // Keep the real append's value transition and paired-write gate; bypass only viewer clearance/build.
+        const rb::ProgramEdit edit=rb::AppendBore{create};
+        const auto change=rb::Apply(source.recipe,edit,source.effectiveMM);if(!change)return @"record";
+        const auto& program=std::get<rb::Program>(change->recipe);const auto& bore=program.steps.back().operand;
+        Bnd_Box box;BRepBndLib::AddOptimal(source.original.shape,box,Standard_False,Standard_False);
+        if(box.IsVoid()||box.IsWhole()||box.IsOpen())return @"bounds";
+        std::array<double,6> bounds{};box.Get(bounds[0],bounds[1],bounds[2],bounds[3],bounds[4],bounds[5]);
+        const double margin=std::max(1/mm,2*bore.radius),length=bounds[axis+3]-bounds[axis]+2*margin;
+        auto point=bore.point;point[axis]=bounds[axis]-margin;
+        const gp_Dir direction(axis==0?1:0,axis==1?1:0,axis==2?1:0);
+        const TopoDS_Shape tool=BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(point[0],point[1],point[2]),direction),bore.radius,length).Shape();
+        // Cut only a detached copy: the retained base and the Undo shape stay untouched.
+        BRepBuilderAPI_Copy copy(source.original.shape,Standard_True,Standard_False);if(!copy.IsDone())return @"copy";
+        BRepAlgoAPI_Cut cut(copy.Shape(),tool);if(!cut.IsDone()||cut.Shape().IsNull())return @"cut";
+        TopExp_Explorer solids(cut.Shape(),TopAbs_SOLID);if(!solids.More())return @"solid";
+        const TopoDS_Shape finished=solids.Current();solids.Next();
+        if(solids.More()||finished.Orientation()!=TopAbs_FORWARD||!BRepCheck_Analyzer(finished).IsValid())return @"solid";
+        GProp_GProps before,after;BRepGProp::VolumeProperties(source.original.shape,before);BRepGProp::VolumeProperties(finished,after);
+        if(!(after.Mass()>0&&after.Mass()<before.Mass()))return @"cut";
+        auto payload=std::make_shared<rs::Payload>();payload->envelope=change->recipe;payload->bytes=change->newBytes;payload->base=source.base;
+        document->NewCommand();if(!document->HasOpenCommand())return @"command";
+        const bool staged=myDoc->StageCylindricalCutReplacement(source.original,finished,payload,edit);
+        if(!Core3DValidateRetainedSolidDocument(document)){abort();return @"invalid";}
+        if(!staged){abort();return @"stage";}
+        if(!document->CommitCommand()){abort();return @"commit";}
+    }catch(...){abort();return @"exception";}
+    const bool displayed=redrawDocument();myDoc->NotifyChanges();return displayed?nil:@"display";
+}
 std::map<std::string,bool> Core3DViewer::debugSavedCutSourceViewerQualification(const CylindricalCutSnapshot& original,
     const ObjectFrameIdentity& identity,std::uint64_t presentation,std::uint32_t width,std::uint32_t height) {
     if(!NSThread.isMainThread||myContext.IsNull()||myDoc.IsNull())return {{"fixture",false}};

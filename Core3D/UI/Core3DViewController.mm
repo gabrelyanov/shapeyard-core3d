@@ -6484,6 +6484,14 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
             @"program":[NSData dataWithBytes:source.recipeBytes.data() length:source.recipeBytes.size()]};
     }catch(...){return nil;}
 }
+- (NSString *)debugAppendCrossAxisSavedHoleForEntity:(NSString *)entity axis:(NSInteger)axis
+    firstCenterMM:(double)a secondCenterMM:(double)b radiusMM:(double)r {
+    if(!NSThread.isMainThread||!GLController||!GLController.viewer||!entity.length||entity.length>128
+        ||axis<0||axis>2||!std::isfinite(a)||!std::isfinite(b)||!std::isfinite(r)||r<=0)return @"input";
+    if(![self core3d_canBeginCommittedEdit])return @"busy";
+    NSString *refusal=GLController.viewer->debugAppendCrossAxisSavedHole(entity.UTF8String?:"",int(axis),a,b,r);
+    [GLController requestRender];return refusal;
+}
 - (NSDictionary<NSString *,id> *)debugCylindricalCutHoleFaces:(NSString *)entity {
     if(!NSThread.isMainThread||!GLController||!GLController.viewer||!entity||entity.length>128)return nil;
     try {

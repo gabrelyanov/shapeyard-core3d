@@ -1642,6 +1642,10 @@ __attribute__((objc_subclassing_restricted))
 //! Read-only whole-program observation: complete recipe bytes, stable bore
 //! values and independent geometry evidence. No edit or selection authority.
 - (nullable NSDictionary<NSString *,id> *)debugCylindricalCutProgramEvidence:(NSString *)entity NS_SWIFT_NAME(debugCylindricalCutProgramEvidence(_:));
+//! Test-only two-bore fixture: retain the existing base/record, bypassing bore clearance admission.
+- (nullable NSString *)debugAppendCrossAxisSavedHoleForEntity:(NSString *)entity axis:(NSInteger)axis
+    firstCenterMM:(double)a secondCenterMM:(double)b radiusMM:(double)r
+    NS_SWIFT_NAME(debugAppendCrossAxisSavedHole(entity:axis:firstCenterMM:secondCenterMM:radiusMM:));
 //! Bounded DEBUG read-only observation of the ACTUAL BRep cylindrical hole
 //! faces: kernel-measured axis/location/radius/trim extents/orientation plus
 //! topology validity, independent of any stored recipe value; the production
