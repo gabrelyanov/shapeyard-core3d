@@ -3108,42 +3108,60 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
         GProp_GProps shared; BRepGProp::VolumeProperties(common.Shape(), shared);
         return std::abs(shared.Mass()) > volumeTolerance ? 1 : 0;
     };
+    // Repair B (review FABLE-REVIEW-4b72d74a): the slide has a clock (1.5 s) and step limits; when either runs out it
+    // refuses, never reports success. Inside a hole with little play the distance steps are as small as the play, so
+    // after 16 of them it goes on with the overlap scan, whose stride does not depend on the play.
+    const auto started = std::chrono::steady_clock::now();
+    const auto late = [&] { return std::chrono::steady_clock::now() - started > std::chrono::milliseconds(1500); };
     double t = side > 0 ? th - ml + size * 1e-3 : tl - mh - size * 1e-3;   // wholly beyond the target
-    bool touched = false;
-    for (int step = 0; step < 2000; ++step) {
+    bool touched = false, slow = true;
+    for (int step = 0; step < 16; ++step) {
         BRepExtrema_DistShapeShape distance(shape.Located(TopLoc_Location(moved(t) * local)), target);
         if (!distance.IsDone()) return false;
         const double d = distance.Value();
-        if (d <= tolerance) { touched = true; break; }
+        if (d <= tolerance) { touched = true; slow = false; break; }
         t -= side * d;
-        if (passed(t)) break;   // passed it without a touch
+        if (passed(t)) { slow = false; break; }   // passed it without a touch
+        if (late()) return false;
     }
+    // From a place that overlaps nothing, step on by a fixed stride until the parts would overlap, then halve back to
+    // where they first touch. 1: found (t set); 0: passed the target with no overlap; -1: cannot tell or out of time.
+    const auto scanFrom = [&](double free) -> int {
+        const double stride = size / 64;
+        for (int step = 0; step < 512; ++step) {
+            if (late()) return -1;
+            const double next = free - side * stride;
+            if (passed(next)) return 0;
+            const int o = overlaps(next);
+            if (o < 0) return -1;
+            if (o == 0) { free = next; continue; }
+            double blocked = next;
+            for (int half = 0; half < 48 && std::abs(blocked - free) > tolerance; ++half) {
+                if (late()) return -1;
+                const double middle = (free + blocked) / 2;
+                const int m = overlaps(middle);
+                if (m < 0) return -1;
+                (m == 0 ? free : blocked) = middle;
+            }
+            t = free;
+            return 1;
+        }
+        return -1;   // the steps ran out: refuse
+    };
     if (touched) {
         // A touch from the side only: going on a little overlaps nothing, so scan on and find where overlap starts.
         const double nudge = std::max(tolerance * 10, size * 1e-6);
-        int ahead = overlaps(t - side * nudge);
+        const int ahead = overlaps(t - side * nudge);
         if (ahead < 0) return false;
         if (ahead == 0) {
-            touched = false;
-            double free = t;
-            const double stride = size / 64;
-            for (int step = 0; step < 256; ++step) {
-                const double next = free - side * stride;
-                if (passed(next)) break;
-                const int o = overlaps(next);
-                if (o < 0) return false;
-                if (o == 0) { free = next; continue; }
-                double blocked = next;
-                for (int half = 0; half < 48 && std::abs(blocked - free) > tolerance; ++half) {
-                    const double middle = (free + blocked) / 2;
-                    const int m = overlaps(middle);
-                    if (m < 0) return false;
-                    (m == 0 ? free : blocked) = middle;
-                }
-                t = free; touched = true;
-                break;
-            }
+            const int found = scanFrom(t);
+            if (found < 0) return false;
+            touched = found == 1;
         }
+    } else if (slow) {
+        const int found = scanFrom(t);
+        if (found < 0) return false;
+        touched = found == 1;
     }
     if (!touched) t = side > 0 ? th - ml : tl - mh;
     t += side * gap;
