@@ -6,6 +6,7 @@
 //
 
 #include "ObjectInteractor.hpp"
+#include "CopyFaceFinishes.hpp"
 #include <os/log.h>
 #include "OrdinaryEditController.hpp"
 #include "../OCCTKit/ReceiptRecord.hxx"
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRep_Tool.hxx>
+#include <BRepTools.hxx>
 #include <Poly_ListOfTriangulation.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Poly_TriangulationParameters.hxx>
@@ -82,162 +84,45 @@ int g_duplicatePlainBits = 0;
 int g_duplicateFinishStep = 0;
 #if DEBUG
 #define CORE3D_DUPLICATE_STEP(n) (::core3d::g_duplicateLastStep = (n))
-#define CORE3D_DUPLICATE_FINISH(n) (::core3d::g_duplicateFinishStep = (n))
 #else
 #define CORE3D_DUPLICATE_STEP(n) ((void)0)
-#define CORE3D_DUPLICATE_FINISH(n) ((void)0)
 #endif
 	namespace {
-enum class FaceCopyTool { Duplicate, Mirror };
-
 Standard_Boolean CaptureDuplicateFaceFinishes(
     const Handle(OcctDocument)& theOwner,
     const TDF_Label& theDefinition,
     const Standard_Size theMaximumLabels,
-    const FaceCopyTool theTool,
     std::vector<LinearArrayFaceFinish>& theFinishes) noexcept
 {
-    theFinishes.clear();
-    CORE3D_DUPLICATE_FINISH(1);
-    try {
-        OCC_CATCH_SIGNALS
-        const Handle(TDocStd_Document) theDocument = theOwner.IsNull()
-            ? Handle(TDocStd_Document)() : theOwner->Document();
-        if (theDocument.IsNull() || theDefinition.IsNull()
-            || theDefinition.Data() != theDocument->GetData()
-            || theMaximumLabels == 0) return Standard_False;
-        const auto aShapeTool = XCAFDoc_DocumentTool::ShapeTool(theDocument->Main());
-        if (aShapeTool.IsNull()) return Standard_False;
-        const Handle(XCAFDoc_ColorTool) aColorTool =
-            XCAFDoc_DocumentTool::CheckColorTool(theDocument->Main())
-            ? XCAFDoc_DocumentTool::ColorTool(theDocument->Main())
-            : Handle(XCAFDoc_ColorTool)();
-        const Handle(XCAFDoc_LayerTool) aLayerTool =
-            XCAFDoc_DocumentTool::CheckLayerTool(theDocument->Main())
-            ? XCAFDoc_DocumentTool::LayerTool(theDocument->Main())
-            : Handle(XCAFDoc_LayerTool)();
-        std::unordered_set<const XCAFDoc_VisMaterial*> checkedPictures;
-        Standard_Size aLabelCount = 0;
-        for (TDF_ChildIterator anItem(theDefinition, Standard_False);
-             anItem.More(); anItem.Next()) {
-            if (++aLabelCount > theMaximumLabels) {
-                CORE3D_DUPLICATE_FINISH(3);
-                return Standard_False;
-            }
-            const TDF_Label& aLabel = anItem.Value();
-            if (!XCAFDoc_ShapeTool::IsSubShape(aLabel)) {
-                continue;
-            }
-            TDF_LabelSequence aLayers;
-            if (aLabel.IsNull()
-                || (!aColorTool.IsNull()
-                    && (aColorTool->IsSet(aLabel, XCAFDoc_ColorGen)
-                        || aColorTool->IsSet(aLabel, XCAFDoc_ColorSurf)
-                        || aColorTool->IsSet(aLabel, XCAFDoc_ColorCurv)
-                        || !XCAFDoc_ColorTool::IsVisible(aLabel)))
-                || (!aLayerTool.IsNull()
-                    && aLayerTool->GetLayers(aLabel, aLayers)
-                    && !aLayers.IsEmpty())) {
 #if DEBUG
-                g_duplicateFinishStep = aLabel.IsNull() ? 40
-                    : aColorTool.IsNull() ? 45
-                    : aColorTool->IsSet(aLabel, XCAFDoc_ColorGen) ? 41
-                    : aColorTool->IsSet(aLabel, XCAFDoc_ColorSurf) ? 42
-                    : aColorTool->IsSet(aLabel, XCAFDoc_ColorCurv) ? 43
-                    : !XCAFDoc_ColorTool::IsVisible(aLabel) ? 44 : 45;
+    return CaptureFaceFinishes(theOwner, theDefinition, theMaximumLabels, theFinishes, &g_duplicateFinishStep);
+#else
+    return CaptureFaceFinishes(theOwner, theDefinition, theMaximumLabels, theFinishes);
 #endif
-                return Standard_False;
-            }
-            const auto aVisual = XCAFDoc_VisMaterialTool::GetShapeMaterial(aLabel);
-            if (aVisual.IsNull()) continue;
-            const TopoDS_Shape aFace = XCAFDoc_ShapeTool::GetShape(aLabel);
-            XCAFDoc_VisMaterialPBR aPbr;
-            CORE3D_DUPLICATE_FINISH(5);
-            if (aFace.IsNull() || aFace.ShapeType() != TopAbs_FACE
-                || !aShapeTool->IsSubShape(theDefinition, aFace)
-                || !theOwner->TryPBRMaterialForLabel(aLabel, aPbr)
-                || !aPbr.EmissiveTexture.IsNull()
-                || !aPbr.MetallicRoughnessTexture.IsNull()
-                || !aPbr.OcclusionTexture.IsNull()
-                || !aPbr.NormalTexture.IsNull()
-                || aPbr.BaseColor.Alpha() != 1.0f) return Standard_False;
-            if (!aPbr.BaseColorTexture.IsNull()) {
-                // TryPBRMaterialForLabel checked local ownership on this face.
-                // Validate shared image data once per material, even on a part
-                // with the same picture applied to many faces.
-                if (theTool != FaceCopyTool::Duplicate) return Standard_False;
-                if (checkedPictures.insert(aVisual.get()).second
-                    && (!theOwner->SupportsScalarPBRMaterialEditingForLabel(aLabel)
-                        || !Core3DValidateAuthoredTexture(aPbr.BaseColorTexture)))
-                    return Standard_False;
-            }
-            const auto isUnit = [](const double value) {
-                return std::isfinite(value) && value >= 0.0 && value <= 1.0;
-            };
-            CORE3D_DUPLICATE_FINISH(6);
-            const auto& aColor = aPbr.BaseColor.GetRGB();
-            if (!isUnit(aColor.Red()) || !isUnit(aColor.Green())
-                || !isUnit(aColor.Blue()) || !isUnit(aPbr.Metallic)
-                || !isUnit(aPbr.Roughness) || !std::isfinite(aPbr.RefractionIndex)
-                || aPbr.RefractionIndex < 1.0f || aPbr.RefractionIndex > 3.0f)
-                return Standard_False;
-            for (int axis = 0; axis < 3; ++axis)
-                if (!std::isfinite(aPbr.EmissiveFactor[axis])
-                    || aPbr.EmissiveFactor[axis] < 0.0f
-                    || aPbr.EmissiveFactor[axis] > 65504.0f) return Standard_False;
+}
 
-            // SaveObjectPBRMaterials writes this canonical opaque form.
-            // Refuse imported/custom culling, alpha or Common definitions rather
-            // than silently converting them during the independent copy.
-            CORE3D_DUPLICATE_FINISH(8);
-            Handle(XCAFDoc_VisMaterial) aCanonical = new XCAFDoc_VisMaterial();
-            aCanonical->SetPbrMaterial(aPbr);
-            auto common = aCanonical->ConvertToCommonMaterial();
-            // On reopen Common and PBR can have distinct handles for the same
-            // bytes. Their IDs and bytes were checked above. IsEqual compares
-            // handles, so use the actual Common handle for that slot.
-            if (!aPbr.BaseColorTexture.IsNull())
-                common.DiffuseTexture = aVisual->CommonMaterial().DiffuseTexture;
-            aCanonical->SetCommonMaterial(common);
-            aCanonical->SetAlphaMode(Graphic3d_AlphaMode_Opaque, 0.5f);
-            aCanonical->SetFaceCulling(Graphic3d_TypeOfBackfacingModel_Auto);
-            if (!aVisual->IsEqual(aCanonical)) return Standard_False;
-            CORE3D_DUPLICATE_FINISH(9);
-            for (const auto& anExisting : theFinishes)
-                if (anExisting.face.IsSame(aFace)) return Standard_False;
-            theFinishes.push_back({aFace, aPbr});
+        // Unlike a translated or rotated copy, Mirror rebuilds the surface
+        // and triangulates it again. For a plane the map from UV to the
+        // surface is affine. Check the reflected frame at its four corners
+        // after any binary round trip. Decline other maps before Apply.
+        bool MirrorPreservesPictureFrame(const TopoDS_Shape& original,
+                                         const TopoDS_Shape& reflected,
+                                         const gp_Trsf& transform) {
+            const auto& face = TopoDS::Face(original);
+            const BRepAdaptor_Surface before(face), after(TopoDS::Face(reflected));
+            if (before.GetType() != GeomAbs_Plane || after.GetType() != GeomAbs_Plane)
+                return false;
+            Standard_Real u0, u1, v0, v1;
+            BRepTools::UVBounds(face, u0, u1, v0, v1);
+            if (!(u1 > u0 && v1 > v0)) return false;
+            for (double u : {u0, u1})
+                for (double v : {v0, v1}) {
+                    const auto expected = before.Value(u, v).Transformed(transform);
+                    if (!(expected.Distance(after.Value(u, v)) <= Precision::Confusion()))
+                        return false;
+                }
+            return true;
         }
-        CORE3D_DUPLICATE_FINISH(100 + static_cast<int>(std::min<std::size_t>(theFinishes.size(), 899)));
-        return Standard_True;
-    } catch (...) {
-        CORE3D_DUPLICATE_FINISH(10);
-        theFinishes.clear();
-        return Standard_False;
-    }
-}
-
-Standard_Boolean DuplicateFaceFinishesMatch(
-    const std::vector<LinearArrayFaceFinish>& theExpected,
-    const std::vector<LinearArrayFaceFinish>& theActual) noexcept
-{
-    if (theExpected.size() != theActual.size()) return Standard_False;
-    for (const auto& expected : theExpected) {
-        const auto found = std::find_if(theActual.begin(), theActual.end(),
-            [&expected](const auto& actual) { return expected.face.IsEqual(actual.face); });
-        if (found == theActual.end()) return Standard_False;
-        const auto& a = expected.material;
-        const auto& b = found->material;
-        // Quantity_Color's equality is tolerant. Recovery needs the exact
-        // captured scalar values as well as the same face binding.
-        if (!a.IsEqual(b)
-            || a.BaseColor.GetRGB().Red() != b.BaseColor.GetRGB().Red()
-            || a.BaseColor.GetRGB().Green() != b.BaseColor.GetRGB().Green()
-            || a.BaseColor.GetRGB().Blue() != b.BaseColor.GetRGB().Blue())
-            return Standard_False;
-    }
-    return Standard_True;
-}
-
 
         // A general transform represents an oval cylinder as a rational
         // spline. Prove an extrusion from its complete control net, rather
@@ -832,7 +717,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 					return Standard_True;
 				}
 				return CaptureDuplicateFaceFinishes(
-						theOwner, theDefinition, theMaximumLabels, FaceCopyTool::Mirror, theFinishes)
+						theOwner, theDefinition, theMaximumLabels, theFinishes)
 					&& !theFinishes.empty();
 			} catch (...) {
 				theFinishes.clear();
@@ -850,7 +735,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 				std::vector<LinearArrayFaceFinish> aCurrent;
 				return CaptureMirrorFaceFinishes(
 						theOwner, theDefinition, theMaximumLabels, aCurrent)
-					&& DuplicateFaceFinishesMatch(theExpected, aCurrent);
+					&& FaceFinishesMatch(theExpected, aCurrent);
 			} catch (...) {
 				return Standard_False;
 			}
@@ -1728,8 +1613,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                     || !myDoc->CaptureObjectNameStateForLabel(duplicate.sourceLabel, sourceName)
                     || !sourceName.IsEqual(duplicate.originalName)
                     || !CaptureDuplicateFaceFinishes(myDoc, duplicate.sourceLabel,
-                        profile::MaximumLabels, FaceCopyTool::Duplicate, sourceFinishes)
-                    || !DuplicateFaceFinishesMatch(duplicate.originalFaceFinishes, sourceFinishes)
+                        profile::MaximumLabels, sourceFinishes)
+                    || !FaceFinishesMatch(duplicate.originalFaceFinishes, sourceFinishes)
                     || sourceProfile.IsCurrent(document, duplicate.sourceLabel) != duplicate.originalProfileCurrent
                     || sourceName.object.enclosure.IsCurrent(document, duplicate.sourceLabel)
                         != duplicate.originalEnclosureCurrent) {
@@ -1765,8 +1650,8 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 				if (!duplicate.profileCandidateSealed
                     || !duplicate.faceFinishesSealed
                     || !CaptureDuplicateFaceFinishes(myDoc, duplicate.resultLabel,
-                        profile::MaximumLabels, FaceCopyTool::Duplicate, storedFinishes)
-                    || !DuplicateFaceFinishesMatch(duplicate.expectedFaceFinishes, storedFinishes)
+                        profile::MaximumLabels, storedFinishes)
+                    || !FaceFinishesMatch(duplicate.expectedFaceFinishes, storedFinishes)
                     || !duplicate.enclosureCandidateSealed
                     || !duplicate.sweepLoftCandidateSealed
                     || !actualEnclosure.IsEqual(duplicate.candidateEnclosure)
@@ -2312,7 +2197,7 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 // Bind each finish to its corresponding face on the new solid.
                 CORE3D_DUPLICATE_STEP(52);
                 if (!CaptureDuplicateFaceFinishes(myDoc, source.label,
-                        profile::MaximumLabels, FaceCopyTool::Duplicate, duplicate.originalFaceFinishes)) return;
+                        profile::MaximumLabels, duplicate.originalFaceFinishes)) return;
                 CORE3D_DUPLICATE_STEP(53);
                 for (const auto& finish : duplicate.originalFaceFinishes) {
                     const int roundTripIndex = useRoundTrip
@@ -2510,32 +2395,14 @@ Standard_Boolean DuplicateFaceFinishesMatch(
 				}
                 const auto shapeTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
                 if (shapeTool.IsNull()) { retainRetryableOrUnknown(); return; }
-                std::vector<OcctPBRMaterialUpdate> faceUpdates;
-                if (duplicate.originalFaceFinishes.size() != duplicate.expectedFaceFinishes.size()) {
-                    retainRetryableOrUnknown(); return;
-                }
-                for (std::size_t i = 0; i < duplicate.expectedFaceFinishes.size(); ++i) {
-                    const auto& finish = duplicate.expectedFaceFinishes[i];
-                    const auto faceLabel = shapeTool->AddSubShape(label, finish.face);
-                    if (faceLabel.IsNull() || !XCAFDoc_ShapeTool::GetShape(faceLabel).IsEqual(finish.face)) {
-                        retainRetryableOrUnknown(); return;
-                    }
-                    OcctPBRMaterialUpdate update{faceLabel, finish.material};
-                    if (!finish.material.BaseColorTexture.IsNull()
-                        && (!shapeTool->FindSubShape(duplicate.sourceLabel,
-                                duplicate.originalFaceFinishes[i].face, update.copiedPictureSource)
-                            || update.copiedPictureSource.IsNull())) {
-                        retainRetryableOrUnknown(); return;
-                    }
-                    faceUpdates.push_back(update);
-                }
-                if (!faceUpdates.empty() && !myDoc->SaveObjectPBRMaterials(faceUpdates)) {
+                if (!StoreCopiedFaceFinishes(myDoc, shapeTool, duplicate.sourceLabel,
+                        duplicate.originalFaceFinishes, label, duplicate.expectedFaceFinishes)) {
                     retainRetryableOrUnknown(); return;
                 }
                 std::vector<LinearArrayFaceFinish> storedFinishes;
                 if (!CaptureDuplicateFaceFinishes(myDoc, label,
-                        profile::MaximumLabels, FaceCopyTool::Duplicate, storedFinishes)
-                    || !DuplicateFaceFinishesMatch(duplicate.expectedFaceFinishes, storedFinishes)) {
+                        profile::MaximumLabels, storedFinishes)
+                    || !FaceFinishesMatch(duplicate.expectedFaceFinishes, storedFinishes)) {
                     retainRetryableOrUnknown(); return;
                 }
                 duplicate.faceFinishesSealed = true;
@@ -6628,9 +6495,13 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                         const TopoDS_Shape& face = finalFaces(finishFaceIndices[index]);
                         if (face.IsNull() || face.ShapeType() != TopAbs_FACE
                             || face.IsPartner(sourceFaceFinishes[index].face)) return Standard_False;
+                        const auto& original = sourceFaceFinishes[index];
+                        if (!original.material.BaseColorTexture.IsNull()
+                            && !MirrorPreservesPictureFrame(original.face, face, aBakedTransform))
+                            return Standard_False;
                         for (const auto& previous : resultFaceFinishes)
                             if (previous.face.IsSame(face)) return Standard_False;
-                        resultFaceFinishes.push_back({face, sourceFaceFinishes[index].material});
+                        resultFaceFinishes.push_back({face, original.material});
                     }
                     // Faces are drawn in their own look only on a coloured shape.
                     aShapePrs = new AIS_ColoredShape(mirrored);
@@ -8632,19 +8503,12 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                     for (TDF_ChildIterator child(aLabel, Standard_False); child.More(); child.Next())
                         highWater = std::max<Standard_Integer>(highWater, child.Value().Tag());
                     tags->Set(highWater);
-                    std::vector<OcctPBRMaterialUpdate> faceUpdates;
-                    for (const auto& finish : aSource.resultFaceFinishes) {
-                        const TDF_Label faceLabel = shapeTool->AddSubShape(aLabel, finish.face);
-                        if (faceLabel.IsNull()
-                            || !XCAFDoc_ShapeTool::GetShape(faceLabel).IsEqual(finish.face))
-                            return retainRetryableOrUnknown();
-                        faceUpdates.push_back({faceLabel, finish.material});
-                    }
                     std::vector<LinearArrayFaceFinish> storedFinishes;
-                    if (!myDoc->SaveObjectPBRMaterials(faceUpdates)
+                    if (!StoreCopiedFaceFinishes(myDoc, shapeTool, aSource.label,
+                            aSource.sourceFaceFinishes, aLabel, aSource.resultFaceFinishes)
                         || !CaptureDuplicateFaceFinishes(myDoc, aLabel,
-                            kMaxMirrorSourceTopologyNodes, FaceCopyTool::Mirror, storedFinishes)
-                        || !DuplicateFaceFinishesMatch(aSource.resultFaceFinishes, storedFinishes))
+                            kMaxMirrorSourceTopologyNodes, storedFinishes)
+                        || !FaceFinishesMatch(aSource.resultFaceFinishes, storedFinishes))
                         return retainRetryableOrUnknown();
                 }
                 profile::Record candidateProfile;
