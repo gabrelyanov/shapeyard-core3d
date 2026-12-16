@@ -237,11 +237,13 @@ Standard_Boolean TryReadMetersPerUnit(
 }
 
 Standard_Boolean HasStyledXCAFSubshape(
-    const Handle(TDocStd_Document)& theDocument,
+    const Handle(OcctDocument)& theOwner,
     const TDF_Label& theDefinition,
     const Standard_Size theMaximumLabels,
-    const Standard_Boolean allowPlainFaceMaterials = Standard_False) noexcept
+    const TopoDS_Face* picked = nullptr) noexcept
 {
+    if (theOwner.IsNull()) return Standard_True;
+    const auto theDocument = theOwner->Document();
     if (theDocument.IsNull() || theDefinition.IsNull()
         || theDefinition.Data() != theDocument->GetData()
         || theMaximumLabels == 0) {
@@ -258,6 +260,8 @@ Standard_Boolean HasStyledXCAFSubshape(
             ? XCAFDoc_DocumentTool::LayerTool(theDocument->Main())
             : Handle(XCAFDoc_LayerTool)();
         Standard_Size aLabelCount = 0;
+        Standard_Size styledFaces = 0;
+        bool hasPicture = false;
         for (TDF_ChildIterator anItem(theDefinition, Standard_False);
              anItem.More(); anItem.Next()) {
             if (++aLabelCount > theMaximumLabels) {
@@ -268,26 +272,32 @@ Standard_Boolean HasStyledXCAFSubshape(
                 continue;
             }
             TDF_LabelSequence aLayers;
-            // A face painted with a plain colour (a material without pictures) is carried
-            // across Push-pull and Split; a picture, a colour or layer of another kind is not.
-            const Handle(XCAFDoc_VisMaterial) aMaterial =
-                aLabel.IsNull() ? Handle(XCAFDoc_VisMaterial)()
-                    : XCAFDoc_VisMaterialTool::GetShapeMaterial(aLabel);
-            const Standard_Boolean aMaterialBlocks = !aMaterial.IsNull()
-                && (!allowPlainFaceMaterials
-                    || !aMaterial->PbrMaterial().BaseColorTexture.IsNull()
-                    || !aMaterial->PbrMaterial().MetallicRoughnessTexture.IsNull()
-                    || !aMaterial->PbrMaterial().EmissiveTexture.IsNull()
-                    || !aMaterial->PbrMaterial().OcclusionTexture.IsNull()
-                    || !aMaterial->PbrMaterial().NormalTexture.IsNull()
-                    || !aMaterial->CommonMaterial().DiffuseTexture.IsNull());
-            if (aLabel.IsNull()
-                || (!aColorTool.IsNull()
+            // Only Push-pull and Split supply a picked face. A single base
+            // picture can travel with that face. A side picture would have
+            // to stretch, and a second finish needs its own coverage proof.
+            if (aLabel.IsNull()) return Standard_True;
+            const auto aMaterial = XCAFDoc_VisMaterialTool::GetShapeMaterial(aLabel);
+            if (!aMaterial.IsNull()) {
+                const auto& pbr = aMaterial->PbrMaterial();
+                if (!picked || !pbr.MetallicRoughnessTexture.IsNull()
+                    || !pbr.EmissiveTexture.IsNull() || !pbr.OcclusionTexture.IsNull()
+                    || !pbr.NormalTexture.IsNull()) return Standard_True;
+                ++styledFaces;
+                if (!pbr.BaseColorTexture.IsNull() || !aMaterial->CommonMaterial().DiffuseTexture.IsNull()) {
+                    if (pbr.BaseColorTexture.IsNull() || pbr.BaseColor.Alpha() != 1.0f
+                        || !XCAFDoc_ShapeTool::GetShape(aLabel).IsSame(*picked)
+                        || BRepAdaptor_Surface(*picked).GetType() != GeomAbs_Plane
+                        || !theOwner->SupportsScalarPBRMaterialEditingForLabel(aLabel))
+                        return Standard_True;
+                    hasPicture = true;
+                }
+                if (hasPicture && styledFaces != 1) return Standard_True;
+            }
+            if ((!aColorTool.IsNull()
                     && (aColorTool->IsSet(aLabel, XCAFDoc_ColorGen)
                         || aColorTool->IsSet(aLabel, XCAFDoc_ColorSurf)
                         || aColorTool->IsSet(aLabel, XCAFDoc_ColorCurv)
                         || !XCAFDoc_ColorTool::IsVisible(aLabel)))
-                || aMaterialBlocks
                 || (!aLayerTool.IsNull()
                     && aLayerTool->GetLayers(aLabel, aLayers)
                     && !aLayers.IsEmpty())) {
@@ -871,10 +881,10 @@ Standard_Boolean TryPrepareFaceOperationSource(
         // A painted face (desk lamp 16a, CTO 17 Nov 05:13) only blocks the tools that would
         // lose its colour; Push-pull and Split carry it to the faces of the result.
         if (HasStyledXCAFSubshape(
-                aDocument,
+                theDocument,
                 aLabel,
                 theMaximumStyledSubshapeLabels,
-                allowStyledFaces)
+                allowStyledFaces ? &theSelectedFace : nullptr)
             || !BRepCheck_Analyzer(aShape, Standard_True).IsValid()) {
             return Standard_False;
         }
@@ -1028,10 +1038,10 @@ Standard_Boolean FaceOperationSourceProofIsCurrent(
             || !TransformsMatch(
                 aPersistedTransform, theProof.transform)
             || HasStyledXCAFSubshape(
-                aDocument,
+                theDocument,
                 theProof.documentLabel,
                 theMaximumStyledSubshapeLabels,
-                allowStyledFaces)
+                allowStyledFaces ? &theProof.openingFace : nullptr)
             || theDocument->EntityIdentifierForLabel(
                 theProof.documentLabel) != theProof.entityIdentifier
             || theDocument->DefinitionIdentifierForLabel(
@@ -1759,7 +1769,7 @@ Standard_Boolean ShellOperationController::sourceIsCurrent() const noexcept
                 mySource->label, aPersistedTransform)
             || !TransformsMatch(aPersistedTransform, mySource->transform)
             || HasStyledXCAFSubshape(
-                aDocument,
+                myDoc,
                 mySource->label,
                 kMaximumStyledSubshapeLabels)
             || myDoc->EntityIdentifierForLabel(mySource->label)

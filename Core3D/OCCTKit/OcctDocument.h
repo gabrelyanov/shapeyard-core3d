@@ -2696,6 +2696,7 @@ public:
             double width = 0, depth = 0;
         };
         std::optional<Side> side;
+        Handle(XCAFDoc_VisMaterial) picture;
     };
     Standard_Boolean CheckExtrusionPaint(const TDF_Label& label,
         const TopoDS_Face& expected, const ExtrusionPaint& paint,

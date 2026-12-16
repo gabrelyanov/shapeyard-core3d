@@ -12109,6 +12109,7 @@ Standard_Boolean CaptureWholeObjectScalarAppearance(
     OcctScalarAppearanceState& output) noexcept;
 
 bool IsPaintBinding(const TDF_Label& root, const TDF_Label& label, bool allowLocalMaterial);
+bool PBRMaterialsExactlyEqual(const Handle(XCAFDoc_VisMaterial)& a, const Handle(XCAFDoc_VisMaterial)& b);
 
 void RetirePaintBinding(const TDF_Label& label) {
     label.ForgetAttribute(TDataStd_Name::GetID());
@@ -12207,8 +12208,16 @@ bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
                     || !feature || !pb::DecodeBooleanOriginals(feature->parameters, pair)
                     || pair.operation != pb::Operation::Subtract
                     || !IsPaintBinding(label, child, true)
-                    || !wrapper.IsFaceOfCurrentShape(label, shape)
-                    || !CaptureWholeObjectScalarAppearance(document, child, material)
+                    || !wrapper.IsFaceOfCurrentShape(label, shape)) return false;
+                if (!extrusion->picture.IsNull()) {
+                    // PrepareBooleanResultForFaceEdit already checked this
+                    // single binding, including the two stored image slots.
+                    if (!shape.IsSame(extrusion->picked)
+                        || XCAFDoc_VisMaterialTool::GetShapeMaterial(child) != extrusion->picture)
+                        return false;
+                    continue;
+                }
+                if (!CaptureWholeObjectScalarAppearance(document, child, material)
                     || !material.localPBR || !wrapper.TryPBRMaterialForLabel(child, pbr)
                     || pbr.BaseColor.Alpha() != 1.0f) return false;
                 if (shape.IsSame(extrusion->picked)) {
@@ -19220,7 +19229,7 @@ Standard_Boolean OcctDocument::CheckExtrusionPaint(const TDF_Label& label,
         // Split must cover the whole front. A push into a notch can leave
         // a smaller front, but must still paint the entire surviving face.
         if (myOcafDoc.IsNull() || !myOcafDoc->HasOpenCommand()
-            || expected.IsNull() || !paint.material.localPBR) return Standard_False;
+            || expected.IsNull() || (!paint.material.localPBR && paint.picture.IsNull())) return Standard_False;
         TDF_LabelSequence children;
         XCAFDoc_ShapeTool::GetSubShapes(label, children);
         const BRepAdaptor_Surface source(expected);
@@ -19242,8 +19251,15 @@ Standard_Boolean OcctDocument::CheckExtrusionPaint(const TDF_Label& label,
             const auto& child = children.Value(i);
             const auto shape = XCAFDoc_ShapeTool::GetShape(child);
             OcctScalarAppearanceState written;
-            if (!IsFaceOfCurrentShape(label, shape) || seen.Contains(shape)
-                || !CaptureWholeObjectScalarAppearance(myOcafDoc, child, written)) return Standard_False;
+            if (!IsFaceOfCurrentShape(label, shape) || seen.Contains(shape)) return Standard_False;
+            if (paint.picture.IsNull()) {
+                if (!CaptureWholeObjectScalarAppearance(myOcafDoc, child, written)) return Standard_False;
+            } else {
+                const auto saved = XCAFDoc_VisMaterialTool::GetShapeMaterial(child);
+                if (saved.IsNull() || !IsPaintBinding(label, child, true)
+                    || !SupportsScalarPBRMaterialEditingForLabel(child)
+                    || !PBRMaterialsExactlyEqual(saved, paint.picture)) return Standard_False;
+            }
             seen.Add(shape);
             const auto& face = TopoDS::Face(shape);
             const BRepAdaptor_Surface surface(face);
@@ -19260,8 +19276,22 @@ Standard_Boolean OcctDocument::CheckExtrusionPaint(const TDF_Label& label,
             }
             ++fronts;
             gp_Pnt inside;
-            if (!paint.material.IsEqual(written) || !InteriorPointOfFace(face, inside)
+            if (!InteriorPointOfFace(face, inside)
                 || !PointOnFace(inside, expected, Precision::Confusion())) return Standard_False;
+            if (paint.picture.IsNull()) {
+                if (!paint.material.IsEqual(written)) return Standard_False;
+            } else {
+                // The mesh uses the surface UVs. For planes the mapping is
+                // affine, so three corners fix the entire image, including
+                // both sides of a split. Compare to the translated source.
+                Standard_Real u0, u1, v0, v1;
+                BRepTools::UVBounds(face, u0, u1, v0, v1);
+                if (!(u1 > u0 && v1 > v0)) return Standard_False;
+                for (double u : {u0, u1})
+                    for (double v : {v0, v1})
+                        if (!(source.Value(u, v).Distance(surface.Value(u, v)) <= Precision::Confusion()))
+                            return Standard_False;
+            }
             if (!split && piece.Mass() < before.Mass() * (1.0 - 1.e-7)) {
                 // One matching interior point is insufficient if the push
                 // also merged an unpainted neighbour. Require a filled
@@ -19319,6 +19349,35 @@ Standard_Boolean OcctDocument::PrepareBooleanResultForFaceEdit(
             || !myOcafDoc->HasOpenCommand()
             || !IsEditableFreeSimpleDefinitionLabel(label)
             || HasUnroutedRetainedDependent(label)) return Standard_False;
+        // A hollow solid has no Boolean record. Capture before either
+        // route can return, while the original face is still current.
+        if (extrusion) {
+            TDF_LabelSequence children;
+            XCAFDoc_ShapeTool::GetSubShapes(label, children);
+            for (int i = 1; i <= children.Length(); ++i) {
+                const auto& child = children.Value(i);
+                const auto saved = XCAFDoc_VisMaterialTool::GetShapeMaterial(child);
+                if (saved.IsNull() || (saved->PbrMaterial().BaseColorTexture.IsNull()
+                    && saved->CommonMaterial().DiffuseTexture.IsNull())) continue;
+                XCAFDoc_VisMaterialPBR pbr;
+                // A Cut also has a recipe binding. The pair check below
+                // skips that exact record and rejects any other child.
+                if ((children.Length() != 1 && !core3d::composite_recipe::HasRecord(label))
+                    || !extrusion->picture.IsNull() || core3d::retained_solid::HasRecord(label)
+                    || !IsPaintBinding(label, child, true)
+                    || !XCAFDoc_ShapeTool::GetShape(child).IsSame(extrusion->picked)
+                    || !IsFaceOfCurrentShape(label, extrusion->picked)
+                    || BRepAdaptor_Surface(extrusion->picked).GetType() != GeomAbs_Plane
+                    || !TryPBRMaterialForLabel(child, pbr) || pbr.BaseColor.Alpha() != 1.0f
+                    || !pbr.MetallicRoughnessTexture.IsNull() || !pbr.EmissiveTexture.IsNull()
+                    || !pbr.OcclusionTexture.IsNull() || !pbr.NormalTexture.IsNull()
+                    || !SupportsScalarPBRMaterialEditingForLabel(child)
+                    || !Core3DValidateAuthoredTexture(pbr.BaseColorTexture)
+                    || !PBRMaterialsExactlyEqual(saved, CreatePersistedPBRMaterial(pbr, {})))
+                    return Standard_False;
+                extrusion->picture = saved;
+            }
+        }
         if (core3d::retained_solid::HasRecord(label)) {
             core3d::retained_solid::Record cut;
             if (!CanBakeSavedCutForFaceEdit(label)
