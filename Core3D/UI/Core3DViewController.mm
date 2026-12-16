@@ -22024,7 +22024,7 @@ static bool Core3DPublishCommittedSpatialSweep(
 }
 - (Core3DCylindricalCutOperation *)core3d_beginCut:(Core3DCylindricalCutSnapshot *)original
     definition:(Core3DCylindricalCutDefinition *)definition radius:(std::optional<double>)radius
-    expected:(Core3DSceneSnapshot *)expected completion:(void(^)(Core3DProfileConstructionResult))completion {
+    centre:(std::optional<std::array<double,3>>)centre expected:(Core3DSceneSnapshot *)expected completion:(void(^)(Core3DProfileConstructionResult))completion {
 #if DEBUG
     const auto diagnostic=std::make_shared<core3d::cylindrical_cut::DebugRefusalRecord>();
     const BOOL diagnosticOnMain=NSThread.isMainThread;
@@ -22063,7 +22063,7 @@ static bool Core3DPublishCommittedSpatialSweep(
     try {
         const auto before=[original nativeSnapshot];const auto identity=[live nativeSnapshot].identity;
         std::optional<core3d::cylindrical_cut::CreateEdit> create;std::optional<core3d::cylindrical_cut::RadiusEdit> rebuild;
-        if(radius)rebuild=core3d::cylindrical_cut::RadiusEdit{*radius};
+        if(radius)rebuild=core3d::cylindrical_cut::RadiusEdit{*radius,centre};
         else create=core3d::cylindrical_cut::CreateEdit{static_cast<core3d::analytic_boolean::Axis>(definition.axis),
             {definition.localX,definition.localY,definition.localZ},definition.worldRadiusMM};
         const CGSize size=GLController.drawableSize;
@@ -22099,11 +22099,18 @@ static bool Core3DPublishCommittedSpatialSweep(
 - (Core3DCylindricalCutOperation *)beginCylindricalCut:(Core3DCylindricalCutSnapshot *)original
     definition:(Core3DCylindricalCutDefinition *)definition expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion {
-    return [self core3d_beginCut:original definition:definition radius:std::nullopt expected:expected completion:completion];
+    return [self core3d_beginCut:original definition:definition radius:std::nullopt centre:std::nullopt expected:expected completion:completion];
 }
 - (Core3DCylindricalCutOperation *)beginCylindricalCutRadius:(Core3DCylindricalCutSnapshot *)original
     worldRadiusMM:(double)radius expected:(Core3DSceneSnapshot *)expected completion:(void(^)(Core3DProfileConstructionResult))completion {
-    return [self core3d_beginCut:original definition:nil radius:std::optional<double>(radius) expected:expected completion:completion];
+    return [self core3d_beginCut:original definition:nil radius:std::optional<double>(radius) centre:std::nullopt expected:expected completion:completion];
+}
+- (Core3DCylindricalCutOperation *)beginCylindricalCutCentre:(Core3DCylindricalCutSnapshot *)original
+    localX:(double)localX localY:(double)localY localZ:(double)localZ expected:(Core3DSceneSnapshot *)expected
+    completion:(void(^)(Core3DProfileConstructionResult))completion {
+    // The exact current radius is a no-op in Rebuild; only the centre moves.
+    return [self core3d_beginCut:original definition:nil radius:std::optional<double>(original.worldRadiusMM)
+        centre:std::optional<std::array<double,3>>(std::array<double,3>{localX,localY,localZ}) expected:expected completion:completion];
 }
 
 - (Core3DCylindricalCutProgramSnapshot *)cylindricalCutProgramWithEntityIdentifier:(NSString *)entityIdentifier
@@ -22265,6 +22272,13 @@ static bool Core3DPublishCommittedSpatialSweep(
     return [self core3d_beginProgramEdit:original definition:nil
         radius:std::optional<core3d::retained_boolean::SetBoreRadius>(core3d::retained_boolean::SetBoreRadius{operandIdentifier,radius})
         ring:nil ringEdit:std::nullopt expected:expected completion:completion];
+}
+- (Core3DCylindricalCutOperation *)beginCylindricalCutBoreCentre:(Core3DCylindricalCutProgramSnapshot *)original
+    operandIdentifier:(uint32_t)operandIdentifier localX:(double)localX localY:(double)localY localZ:(double)localZ
+    expected:(Core3DSceneSnapshot *)expected completion:(void(^)(Core3DProfileConstructionResult))completion {
+    return [self core3d_beginProgramEdit:original definition:nil radius:std::nullopt ring:nil
+        ringEdit:std::optional<core3d::retained_boolean::ProgramEdit>(core3d::retained_boolean::SetBoreCentre{operandIdentifier,{localX,localY,localZ}})
+        expected:expected completion:completion];
 }
 
 - (Core3DCylindricalCutOperation *)beginCylindricalCutAppendRing:(Core3DCylindricalCutProgramSnapshot *)original

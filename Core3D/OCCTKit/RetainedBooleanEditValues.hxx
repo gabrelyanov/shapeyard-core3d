@@ -55,6 +55,10 @@ inline std::optional<Change> Radius(const Recipe& original,std::uint32_t operand
 // Neither variant carries owner, command, geometry or prepared AI authority.
 struct AppendBore { cylindrical_cut::CreateEdit edit; };
 struct SetBoreRadius { std::uint32_t operandID=0; double worldRadiusMM=0; };
+// Hole place, Edit this feature (CTO 15 Dec 15:12 point 7): one saved plain hole moves to a new centre in the
+// part's own frame. Its direction, radius and stable ID stay. A list of holes only; a single legacy hole moves
+// through cylindrical_cut::Rebuild instead.
+struct SetBoreCentre { std::uint32_t operandID=0; std::array<double,3> localCenter{}; };
 struct AppendRing {cylindrical_cut::RingCreateEdit edit;};
 struct SetRingRadius {std::uint32_t operandID=0;double worldHoleRadiusMM=0;};
 // Physical bolt radius is converted using the current occurrence scale.
@@ -66,7 +70,7 @@ struct SetWedgeLength {std::uint32_t operandID=0;double worldLengthMM=0;};
 struct AppendFilletStep {double radiusMM=0;std::vector<retained_fillet::EdgeAnchor> anchors;};
 struct SetFilletRadius {std::uint64_t stepIdentifier=0;double radiusMM=0;};
 struct RemoveFilletStep {std::uint64_t stepIdentifier=0;};
-using ProgramEdit=std::variant<AppendBore,SetBoreRadius,AppendRing,SetRingRadius,SetRingCount,SetRingBoltRadius,AppendWedge,SetWedgeWidths,SetWedgeLength,AppendFilletStep,SetFilletRadius,RemoveFilletStep>;
+using ProgramEdit=std::variant<AppendBore,SetBoreRadius,SetBoreCentre,AppendRing,SetRingRadius,SetRingCount,SetRingBoltRadius,AppendWedge,SetWedgeWidths,SetWedgeLength,AppendFilletStep,SetFilletRadius,RemoveFilletStep>;
 inline bool FilletEdit(const ProgramEdit& e){return std::holds_alternative<AppendFilletStep>(e)||std::holds_alternative<SetFilletRadius>(e)||std::holds_alternative<RemoveFilletStep>(e);}
 inline bool WedgeEdit(const ProgramEdit& edit){return std::holds_alternative<AppendWedge>(edit)
     ||std::holds_alternative<SetWedgeWidths>(edit)||std::holds_alternative<SetWedgeLength>(edit);}
@@ -82,6 +86,18 @@ inline std::optional<Change> Apply(const Recipe& original,const ProgramEdit& edi
         Change result;if(!Encode(original,result.oldBytes))return {};
         Program p;if(const auto* legacy=std::get_if<Legacy>(&original)){if(!Promote(*legacy,p))return {};}
         else p=std::get<Program>(original);
+        if(const auto* centre=std::get_if<SetBoreCentre>(&edit)){
+            // A single legacy hole stays legacy: it moves through the first-cut rebuild (beginCylindricalCutCentre).
+            if(std::holds_alternative<Legacy>(original)||!centre->operandID||!Valid(p))return {};
+            for(double v:centre->localCenter)if(!std::isfinite(v)||std::abs(v)>1e9)return {};
+            auto it=std::find_if(p.steps.begin(),p.steps.end(),[&](const Step& s){return s.operand.identifier==centre->operandID;});
+            if(it==p.steps.end()||it->operand.kind!=analytic_boolean::OperandKind::Cylinder)return {};
+            if(it->operand.point!=centre->localCenter)it->operand.point=centre->localCenter;
+            if(!Valid(p))return {};
+            result.selectedOperandID=centre->operandID;result.recipe=std::move(p);
+            if(!Encode(result.recipe,result.newBytes))return {};
+            result.changed=result.oldBytes!=result.newBytes;return result;
+        }
         if(FilletEdit(edit)){
             if(const auto* a=std::get_if<AppendFilletStep>(&edit)){
                 if(p.nextFilletStepID==UINT64_MAX||p.nextFilletEdgeID>UINT64_MAX-a->anchors.size()

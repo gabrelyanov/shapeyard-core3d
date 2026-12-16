@@ -751,6 +751,13 @@ __attribute__((objc_subclassing_restricted))
     worldRadiusMM:(double)radius expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion
     NS_SWIFT_NAME(beginCylindricalCutRadius(_:worldRadiusMM:expected:completion:));
+//! Move the part's single saved hole (first-cut record) to a new centre in the part's own frame (document units);
+//! its direction, radius and identity stay and the record stays a single hole. Lists of holes use
+//! beginCylindricalCutBoreCentre.
+- (nullable Core3DCylindricalCutOperation *)beginCylindricalCutCentre:(Core3DCylindricalCutSnapshot *)original
+    localX:(double)localX localY:(double)localY localZ:(double)localZ expected:(Core3DSceneSnapshot *)expected
+    completion:(void(^)(Core3DProfileConstructionResult))completion
+    NS_SWIFT_NAME(beginCylindricalCutCentre(_:localX:localY:localZ:expected:completion:));
 //! Whole-program snapshot of a retained cut: every stable bore of the complete
 //! recipe. Nil for bare sources and unchanged for legacy one-bore authority.
 - (nullable Core3DCylindricalCutProgramSnapshot *)cylindricalCutProgramWithEntityIdentifier:(NSString *)entityIdentifier
@@ -767,6 +774,12 @@ __attribute__((objc_subclassing_restricted))
     operandIdentifier:(uint32_t)operandIdentifier worldRadiusMM:(double)radius expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion
     NS_SWIFT_NAME(beginCylindricalCutBoreRadius(_:operandIdentifier:worldRadiusMM:expected:completion:));
+//! Move exactly the addressed saved plain hole to a new centre in the part's own frame (localX/Y/Z, document
+//! units); its direction and radius stay. A single legacy hole becomes a one-hole list, as Append does.
+- (nullable Core3DCylindricalCutOperation *)beginCylindricalCutBoreCentre:(Core3DCylindricalCutProgramSnapshot *)original
+    operandIdentifier:(uint32_t)operandIdentifier localX:(double)localX localY:(double)localY localZ:(double)localZ
+    expected:(Core3DSceneSnapshot *)expected completion:(void(^)(Core3DProfileConstructionResult))completion
+    NS_SWIFT_NAME(beginCylindricalCutBoreCentre(_:operandIdentifier:localX:localY:localZ:expected:completion:));
 //! Main-thread, bounded, read-only query tied to the opening program and scene.
 //! A nil program explicitly reports unsupported (e.g. a bare loft).
 - (Core3DRetainedFilletCandidateQuery *)retainedFilletCandidates:(nullable Core3DCylindricalCutProgramSnapshot *)original

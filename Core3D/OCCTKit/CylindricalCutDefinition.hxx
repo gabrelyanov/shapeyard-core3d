@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "RetainedSolidAttribute.hxx"
 #include "AnalyticBooleanOperand.hxx"
 #include <limits>
@@ -48,7 +49,9 @@ struct CreateEdit {
     std::array<double,3> localCenter{};
     double worldRadiusMM=0;
 };
-struct RadiusEdit { double worldRadiusMM=0; };
+// A saved hole's rebuild: its radius, and (hole place, Edit this feature) optionally a new centre in the part's own
+// frame. The direction, identity and every other value stay fixed.
+struct RadiusEdit { double worldRadiusMM=0; std::optional<std::array<double,3>> localCenter; };
 struct RingCreateEdit {
     analytic_boolean::Axis axis=analytic_boolean::Axis::Z;
     std::array<double,3> localCenter{};
@@ -115,13 +118,18 @@ inline bool Rebuild(const retained_solid::Envelope& original,const RadiusEdit& e
         // The exact exposed current physical value is a no-op; preserve the
         // stored original radius instead of re-dividing a rounded product.
         if(edit.worldRadiusMM!=currentWorld)candidate.radius=local;
+        if(edit.localCenter){
+            for(double v:*edit.localCenter)if(!std::isfinite(v)||std::abs(v)>1e9)return false;
+            if(candidate.point!=*edit.localCenter)candidate.point=*edit.localCenter;
+        }
         std::vector<std::uint8_t> bytes;
         if(!retained_solid::Encode(candidate,bytes)||!analytic_boolean::Inspect(Recipe(candidate)))return false;
         out=std::move(candidate);return true;
     }catch(...){out={};return false;}
 }
 inline bool SameFixedEnvelope(const retained_solid::Envelope& a,const retained_solid::Envelope& b)noexcept{
-    try {auto expected=b;expected.radius=a.radius;std::vector<std::uint8_t>x,y;
+    // Only the radius and the centre may change on a rebuild (the centre since hole place point 7).
+    try {auto expected=b;expected.radius=a.radius;expected.point=a.point;std::vector<std::uint8_t>x,y;
         return retained_solid::Encode(a,x)&&retained_solid::Encode(expected,y)&&x==y;
     }catch(...){return false;}
 }
