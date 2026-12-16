@@ -25743,12 +25743,35 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
         }
 
         Standard_Integer aTargetExisting = -1;
-        for (std::size_t index = 0;
-             index < existingDefinitions.size(); ++index) {
-            if ((!exact?existingDefinitions[index].material->IsEqual(aCandidate):PBRMaterialsExactlyEqual(existingDefinitions[index].material,aCandidate))) {
-                aTargetExisting =
-                    static_cast<Standard_Integer>(index);
-                break;
+        const TDF_Label& source = update.copiedPictureSource;
+        if (!source.IsNull()) {
+            // Reopening restores Common and PBR as distinct image handles.
+            // Check the exact saved fields and bytes against this face's own
+            // row before counting it. Never search by image or colour alone.
+            TDF_Label definition;
+            XCAFDoc_VisMaterialPBR original;
+            if (exact || update.label.IsNull() || !aPreviousLabel.IsNull()
+                || !aPreviousMaterial.IsNull() || source.IsEqual(update.label)
+                || source.Data() != documentData || update.label.Data() != documentData
+                || !XCAFDoc_ShapeTool::IsSubShape(source)
+                || !XCAFDoc_ShapeTool::IsSubShape(update.label)
+                || update.material.BaseColorTexture.IsNull()
+                || !TryPBRMaterialForLabel(source, original)
+                || original.BaseColorTexture != update.material.BaseColorTexture
+                || !XCAFDoc_VisMaterialTool::GetShapeMaterial(source, definition)
+                || !IsOwnedMaterialDefinition(definition)) return refused(__LINE__);
+            aTargetExisting = existingIndexForLabel(definition);
+            if (aTargetExisting < 0 || !PBRMaterialsExactlyEqual(
+                    existingDefinitions[aTargetExisting].material, aCandidate))
+                return refused(__LINE__);
+        } else {
+            for (std::size_t index = 0; index < existingDefinitions.size(); ++index) {
+                const auto& existing = existingDefinitions[index].material;
+                if (exact ? PBRMaterialsExactlyEqual(existing, aCandidate)
+                          : existing->IsEqual(aCandidate)) {
+                    aTargetExisting = static_cast<Standard_Integer>(index);
+                    break;
+                }
             }
         }
         if (aTargetExisting < 0) {
@@ -25988,6 +26011,7 @@ Standard_Boolean OcctDocument::SaveObjectPBRMaterialsImpl(
         TDF_Label label;
         TDF_Label previousMaterialLabel;
         Handle(XCAFDoc_VisMaterial) material;
+        TDF_Label copiedDefinition;
     };
     std::vector<PreparedUpdate> preparedUpdates;
     preparedUpdates.reserve(updates.size());
@@ -26004,8 +26028,13 @@ Standard_Boolean OcctDocument::SaveObjectPBRMaterialsImpl(
         if (aMaterial.IsNull()) {
             return Standard_False;
         }
+        TDF_Label copiedDefinition;
+        if (!update.copiedPictureSource.IsNull()
+            && (!XCAFDoc_VisMaterialTool::GetShapeMaterial(
+                    update.copiedPictureSource, copiedDefinition)
+                || copiedDefinition.IsNull())) return Standard_False;
         preparedUpdates.push_back({
-            update.label, aPreviousMaterialLabel, aMaterial});
+            update.label, aPreviousMaterialLabel, aMaterial, copiedDefinition});
     }
     for (const PreparedUpdate& update : preparedUpdates) {
         const Handle(XCAFDoc_ShapeTool) shapeTool =
@@ -26057,10 +26086,12 @@ Standard_Boolean OcctDocument::SaveObjectPBRMaterialsImpl(
     }
 
     for (const PreparedUpdate& update : preparedUpdates) {
-        TDF_Label aMaterialLabel;
+        // Keep the exact row admitted above even when another definition
+        // with identical bytes occurs earlier in a file from an older app.
+        TDF_Label aMaterialLabel = update.copiedDefinition;
         bool didAddMaterial = false;
         TDF_LabelSequence existingLabels;
-        aTool->GetMaterials(existingLabels);
+        if (aMaterialLabel.IsNull()) aTool->GetMaterials(existingLabels);
         for (Standard_Integer index = 1;
              index <= existingLabels.Length(); ++index) {
             const Handle(XCAFDoc_VisMaterial) existing =
@@ -26094,6 +26125,11 @@ Standard_Boolean OcctDocument::SaveObjectPBRMaterialsImpl(
             return Standard_False;
         }
         aTool->SetShapeMaterial(update.label, aMaterialLabel);
+        if (!update.copiedDefinition.IsNull()) {
+            TDF_Label bound;
+            if (!XCAFDoc_VisMaterialTool::GetShapeMaterial(update.label, bound)
+                || !bound.IsEqual(update.copiedDefinition)) return Standard_False;
+        }
         TDataStd_Integer::Set(
             update.label, LocalPBRMaterialAttributeID(), 1);
         if (!update.material->PbrMaterial().NormalTexture.IsNull()) {

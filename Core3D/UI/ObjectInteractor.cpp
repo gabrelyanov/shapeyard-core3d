@@ -2511,12 +2511,23 @@ Standard_Boolean DuplicateFaceFinishesMatch(
                 const auto shapeTool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
                 if (shapeTool.IsNull()) { retainRetryableOrUnknown(); return; }
                 std::vector<OcctPBRMaterialUpdate> faceUpdates;
-                for (const auto& finish : duplicate.expectedFaceFinishes) {
+                if (duplicate.originalFaceFinishes.size() != duplicate.expectedFaceFinishes.size()) {
+                    retainRetryableOrUnknown(); return;
+                }
+                for (std::size_t i = 0; i < duplicate.expectedFaceFinishes.size(); ++i) {
+                    const auto& finish = duplicate.expectedFaceFinishes[i];
                     const auto faceLabel = shapeTool->AddSubShape(label, finish.face);
                     if (faceLabel.IsNull() || !XCAFDoc_ShapeTool::GetShape(faceLabel).IsEqual(finish.face)) {
                         retainRetryableOrUnknown(); return;
                     }
-                    faceUpdates.push_back({faceLabel, finish.material});
+                    OcctPBRMaterialUpdate update{faceLabel, finish.material};
+                    if (!finish.material.BaseColorTexture.IsNull()
+                        && (!shapeTool->FindSubShape(duplicate.sourceLabel,
+                                duplicate.originalFaceFinishes[i].face, update.copiedPictureSource)
+                            || update.copiedPictureSource.IsNull())) {
+                        retainRetryableOrUnknown(); return;
+                    }
+                    faceUpdates.push_back(update);
                 }
                 if (!faceUpdates.empty() && !myDoc->SaveObjectPBRMaterials(faceUpdates)) {
                     retainRetryableOrUnknown(); return;

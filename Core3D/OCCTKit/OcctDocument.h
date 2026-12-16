@@ -1052,6 +1052,8 @@ struct OcctPBRMaterialUpdate
     XCAFDoc_VisMaterialPBR material;
     Handle(Image_Texture) prevalidatedBaseColorTexture;
     Handle(Image_Texture) prevalidatedEmissiveTexture;
+    // Duplicate only. Reuse the source face's definition, never its binding.
+    TDF_Label copiedPictureSource = {};
 };
 
 //! Multiplicity-aware projection for operations that create independent free
