@@ -224,23 +224,51 @@ inline BuildRefusal BuildPlacements(const Definition& definition,
         if (!bounded_curve::ParameterDomain(path.value.definition, domainFirst, domainLast))
             return BuildRefusal::ArcLengthFailure;
         std::vector<Placement> placements; placements.reserve(required);
+        // The frame at arc length 0 anchors every copy, also when "Copy at the start" is off:
+        // that sample is evaluated (and starts the Bishop transport) but makes no copy.
+        const bool startSample = distances.empty() || distances.front() > 0;
+        struct Sample { double requested = 0, parameter = 0, measured = 0;
+                        bounded_curve::Evaluation evaluated; Vector3 tangent{}; };
+        std::vector<Sample> samples; samples.reserve(distances.size() + 1);
+        if (startSample) samples.push_back({0});
+        for (const double requested : distances) samples.push_back({requested});
+        for (Sample& sample : samples) {
+            const auto inversion = bounded_curve::InvertArcLength(path.value.definition,
+                sample.requested, total, definition.arcLengthTolerance,
+                definition.minimumTangent, sample.parameter, sample.measured);
+            if (inversion != bounded_curve::EvaluationRefusal::None) return Translate(inversion);
+            if (bounded_curve::Evaluate(path.value.definition, sample.parameter, sample.evaluated)
+                != bounded_curve::EvaluationRefusal::None) return BuildRefusal::ArcLengthFailure;
+            if (!bounded_curve::Normalize(sample.evaluated.derivative,
+                    definition.minimumTangent, sample.tangent)) return BuildRefusal::ZeroTangent;
+        }
         Vector3 previousTangent{}, previousNormal{}; bool haveFrame = false;
         Matrix startFrame{};
         const Vector3 sourceY = MatrixAxis(definition.sourceFrame, 1);
         const Vector3 sourceZ = MatrixAxis(definition.sourceFrame, 2);
-        for (std::uint32_t ordinal = 0; ordinal < required; ++ordinal) {
-            const double requested = distances[ordinal];
-            double parameter = 0, measured = 0;
-            const auto inversion = bounded_curve::InvertArcLength(path.value.definition,
-                requested, total, definition.arcLengthTolerance,
-                definition.minimumTangent, parameter, measured);
-            if (inversion != bounded_curve::EvaluationRefusal::None) return Translate(inversion);
-            bounded_curve::Evaluation evaluated;
-            if (bounded_curve::Evaluate(path.value.definition, parameter, evaluated)
-                != bounded_curve::EvaluationRefusal::None) return BuildRefusal::ArcLengthFailure;
-            Vector3 tangent{};
-            if (!bounded_curve::Normalize(evaluated.derivative,
-                    definition.minimumTangent, tangent)) return BuildRefusal::ZeroTangent;
+        // Up not set: ONE axis of the part for the whole path (Z if it stays clear of every
+        // sampled tangent, else Y, else X), so the up side never switches between copies.
+        Vector3 defaultUp = sourceZ;
+        if (!definition.orientation.hasUpVector
+            && definition.orientation.policy != OrientationPolicy::Fixed) {
+            const Vector3 candidates[3] = {sourceZ, sourceY, MatrixAxis(definition.sourceFrame, 0)};
+            bool chosen = false;
+            for (const Vector3& candidate : candidates) {
+                bool clear = true;
+                for (const Sample& sample : samples) {
+                    Vector3 projected{};
+                    if (!ProjectNormal(candidate, sample.tangent, definition.minimumTangent, projected)) {
+                        clear = false; break;
+                    }
+                }
+                if (clear) { defaultUp = candidate; chosen = true; break; }
+            }
+            if (!chosen) return BuildRefusal::InvalidUpVector;
+        }
+        for (std::size_t index = 0; index < samples.size(); ++index) {
+            const Sample& sample = samples[index];
+            const bounded_curve::Evaluation& evaluated = sample.evaluated;
+            const Vector3 tangent = sample.tangent;
             Vector3 x{}, y{}, z{};
             if (definition.orientation.policy == OrientationPolicy::Fixed) {
                 x = MatrixAxis(definition.sourceFrame, 0); y = sourceY; z = sourceZ;
@@ -262,15 +290,14 @@ inline BuildRefusal BuildPlacements(const Definition& definition,
                     }
                     if (!ProjectNormal(transported, tangent,
                             definition.minimumTangent, y)) return BuildRefusal::FrameFlip;
-                } else {
-                    // Up defaults to the part's own up (its Z), so a flat path never has Up
-                    // along it; the part's Y is the fallback for a path that runs straight up.
-                    const Vector3 requestedUp = definition.orientation.hasUpVector
-                        ? definition.orientation.upVector : sourceZ;
-                    if (!ProjectNormal(requestedUp, tangent,
+                } else if (definition.orientation.hasUpVector) {
+                    // A user's own Up keeps its rule: the part's Y where Up runs along the path.
+                    if (!ProjectNormal(definition.orientation.upVector, tangent,
                             definition.minimumTangent, y)
                         && !ProjectNormal(sourceY, tangent,
                             definition.minimumTangent, y)) return BuildRefusal::InvalidUpVector;
+                } else if (!ProjectNormal(defaultUp, tangent, definition.minimumTangent, y)) {
+                    return BuildRefusal::InvalidUpVector;
                 }
                 if (!haveFrame) {
                     Vector3 zStart = bounded_curve::Cross(x, y), yStart{};
@@ -305,12 +332,14 @@ inline BuildRefusal BuildPlacements(const Definition& definition,
                     > definition.orientation.maximumFrameStepRadians) return BuildRefusal::FrameFlip;
             }
             previousTangent = x; previousNormal = y; haveFrame = true;
+            if (startSample && index == 0) continue;   // the anchor only, no copy
+            const std::uint32_t ordinal = std::uint32_t(index - (startSample ? 1 : 0));
             receipt.maximumMeasuredArcError = std::max(receipt.maximumMeasuredArcError,
-                std::abs(measured - requested));
+                std::abs(sample.measured - sample.requested));
             const Member& member = definition.members[ordinal];
             if (member.state != MemberState::Suppressed)
                 placements.push_back({member.identity, member.localID, ordinal,
-                    requested, measured, parameter, Frame(evaluated.point, x, y, z)});
+                    sample.requested, sample.measured, sample.parameter, Frame(evaluated.point, x, y, z)});
         }
         // Each copy keeps the part's own pose and position relative to the first frame and
         // turns only as the path turns (CTO 16 Dec: Follow flip and path-on-origin repair).

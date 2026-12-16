@@ -31,6 +31,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <gp_Mat.hxx>
+#include <gp_Quaternion.hxx>
+#include <gp_Vec.hxx>
 #include <memory>
 #include <optional>
 #include <set>
@@ -175,11 +178,33 @@ bool TransformMatrix(const gp_Trsf& transform, array::Matrix& output) noexcept {
     } catch (...) { return false; }
 }
 
-bool MatrixTransform(const array::Matrix& value, gp_Trsf& output) noexcept {
+bool MatrixTransform(const array::Matrix& matrix, gp_Trsf& output) noexcept {
     try {
-        output.SetValues(value[0], value[1], value[2], value[3],
-                         value[4], value[5], value[6], value[7],
-                         value[8], value[9], value[10], value[11]);
+        output.SetValues(matrix[0], matrix[1], matrix[2], matrix[3],
+                         matrix[4], matrix[5], matrix[6], matrix[7],
+                         matrix[8], matrix[9], matrix[10], matrix[11]);
+        if (recipe::IsProperRigidPlacement(output)) return true;
+        // A turned copy's frame (three rigid frames multiplied) can carry a rounding error that
+        // makes SetValues report a scale of 0.9999999999999999, which the exact rigid check
+        // refuses. When the matrix is a proper rotation within 1e-9, rebuild that same rotation
+        // through a quaternion, which has a scale of exactly 1 (16 Dec, start Off on a bend).
+        const double r[3][3] = {{matrix[0], matrix[1], matrix[2]},
+                                {matrix[4], matrix[5], matrix[6]},
+                                {matrix[8], matrix[9], matrix[10]}};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) {
+                const double dot = r[0][i] * r[0][j] + r[1][i] * r[1][j] + r[2][i] * r[2][j];
+                if (std::abs(dot - (i == j ? 1.0 : 0.0)) > 1e-9) return false;
+            }
+        const double determinant = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+            - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+        if (determinant <= 0) return false;
+        gp_Trsf rebuilt;
+        rebuilt.SetRotationPart(gp_Quaternion(gp_Mat(r[0][0], r[0][1], r[0][2], r[1][0], r[1][1], r[1][2],
+                                                     r[2][0], r[2][1], r[2][2])));
+        rebuilt.SetTranslationPart(gp_Vec(matrix[3], matrix[7], matrix[11]));
+        output = rebuilt;
         return recipe::IsProperRigidPlacement(output);
     } catch (...) { return false; }
 }
