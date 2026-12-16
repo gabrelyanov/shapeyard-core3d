@@ -65,6 +65,13 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include <TopExp.hxx>
 #include <TopoDS.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
+#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
+#include <TopTools_ListIteratorOfListOfShape.hxx>
+#include <BRepTools.hxx>
+#include <gp_Pln.hxx>
+#include <TopoDS_Wire.hxx>
+#include <set>
+#include <vector>
 #ifdef DEBUG
 #include <IntCurvesFace_ShapeIntersector.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -6520,6 +6527,120 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 		return segments;
 	} catch (...) {
 		return @[];
+	}
+}
+
+// More > Corners (CTO 15 Dec 15:08, pass 16 Dec 00:05): is this edge where its two flat faces meet at a sharp
+// convex angle? Each face's material lies to the left of its edges, seen from the face's outside; so the
+// direction into face 0 is n0 x t, and the edge is convex when face 1's outside normal points back against it.
+// A seam (one face twice), a curved neighbour (a round, a tangent seam) or a near-flat join is never a corner.
+static bool CornersEdgeIsSharpConvex(const TopoDS_Edge& edge,
+	const TopTools_IndexedDataMapOfShapeListOfShape& edgeFaces, double sharp) {
+	const Standard_Integer at = edgeFaces.FindIndex(edge);
+	if (at == 0) return false;
+	std::vector<TopoDS_Face> faces;
+	for (TopTools_ListIteratorOfListOfShape it(edgeFaces(at)); it.More(); it.Next()) {
+		const TopoDS_Face candidate = TopoDS::Face(it.Value());
+		bool known = false;
+		for (const TopoDS_Face& face : faces) known = known || face.IsSame(candidate);
+		if (!known) faces.push_back(candidate);
+	}
+	if (faces.size() != 2) return false;
+	auto outside = [](const TopoDS_Face& face, gp_Dir& normal) {
+		BRepAdaptor_Surface surface(face, Standard_False);
+		if (surface.GetType() != GeomAbs_Plane) return false;
+		normal = surface.Plane().Axis().Direction();
+		if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
+		return true;
+	};
+	gp_Dir n0, n1;
+	if (!outside(faces[0], n0) || !outside(faces[1], n1)) return false;
+	TopoDS_Edge inFirst;
+	for (TopExp_Explorer it(faces[0], TopAbs_EDGE); it.More() && inFirst.IsNull(); it.Next()) {
+		if (it.Current().IsSame(edge)) inFirst = TopoDS::Edge(it.Current());
+	}
+	if (inFirst.IsNull()) return false;
+	BRepAdaptor_Curve curve(edge);
+	gp_Pnt point; gp_Vec tangent;
+	curve.D1(0.5 * (curve.FirstParameter() + curve.LastParameter()), point, tangent);
+	if (tangent.Magnitude() < 1e-12) return false;
+	if (inFirst.Orientation() == TopAbs_REVERSED) tangent.Reverse();
+	gp_Vec into = gp_Vec(n0).Crossed(tangent);
+	if (into.Magnitude() < 1e-12) return false;
+	into.Normalize();
+	return gp_Vec(n1).Dot(into) < -sharp;
+}
+
+- (nullable NSArray<NSNumber *> *)outsideCornerEdgesOfPickedFace {
+	if (![NSThread isMainThread] || _viewer == nullptr
+		|| _viewer->AisContext().IsNull()
+		|| _viewer->getDocument().IsNull()) {
+		return nil;
+	}
+	try {
+		OCC_CATCH_SIGNALS
+		const Handle(AIS_InteractiveContext) context = _viewer->AisContext();
+		Handle(AIS_Shape) owner;
+		TopoDS_Shape picked;
+		int count = 0;
+		for (context->InitSelected(); context->MoreSelected(); context->NextSelected()) {
+			if (++count > 1 || !context->HasSelectedShape()) return nil;
+			picked = context->SelectedShape();
+			owner = Handle(AIS_Shape)::DownCast(context->SelectedInteractive());
+		}
+		if (count != 1 || owner.IsNull() || owner->Shape().IsNull() || picked.IsNull()
+			|| picked.ShapeType() != TopAbs_FACE
+			|| _viewer->getDocument()->ShapeLabel(owner).IsNull()
+			|| !_viewer->getDocument()->IsPresentationEditable(owner)) {
+			return nil;
+		}
+		const TopoDS_Shape part = owner->Shape();
+		// The picked face inside the part's own shape (the selection may carry the placement).
+		TopTools_IndexedMapOfShape faces;
+		TopExp::MapShapes(part, TopAbs_FACE, faces);
+		TopoDS_Face face;
+		for (Standard_Integer index = 1; index <= faces.Extent(); ++index) {
+			if (faces(index).TShape() != picked.TShape()) continue;
+			if (!face.IsNull()) return nil; // the same face twice: nothing is guessed
+			face = TopoDS::Face(faces(index));
+		}
+		if (face.IsNull()) return nil;
+		BRepAdaptor_Surface surface(face, Standard_False);
+		if (surface.GetType() != GeomAbs_Plane) return nil;
+		const gp_Dir normal = surface.Plane().Axis().Direction();
+		TopTools_IndexedMapOfShape edges;
+		TopExp::MapShapes(part, TopAbs_EDGE, edges);
+		if (edges.Extent() > 4096) return nil;
+		const TopoDS_Wire outer = BRepTools::OuterWire(face);
+		if (outer.IsNull()) return @[];
+		TopTools_IndexedDataMapOfShapeListOfShape edgeFaces, vertexEdges;
+		TopExp::MapShapesAndAncestors(part, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+		TopExp::MapShapesAndAncestors(part, TopAbs_VERTEX, TopAbs_EDGE, vertexEdges);
+		TopTools_IndexedMapOfShape own, outline;
+		TopExp::MapShapes(face, TopAbs_EDGE, own);
+		TopExp::MapShapes(outer, TopAbs_VERTEX, outline);
+		const double square = std::cos(0.5 * M_PI / 180.0); // stands square to the face within 0.5 degrees
+		const double sharp = std::sin(1.0 * M_PI / 180.0);  // at least 1 degree away from flat
+		std::set<Standard_Integer> found;
+		for (Standard_Integer v = 1; v <= outline.Extent(); ++v) {
+			const Standard_Integer at = vertexEdges.FindIndex(outline(v));
+			if (at == 0) continue;
+			for (TopTools_ListIteratorOfListOfShape it(vertexEdges(at)); it.More(); it.Next()) {
+				const TopoDS_Edge edge = TopoDS::Edge(it.Value());
+				if (own.Contains(edge) || BRep_Tool::Degenerated(edge)) continue;
+				BRepAdaptor_Curve curve(edge);
+				if (curve.GetType() != GeomAbs_Line) continue;
+				if (std::abs(curve.Line().Direction().Dot(normal)) < square) continue;
+				if (!CornersEdgeIsSharpConvex(edge, edgeFaces, sharp)) continue;
+				const Standard_Integer index = edges.FindIndex(edge);
+				if (index > 0) found.insert(index - 1);
+			}
+		}
+		NSMutableArray<NSNumber *> *result = [NSMutableArray arrayWithCapacity:found.size()];
+		for (const Standard_Integer index : found) [result addObject:@(index)];
+		return result;
+	} catch (...) {
+		return nil;
 	}
 }
 

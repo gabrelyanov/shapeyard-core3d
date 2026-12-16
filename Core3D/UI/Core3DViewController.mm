@@ -30060,6 +30060,10 @@ std::unordered_map<NSUInteger,B2BudgetSessionBox>& B2BudgetSessions(){
     return [GLController lessonEdgeSegmentsWithEntityIdentifier:entityIdentifier] ?: @[];
 }
 
+- (nullable NSArray<NSNumber *> *)outsideCornerEdgesOfPickedFace {
+    return [GLController outsideCornerEdgesOfPickedFace];
+}
+
 - (void)viewWillUpdateUIState:(UIStateChanging)state {}
 
 - (void)viewDidSetup {

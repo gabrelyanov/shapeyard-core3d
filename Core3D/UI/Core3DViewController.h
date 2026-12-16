@@ -2997,6 +2997,14 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 //! empty array for any other edge.
 - (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier
     NS_SWIFT_NAME(lessonEdgeSegments(entityIdentifier:));
+//! More > Corners (CTO 15 Dec 15:08; every build, read-only): with exactly ONE flat face of one editable part
+//! picked, the part's edges (same zero-based topology numbers as lessonEdgeSegments / lessonSelectEdges) that are
+//! straight, stand square to that face (within 0.5 degrees), touch its OUTER outline and meet their two faces at a
+//! sharp convex angle: the upright edges at the face's sharp outside corners. Holes, slots, inside corners, rims and
+//! corners already round are never in it. Empty when the flat face has no such corner (a cylinder's cap); nil when
+//! the pick is not exactly one flat face of one part. Changes nothing.
+- (nullable NSArray<NSNumber *> *)outsideCornerEdgesOfPickedFace
+    NS_SWIFT_NAME(outsideCornerEdgesOfPickedFace());
 
 - (Core3DEdgeTreatmentCapture *)captureEdgeTreatment:(NSString *)entityIdentifier
     expected:(Core3DSceneSnapshot *)expected NS_SWIFT_NAME(captureEdgeTreatment(entityIdentifier:expected:));
