@@ -246,22 +246,52 @@ inline BuildRefusal BuildPlacements(const Definition& definition,
         Matrix startFrame{};
         const Vector3 sourceY = MatrixAxis(definition.sourceFrame, 1);
         const Vector3 sourceZ = MatrixAxis(definition.sourceFrame, 2);
-        // Up not set: ONE axis of the part for the whole path (Z if it stays clear of every
-        // sampled tangent, else Y, else X), so the up side never switches between copies.
+        // Up not set: ONE axis of the part for the whole path, chosen from the PATH, not from the
+        // copies (Fable review of 25765644), so the up side never switches between copies and does
+        // not depend on how many copies there are. Follow: the tangents at 65 evenly spaced
+        // parameters plus every sample; Z is kept while it stays 0.9 or less along the path,
+        // otherwise the axis the path comes least close to (equal: Z, then Y, then X). Follow
+        // without twisting needs an Up only at the start: the first axis clear of the start tangent.
         Vector3 defaultUp = sourceZ;
         if (!definition.orientation.hasUpVector
             && definition.orientation.policy != OrientationPolicy::Fixed) {
             const Vector3 candidates[3] = {sourceZ, sourceY, MatrixAxis(definition.sourceFrame, 0)};
             bool chosen = false;
-            for (const Vector3& candidate : candidates) {
+            if (definition.orientation.policy == OrientationPolicy::Bishop) {
+                for (const Vector3& candidate : candidates) {
+                    Vector3 projected{};
+                    if (ProjectNormal(candidate, samples.front().tangent,
+                            definition.minimumTangent, projected)) {
+                        defaultUp = candidate; chosen = true; break;
+                    }
+                }
+            } else {
+                std::vector<Vector3> tangents; tangents.reserve(65 + samples.size());
+                for (int step = 0; step <= 64; ++step) {
+                    const double parameter = domainFirst + (domainLast - domainFirst) * double(step) / 64.0;
+                    bounded_curve::Evaluation evaluation; Vector3 tangent{};
+                    if (bounded_curve::Evaluate(path.value.definition, parameter, evaluation)
+                            == bounded_curve::EvaluationRefusal::None
+                        && bounded_curve::Normalize(evaluation.derivative, definition.minimumTangent, tangent))
+                        tangents.push_back(tangent);
+                }
+                for (const Sample& sample : samples) tangents.push_back(sample.tangent);
+                double closest[3] = {0, 0, 0};
+                for (int axis = 0; axis < 3; ++axis)
+                    for (const Vector3& tangent : tangents)
+                        closest[axis] = std::max(closest[axis],
+                            std::abs(bounded_curve::Dot(candidates[axis], tangent)));
+                int pick = 0;
+                if (closest[0] > 0.9)
+                    for (int axis = 1; axis < 3; ++axis) if (closest[axis] < closest[pick]) pick = axis;
                 bool clear = true;
                 for (const Sample& sample : samples) {
                     Vector3 projected{};
-                    if (!ProjectNormal(candidate, sample.tangent, definition.minimumTangent, projected)) {
+                    if (!ProjectNormal(candidates[pick], sample.tangent, definition.minimumTangent, projected)) {
                         clear = false; break;
                     }
                 }
-                if (clear) { defaultUp = candidate; chosen = true; break; }
+                if (clear) { defaultUp = candidates[pick]; chosen = true; }
             }
             if (!chosen) return BuildRefusal::InvalidUpVector;
         }
