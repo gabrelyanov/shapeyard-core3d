@@ -105,6 +105,12 @@ struct BevelPreviewWorkerSource {
     //! Split lines the merge removed are drawn back even when some edge (a
     //! cone's tip, a sphere's pole) could not be selected.
     Standard_Boolean isObjectSelection = Standard_False;
+    //! FABLE-REVIEW-152d9e15 follow-up 1: when shape is the seam-split part,
+    //! the part and edges before the split. The far-border guard of every size
+    //! probe (PlainBevelBuildsAt) is asked on them too, since on the split part
+    //! a border on the other half of a split round face is not measured.
+    TopoDS_Shape guardShape;
+    std::vector<TopoDS_Edge> guardEdges;
 };
 
 struct BevelPreviewWorkerRequest {
@@ -1931,6 +1937,13 @@ Standard_Boolean PlainBevelBuildsAt(
                 theSource.shape, theSource.edges, theValue, theIsChamfer)) {
             return Standard_False;
         }
+        // FABLE-REVIEW-152d9e15 follow-up 1: on the seam-split part the guard
+        // is asked on the part as it was too; either one refuses = no build.
+        if (!theSource.guardShape.IsNull()
+            && fillet_reach::ReachesFarBorder(theSource.guardShape,
+                   theSource.guardEdges, theValue, theIsChamfer)) {
+            return Standard_False;
+        }
         Handle(BevelCancellationIndicator) aProgress =
             new BevelCancellationIndicator(theCancellation);
         TopoDS_Shape aShape;
@@ -2883,15 +2896,45 @@ private:
                     // FABLE-REVIEW-2f3f5c7c follow-up 2 (CTO 10:06 16 Dec item 7): on a part the seam split is for,
                     // the size probes below build on the split part, as the round itself would (the exact lid named
                     // no size at 0.3 / 0.4 while the same lid turned named 0.1; iPad boolean-20261216-143820-47537).
-                    // The far-border distance checks stay on the part as it is.
+                    // The far-border distance checks here stay on the part as it is, and every probe on the split
+                    // part asks the guard on the part as it is too (FABLE-REVIEW-152d9e15 follow-up 1, guardShape).
                     BevelPreviewWorkerSource aProbeSource = aSource;
+                    // FABLE-REVIEW-152d9e15 follow-up 2: a round on the split part that would not take every picked
+                    // edge (Contour 0, the question the direct round asks) names no size.
+                    Standard_Boolean aProbeMissesAnEdge = Standard_False;
                     if (!aSource.retainedInput && !isChamfer && !wasCancelled()
                         && FacesWithAnEdgeOnTheSeam(aSource.shape) > 0) {
                         TopoDS_Shape aProbeSplit;
                         std::vector<TopoDS_Edge> aProbeEdges;
                         if (SplitClosedFacesForRound(aSource.shape, aSource.edges, aProbeSplit, aProbeEdges)) {
-                            aProbeSource.shape = aProbeSplit;
-                            aProbeSource.edges = aProbeEdges;
+                            Standard_Integer aNotTaken = 0;
+                            try {
+                                OCC_CATCH_SIGNALS
+                                BRepFilletAPI_MakeFillet aContours(aProbeSplit);
+                                for (const TopoDS_Edge& anEdge : aProbeEdges) {
+                                    aContours.Add(aDistance, anEdge);
+                                }
+                                for (const TopoDS_Edge& anEdge : aProbeEdges) {
+                                    if (aContours.Contour(anEdge) == 0) {
+                                        ++aNotTaken;
+                                    }
+                                }
+                            } catch (...) {
+                                aNotTaken = static_cast<Standard_Integer>(aProbeEdges.size());
+                            }
+                            if (aNotTaken > 0) {
+                                aProbeMissesAnEdge = Standard_True;
+                            } else {
+                                aProbeSource.shape = aProbeSplit;
+                                aProbeSource.edges = aProbeEdges;
+                                aProbeSource.guardShape = aSource.shape;
+                                aProbeSource.guardEdges = aSource.edges;
+                            }
+#ifdef DEBUG
+                            std::fprintf(stderr, "BEVELSEAM far-border split takes %zu of %zu picked edges%s\n",
+                                aProbeEdges.size() - static_cast<size_t>(aNotTaken), aProbeEdges.size(),
+                                aNotTaken > 0 ? " -> names no size" : "");
+#endif
                         }
 #ifdef DEBUG
                         std::fprintf(stderr, "BEVELSEAM far-border probes on the split part: %d\n",
@@ -2985,7 +3028,7 @@ private:
                             return aResult;
                         }
                     }
-                    if (!aSource.retainedInput && !isChamfer
+                    if (!aSource.retainedInput && !isChamfer && !aProbeMissesAnEdge
                         && theRequest.sources.size() == 1) {
                         ClassifyFailedPlainBevel(
                             aProbeSource, aDistance, Standard_False,
@@ -3177,6 +3220,8 @@ private:
                                 aRoundEdges = aSplitEdges;
                                 aRoundSource.shape = aRoundShape;
                                 aRoundSource.edges = aRoundEdges;
+                                aRoundSource.guardShape = aSource.shape;
+                                aRoundSource.guardEdges = aSource.edges;
                             }
                         }
                     }
