@@ -1723,11 +1723,14 @@ void DebugPrintRoundFaces(const char* theTag,
                 if (aMeshAsked && i <= aMeshedFaces.Extent()) {
                     (void)DebugMeshPointBox(aMeshedFaces(i), fm);
                 }
+                GProp_GProps anArea, aShare;
+                BRepGProp::SurfaceProperties(aFace, anArea);
+                BRepGProp::VolumeProperties(aFace, aShare, 1.0e-9, Standard_False, Standard_False);
                 std::fprintf(stderr,
-                    "BEVELHAIRFACES %s face %d type=%d from=%d box=[%.6f %.6f %.6f | %.6f %.6f %.6f] mesh=[%.6f %.6f %.6f | %.6f %.6f %.6f] uv=[%.6f %.6f | %.6f %.6f]\n",
+                    "BEVELHAIRFACES %s face %d type=%d from=%d box=[%.6f %.6f %.6f | %.6f %.6f %.6f] mesh=[%.6f %.6f %.6f | %.6f %.6f %.6f] uv=[%.6f %.6f | %.6f %.6f] area=%.6f share=%.6f\n",
                     theTag, i, static_cast<int>(BRepAdaptor_Surface(aFace).GetType()), aFrom,
                     b[0], b[1], b[2], b[3], b[4], b[5], fm[0], fm[1], fm[2], fm[3], fm[4], fm[5],
-                    u0, u1, v0, v1);
+                    u0, u1, v0, v1, anArea.Mass(), aShare.Mass());
             }
         }
     } catch (...) {
@@ -3014,6 +3017,24 @@ private:
 #ifdef DEBUG
                             std::fprintf(stderr, "BEVELSEAM split made=%d edges %zu->%zu\n", aMade ? 1 : 0,
                                 aSource.edges.size(), aSplitEdges.size());
+                            if (aMade && std::getenv("SHAPEYARD_DEBUG_BEVEL_SEAM_VOLUME") != nullptr) {
+                                for (const Standard_Real anEps : {1.0e-9, 1.0e-12}) {
+                                    GProp_GProps aWhole, aSplitProps;
+                                    const Standard_Real e1 = BRepGProp::VolumeProperties(aSource.shape, aWhole, anEps,
+                                        Standard_False, Standard_False);
+                                    const Standard_Real e2 = BRepGProp::VolumeProperties(aSplit, aSplitProps, anEps,
+                                        Standard_False, Standard_False);
+                                    std::fprintf(stderr, "BEVELSEAM volume eps=%g part=%.9f (err %g) split=%.9f (err %g) "
+                                        "split-part=%.9f\n", anEps, aWhole.Mass(), e1, aSplitProps.Mass(), e2,
+                                        aSplitProps.Mass() - aWhole.Mass());
+                                }
+                                GProp_GProps aPlain;
+                                BRepGProp::VolumeProperties(aSplit, aPlain);
+                                GProp_GProps aPlainWhole;
+                                BRepGProp::VolumeProperties(aSource.shape, aPlainWhole);
+                                std::fprintf(stderr, "BEVELSEAM volume gauss part=%.9f split=%.9f split-part=%.9f\n",
+                                    aPlainWhole.Mass(), aPlain.Mass(), aPlain.Mass() - aPlainWhole.Mass());
+                            }
 #endif
                             if (aMade) {
                                 aRoundShape = aSplit;
