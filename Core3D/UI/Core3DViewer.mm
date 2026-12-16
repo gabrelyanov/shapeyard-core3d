@@ -3,11 +3,15 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include <BRepClass_FaceClassifier.hxx>
 #include <BRepTools.hxx>
 #include <Bnd_Box.hxx>
+#include <ElSLib.hxx>
+#include <gp_Quaternion.hxx>
+#include <TopLoc_Location.hxx>
 #include <gp_Pnt2d.hxx>
 #include "../OCCTKit/NativeMeshVertexMove.hxx"
 #include "../OCCTKit/CommittedFaceCheckedBits.h"
 #include "CheckedBitsGuard.hxx"
 #include "../OCCTKit/BooleanPartLimit.hxx"
+#include "../OCCTKit/MeshSafeTransform.hxx"
 #include "../OCCTKit/NativeMeshRegionExtrude.hxx"
 //
 //  Core3DViewer.m
@@ -2752,6 +2756,176 @@ bool Core3DViewer::holeAnchor(const std::string& entity, std::uint32_t faceIndex
         worldDirection=gp_Dir(normal.Reversed()).Transformed(toWorld);
         return true;
     }catch(...){return false;}
+}
+
+namespace {
+// A flat face of a part: its centre and outward normal in world coordinates. False when not flat.
+bool SeatFlatFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Trsf& toWorld,
+    TopoDS_Face& face, gp_Pnt& centre, gp_Dir& outward, bool& flat) {
+    flat = false;
+    TopTools_IndexedMapOfShape faces; TopExp::MapShapes(shape, TopAbs_FACE, faces);
+    if (faceIndex >= std::uint32_t(faces.Extent())) return false;
+    face = TopoDS::Face(faces(int(faceIndex) + 1));
+    BRepAdaptor_Surface surface(face, Standard_False);
+    if (surface.GetType() != GeomAbs_Plane) return true;
+    flat = true;
+    // The face's own side as holeAnchor takes it (D1U x D1V): a mirrored shape has left-handed plane frames, where
+    // the plane's axis points the other way (review 8b55ccb1 item 1: a Mirror copy was seated inside the base).
+    const gp_Ax3 frame = surface.Plane().Position();
+    gp_Dir normal = frame.XDirection().Crossed(frame.YDirection());
+    if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
+    GProp_GProps area; BRepGProp::SurfaceProperties(face, area);
+    if (!(area.Mass() > 0)) return false;
+    centre = area.CentreOfMass().Transformed(toWorld);
+    outward = normal.Transformed(toWorld);
+    return true;
+}
+}
+
+bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, const std::string& targetEntity,
+    std::uint32_t targetFaceIndex, const gp_Pnt& worldPoint, double gap, bool apply, std::string& refusal) noexcept {
+    refusal = "invalid";
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull() || !std::isfinite(gap)
+        || !std::isfinite(worldPoint.X()) || !std::isfinite(worldPoint.Y()) || !std::isfinite(worldPoint.Z())) return false;
+    if (entity == targetEntity) { refusal = "same-part"; return false; }
+    try {
+        OCC_CATCH_SIGNALS
+        clearSeatPreview();
+        if (!canBeginCommittedEdit()) { refusal = "busy"; return false; }
+        Handle(AIS_Shape) presentation, targetPresentation; TDF_Label label, targetLabel;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)
+            || !FindEntityPresentation(myContext, myDoc, targetEntity, targetPresentation, targetLabel)) return false;
+        // Free parts only: a parent-relative occurrence is not world space (as the gizmo).
+        for (const auto& part : {presentation, targetPresentation}) {
+            const auto parent = part->CombinedParentTransformation();
+            if (!parent.IsNull() && parent->Form() != gp_Identity) return false;
+        }
+        // Seat works on the one selected part (More > Seat); the edit's admission asks the same.
+        int selected = 0; bool movingSelected = false;
+        for (myContext->InitSelected(); myContext->MoreSelected(); myContext->NextSelected()) {
+            ++selected; movingSelected = movingSelected || myContext->SelectedInteractive() == presentation;
+        }
+        if (selected != 1 || !movingSelected) { refusal = "not-selected"; return false; }
+        OcctObjectTransformState before;
+        if (!myDoc->CaptureObjectTransformStateForLabel(label, before)) return false;
+        TopoDS_Face face, targetFace; gp_Pnt centre, targetCentre; gp_Dir outward, targetOutward; bool flat = false;
+        if (!SeatFlatFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
+                face, centre, outward, flat)) return false;
+        if (!flat) { refusal = "not-flat"; return false; }
+        if (!SeatFlatFace(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
+                targetPresentation->LocalTransformation(), targetFace, targetCentre, targetOutward, flat)) return false;
+        if (!flat) { refusal = "target-not-flat"; return false; }
+        // The point must lie on the target face (in its plane, inside its outline).
+        {
+            const gp_Trsf toLocal = targetPresentation->LocalTransformation().Inverted();
+            const gp_Pnt local = worldPoint.Transformed(toLocal);
+            BRepAdaptor_Surface surface(targetFace, Standard_False);
+            const gp_Pln plane = surface.Plane();
+            Bnd_Box box; BRepBndLib::Add(targetFace, box);
+            const double size = box.IsVoid() ? 0 : std::sqrt(box.SquareExtent());
+            double u = 0, v = 0; ElSLib::Parameters(plane, local, u, v);
+            BRepClass_FaceClassifier inside(targetFace, gp_Pnt2d(u, v), std::max(Precision::Confusion(), size * 1e-9));
+            if (plane.Distance(local) > std::max(Precision::Confusion(), size * 1e-6)
+                || inside.State() == TopAbs_OUT) { refusal = "point-off-face"; return false; }
+        }
+        // The turn: the face's outward normal onto the opposite of the target's, the shortest way.
+        const gp_Vec from(outward), to(targetOutward.Reversed());
+        // Parallel within 1e-12 on the dot product (a tilt under about 1.4e-6 rad) counts as no turn: the faces then
+        // stay that far from parallel, far below what a part can show (review 8b55ccb1 item 5).
+        const bool turned = from.Dot(to) < 1.0 - 1e-12;
+        gp_Trsf delta;
+        if (turned) {
+            gp_Quaternion rotation;
+            if (from.Dot(to) < -1.0 + 1e-12) {
+                // Facing the same way: half a turn about any line in the face.
+                const gp_Vec helper = std::abs(outward.Z()) < 0.9 ? gp_Vec(0, 0, 1) : gp_Vec(1, 0, 0);
+                rotation.SetVectorAndAngle(from.Crossed(helper).Normalized(), M_PI);
+            } else {
+                rotation.SetRotation(from, to);
+            }
+            delta.SetRotation(rotation);
+        }
+        const gp_XYZ goal = worldPoint.XYZ() + gp_XYZ(targetOutward.XYZ()) * gap;
+        delta.SetTranslationPart(gp_Vec(goal - centre.Transformed(delta).XYZ()));   // delta has no move yet
+        OrdinaryTransformChange request;
+        request.label = label;
+        request.presentation = presentation;
+        request.shape = presentation->Shape();
+        if (turned) {
+            request.operation = OrdinaryTransformOperation::Place;
+            request.transform = delta * before.transform;
+        } else {
+            // No turn: a plain Move, keeping the exact stored turn and size.
+            request.operation = OrdinaryTransformOperation::Translate;
+            request.transform = before.transform;
+            request.transform.SetTranslationPart(gp_Vec(before.transform.TranslationPart() + delta.TranslationPart()));
+        }
+        if (!apply) {
+            _seatPreview = presentation;
+            _seatPreviewRestore = presentation->LocalTransformation();
+            _seatPreviewLabel = label;
+            myContext->SetLocation(presentation, TopLoc_Location(request.transform));
+            myContext->UpdateCurrentViewer();
+            refusal.clear();
+            return true;
+        }
+        OrdinaryEditResult failure = OrdinaryEditResult::Invalid;
+        auto lease = beginOrdinaryTransform({request}, &failure);
+        const OrdinaryEditResult result = lease ? lease.stageAndCommit() : failure;
+        if (result != OrdinaryEditResult::Committed) {
+            refusal = result == OrdinaryEditResult::Busy ? "busy" : "invalid";
+#ifdef DEBUG
+            refusal += " result " + std::to_string(int(result)) + (lease ? " staged" : " not admitted");
+#endif
+            return false;
+        }
+        myContext->UpdateCurrentViewer();
+        refusal.clear();
+        return true;
+    } catch (...) { return false; }
+}
+
+bool Core3DViewer::drawnPlace(const std::string& entity, gp_XYZ& place) noexcept {
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull()) return false;
+    try {
+        Handle(AIS_Shape) presentation; TDF_Label label;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
+        place = presentation->LocalTransformation().TranslationPart();
+        return true;
+    } catch (...) { return false; }
+}
+
+bool Core3DViewer::seatFaceIsFlat(const std::string& entity, std::uint32_t faceIndex, bool& flat) noexcept {
+    flat = false;
+    if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull()) return false;
+    try {
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation; TDF_Label label;
+        if (!FindEntityPresentation(myContext, myDoc, entity, presentation, label)) return false;
+        TopoDS_Face face; gp_Pnt centre; gp_Dir outward;
+        return SeatFlatFace(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(),
+            face, centre, outward, flat);
+    } catch (...) { flat = false; return false; }
+}
+
+bool Core3DViewer::clearSeatPreview() noexcept {
+    if (![NSThread isMainThread]) return false;
+    if (_seatPreview.IsNull()) return true;
+    const Handle(AIS_Shape) shown = _seatPreview;
+    _seatPreview.Nullify();
+    try {
+        // Put the part where the document has it now, not where it was when the preview began (an Undo or
+        // another edit may have moved it since). A part that is gone or no longer drawn is only forgotten.
+        if (!myContext.IsNull() && myContext->IsDisplayed(shown)) {
+            OcctObjectTransformState now;
+            const bool known = !myDoc.IsNull() && !_seatPreviewLabel.IsNull()
+                && myDoc->CaptureObjectTransformStateForLabel(_seatPreviewLabel, now);
+            myContext->SetLocation(shown, TopLoc_Location(known ? now.transform : _seatPreviewRestore));
+            myContext->UpdateCurrentViewer();
+        }
+    } catch (...) { _seatPreviewLabel.Nullify(); return false; }
+    _seatPreviewLabel.Nullify();
+    return true;
 }
 
 bool Core3DViewer::isBooleanResult(const std::string& entity) noexcept {
@@ -6775,6 +6949,14 @@ NativeHistoryTransition Core3DViewer::performHistory(NativeHistoryDirection dire
         result.refreshSelection=true;result.requestRender=true;
         result.primaryInteractionCancelled=cancelled;return result;
     }
+    if (!_seatPreview.IsNull()) {
+        // As the raw preview above: Undo or Redo with a Seat preview shown only takes the preview away.
+        const bool cleared = clearSeatPreview();
+        result.outcome = cleared ? NativeHistoryOutcome::PreviewCancelled
+                                 : NativeHistoryOutcome::PreviewCancellationFailed;
+        result.refreshSelection = true; result.requestRender = true;
+        result.primaryInteractionCancelled = cleared; return result;
+    }
     // Preview notifications may synchronously replace the interactors. Keep the
     // executing owners alive and stop before touching a replacement's state.
     const auto objectInteractor = _objectInteractor;
@@ -7515,7 +7697,8 @@ void Core3DViewer::observeNativePlanningInteraction(bool historyPublication) noe
 }
 
 bool Core3DViewer::canBeginCommittedEdit() const noexcept {
-    return !_rawR2PreviewPresentation
+    // A Seat preview moves a part's drawing only; no other edit starts under it (seatPart clears it first).
+    return !_rawR2PreviewPresentation && _seatPreview.IsNull()
         && canBeginCommittedEditIgnoringRawR2Preview();
 }
 
@@ -10608,6 +10791,7 @@ retained_fillet::Candidates Core3DViewer::retainedFilletCandidates(const Cylindr
 std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutProgramEdit(const CylindricalCutProgramSnapshot& original,
     const retained_boolean::ProgramEdit& edit,
     const ObjectFrameIdentity& identity,std::uint64_t presentation,std::uint32_t width,std::uint32_t height)noexcept {
+    lastProgramBoreNonparallelAxis=-1;lastProgramBoreNonparallelEarlierStep=false;
     RetainedValidationOperationScope validationOperation;
     if(!NSThread.isMainThread)CORE3D_CUT_REFUSE("program-prepare.thread", {});
     lastRetainedFilletAdmissionOutcome=retained_fillet::Outcome::Generic;
@@ -10666,12 +10850,29 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutProgramEdit(
         // This packet emits only v2 programs. A legacy one-bore radius keeps
         // its exact legacy API; nothing is silently downgraded or reissued.
         if(!program||!retained_boolean::Valid(*program))CORE3D_CUT_REFUSE("program-prepare.program-validation", {});
+        // The first saved hole that does not run along the part's drawing direction, for the HintLine only:
+        // that direction's object-local axis, and whether the hole was saved before (an append adds its hole last).
+        const auto noteNonparallelBore=[&]{
+            for(const auto& step:program->steps){
+                const auto clearance=saved_cut_bore_clearance::Inspect(
+                    saved_boolean_result::detail::GeometryView(*program,step.operand));
+                if(clearance.status!=saved_cut_bore_clearance::Status::Nonparallel)continue;
+                lastProgramBoreNonparallelAxis=clearance.requiredLocalAxis>=0?clearance.requiredLocalAxis:-2;
+                lastProgramBoreNonparallelEarlierStep=&step!=&program->steps.back();
+                return;
+            }
+        };
         // Derived disk budget and all pair/source clearances are admission
         // obligations, before a work item or ordinary history lease exists.
         if(retained_boolean::HasWedge(*program)){
             if(!saved_boolean_result::detail::AdmitSections(*program))CORE3D_CUT_REFUSE("program-clearance.convex-sections-or-host", {});
         }else if(retained_boolean::HasRing(*program)?!saved_boolean_result::detail::AdmitDisks(*program):
-            (program->steps.size()>=2&&!saved_boolean_result::detail::SeparateDisks(*program)))CORE3D_CUT_REFUSE("program-clearance.disk-budget-or-separation", {});
+            (program->steps.size()>=2&&!saved_boolean_result::detail::SeparateDisks(*program))){
+            // Wording only: holes that do not all run along the part's drawing direction are refused here
+            // before the clearance loop below; name the first such hole the same way that loop does.
+            if(!retained_boolean::HasRing(*program))noteNonparallelBore();
+            CORE3D_CUT_REFUSE("program-clearance.disk-budget-or-separation", {});
+        }
         // Pair separation alone says nothing about containment by the host.
         // Check every plain bore against the unchanged source at admission,
         // including an append to an already retained loft/circle program.
@@ -10683,6 +10884,7 @@ std::shared_ptr<NativeSolidWork> Core3DViewer::prepareCylindricalCutProgramEdit(
                 if(clearance.status!=saved_cut_bore_clearance::Status::ClearRecipeDisk
                     &&!(singleTransverseFillet
                         &&clearance.status==saved_cut_bore_clearance::Status::ClearRecipeTransverse)){
+                    if(clearance.status==saved_cut_bore_clearance::Status::Nonparallel)noteNonparallelBore();
                     CORE3D_CUT_DETAIL("program-clearance.source-disk",clearance.status);return {};
                 }
             }
@@ -12236,7 +12438,9 @@ std::shared_ptr<const PreparedImportedDocument> Core3DViewer::prepareImportedDoc
             scaling.SetScale(gp::Origin(), scale);
             // Copy the triangles too: a triangle-only part (STL, OBJ) is otherwise left at its
             // file size in an inch or metre project (Fable review 17 Nov, K18).
-            BRepBuilderAPI_Transform transformed(part, scaling, Standard_True, Standard_True);
+            // MeshSafeTransform: copyMesh must stay Standard_False elsewhere (OCCT 7.8.0
+            // BRepTools_TrsfModification::NewTriangulation writes past the normals).
+            core3d::MeshSafeTransform transformed(part, scaling);
             if (!transformed.IsDone() || transformed.Shape().IsNull()) return false;
             out = transformed.Shape();
             return true;

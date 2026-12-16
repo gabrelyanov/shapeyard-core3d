@@ -566,6 +566,7 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
             OrdinaryTransformRecord record;
             if (request.operation != OrdinaryTransformOperation::Translate
                 && request.operation != OrdinaryTransformOperation::Rotate
+                && request.operation != OrdinaryTransformOperation::Place
                 && request.operation != OrdinaryTransformOperation::Scale
                 && request.operation != OrdinaryTransformOperation::MeshUVAtlas
                 && request.operation != OrdinaryTransformOperation::MeshVertexMove
@@ -739,6 +740,15 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
                         }
                     }
                 }
+            } else if (request.operation == OrdinaryTransformOperation::Place) {
+                // Seat: one part turned and moved in one step. Only its placement may change:
+                // the same shape, the same size, no mirror, alone, never collective or permitted.
+                if (permit || changes.size() != 1 || request.collectiveWorldDelta
+                    || !record.previous.shape.IsEqual(request.shape)
+                    || record.previous.transform.ScaleFactor() != request.transform.ScaleFactor()
+                    || record.previous.transform.IsNegative() != request.transform.IsNegative()) {
+                    CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
+                }
             }
             const bool geometryChanges = !record.previous.shape.IsEqual(request.shape);
             if (request.inspectorPrimitiveKind != 0
@@ -887,6 +897,7 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
                 if(permit||changes.size()!=1||geometryChanges
                     ||(request.operation!=OrdinaryTransformOperation::Translate
                         &&request.operation!=OrdinaryTransformOperation::Rotate
+                        &&request.operation!=OrdinaryTransformOperation::Place
                         &&request.operation!=OrdinaryTransformOperation::Scale))
                     CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
                 if(wholeProgram){

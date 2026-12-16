@@ -6,6 +6,7 @@
 #include "../OCCTKit/OcctDocument.h"
 #include "../OCCTKit/PatternAllLabelAuthority.hxx"
 #include "../OCCTKit/EnclosurePersistence.hxx"
+#include "../OCCTKit/MeshSafeTransform.hxx"
 #include "../Scene/OcctSceneSnapshotBuilder.hpp"
 #import "../Viewport/Core3DSceneSnapshotFactory.hpp"
 
@@ -47,6 +48,7 @@
 #include <NCollection_Map.hxx>
 #include <OSD_Path.hxx>
 #include <Poly_Triangulation.hxx>
+#include <gp_Pln.hxx>
 #include <Precision.hxx>
 #include <Prs3d_Drawer.hxx>
 #include <RWMesh_FaceIterator.hxx>
@@ -1614,7 +1616,9 @@ bool ApplyPrivateExportTransforms(
             scale.SetScale(gp_Pnt(0, 0, 0), factor);
             // CopyMesh preserves authored UVs and handles negative scale's
             // triangle winding/normals. BRep surfaces stay analytic for STEP.
-            BRepBuilderAPI_Transform transformed(original, scale, Standard_True, Standard_True);
+            // MeshSafeTransform: copyMesh must stay Standard_False elsewhere (OCCT 7.8.0
+            // BRepTools_TrsfModification::NewTriangulation writes past the normals).
+            core3d::MeshSafeTransform transformed(original, scale);
             ThrowIfCancelled(state);
             if (!transformed.IsDone() || transformed.Shape().IsNull()) { return false; }
             std::vector<std::pair<TDF_Label, TopoDS_Shape>> replacements;
@@ -1630,7 +1634,7 @@ bool ApplyPrivateExportTransforms(
                     // independent binding in this private export copy instead of
                     // asking the current root's modifier to resolve an old shape.
                     budgetCopiedMesh(previous);
-                    BRepBuilderAPI_Transform retained(previous, scale, Standard_True, Standard_True);
+                    core3d::MeshSafeTransform retained(previous, scale);
                     ThrowIfCancelled(state);
                     if (!retained.IsDone()) { return false; }
                     replacement = retained.Shape();
@@ -2746,10 +2750,26 @@ private:
 // (zero-area) triangle on the corner patch's degenerate edge. Remove such
 // triangles from each freshly meshed face of the private export document.
 // Nodes are kept, so edge polygons and node indices stay valid; a face whose
-// triangles would all be removed is left unchanged. Returns removed count.
+// triangles would all be removed is left unchanged. Returns every collapsed
+// triangle found (left out, split into a neighbour or kept); no caller uses it.
+#ifdef DEBUG
+// CTO 15 Dec 03:58: the same export with the weld and without it (the old pass left the
+// sliver out) must enclose the same volume; XCTest turns the weld off with this switch.
+std::atomic<bool> gDebugSliverWeldDisabled{false};
+#endif
+
+// Fable review f7375c7d follow-ups 1 and 5: what the pass did, for the DEBUG line.
+struct CollapsedExportTriangleCounts {
+    Standard_Integer collapsed = 0;     // triangles found collapsed (left out, split or kept)
+    Standard_Integer slivers = 0;       // of them: three different corners in one line
+    Standard_Integer split = 0;         // slivers whose neighbour on the long edge was split
+    Standard_Integer kept = 0;          // slivers with no neighbour on that edge, kept to stay closed
+};
+
 Standard_Integer RemoveCollapsedExportTriangles(
     const TopoDS_Shape& meshingShape,
-    const std::shared_ptr<NativeExportState>& state) {
+    const std::shared_ptr<NativeExportState>& state,
+    CollapsedExportTriangleCounts* counts = nullptr) {
     Standard_Integer removed = 0;
     for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
         ThrowIfCancelled(state);
@@ -2761,6 +2781,13 @@ Standard_Integer RemoveCollapsedExportTriangles(
         const Standard_Integer nodeCount = mesh->NbNodes();
         std::vector<Poly_Triangle> kept;
         kept.reserve(static_cast<std::size_t>(count));
+        // CTO 14 Dec 19:08 (Rocket cone tips): a sliver whose three corners are
+        // distinct and in one line closes a T-junction: one side has edges A-M
+        // and M-B, the other side one triangle on A-B. Removing the sliver alone
+        // leaves those three edges open, so the triangle on A-B is split at M.
+        struct LineSliver { Standard_Integer a, b, m; Poly_Triangle triangle; };
+        std::vector<LineSliver> slivers;
+        Standard_Integer collapsedHere = 0;
         for (Standard_Integer index = 1; index <= count; ++index) {
             const Poly_Triangle triangle = mesh->Triangle(index);
             Standard_Integer n1 = 0, n2 = 0, n3 = 0;
@@ -2778,15 +2805,66 @@ Standard_Integer RemoveCollapsedExportTriangles(
             const bool collapsed = n1 == n2 || n1 == n3 || n2 == n3
                 || !(longest > 0.0) || shortest <= confusion
                 || !((b - a).Crossed(c - a).Modulus() > longest * 1e-10);
-            if (!collapsed) kept.push_back(triangle);
+            if (!collapsed) {
+                kept.push_back(triangle);
+                continue;
+            }
+            ++collapsedHere;
+            if (n1 != n2 && n1 != n3 && n2 != n3 && longest > 0.0 && shortest > confusion) {
+                // Corners distinct, none on another: the middle one is opposite the longest edge.
+                if (longest == ab) slivers.push_back({n1, n2, n3, triangle});
+                else if (longest == ac) slivers.push_back({n1, n3, n2, triangle});
+                else slivers.push_back({n2, n3, n1, triangle});
+            }
         }
+        // Follow-up 3: a sliver whose long edge lies on another sliver finds its neighbour only
+        // after that one is split, so passes repeat until one splits nothing.
+        std::vector<LineSliver> waiting = slivers;
+#ifdef DEBUG
+        if (gDebugSliverWeldDisabled.load(std::memory_order_acquire)) waiting.clear();
+#endif
+        for (bool progress = true; progress && !waiting.empty();) {
+          progress = false;
+          std::vector<LineSliver> unsplit;
+          for (const LineSliver& sliver : waiting) {
+            bool split = false;
+            for (std::size_t k = 0; k < kept.size() && !split; ++k) {
+                Standard_Integer t[3];
+                kept[k].Get(t[0], t[1], t[2]);
+                for (int e = 0; e < 3 && !split; ++e) {
+                    const Standard_Integer u = t[e], v = t[(e + 1) % 3], w = t[(e + 2) % 3];
+                    if (!((u == sliver.a && v == sliver.b) || (u == sliver.b && v == sliver.a))) continue;
+                    if (w == sliver.m) continue;
+                    // u -> v keeps its winding: (u, m, w) and (m, v, w).
+                    kept[k] = Poly_Triangle(u, sliver.m, w);
+                    kept.push_back(Poly_Triangle(sliver.m, v, w));
+                    split = true;
+                }
+            }
+            if (split) { progress = true; if (counts) ++counts->split; }
+            else unsplit.push_back(sliver);
+          }
+          waiting.swap(unsplit);
+        }
+        // No triangle of this face on A-B (it lies on another face): keep the
+        // sliver, a closed file beats one with a hole.
+        for (const LineSliver& sliver : waiting) {
+            kept.push_back(sliver.triangle);
+            if (counts) ++counts->kept;
+#if DEBUG
+            const gp_Pnt pa = mesh->Node(sliver.a), pm = mesh->Node(sliver.m), pb = mesh->Node(sliver.b);
+            NSLog(@"[NativeExportMeshDiagnostic] KEPT-SLIVER face-local (%.4f %.4f %.4f) (%.4f %.4f %.4f) (%.4f %.4f %.4f) location=%d",
+                pa.X(), pa.Y(), pa.Z(), pm.X(), pm.Y(), pm.Z(), pb.X(), pb.Y(), pb.Z(), location.IsIdentity() ? 0 : 1);
+#endif
+        }
+        if (counts) { counts->collapsed += collapsedHere; counts->slivers += static_cast<Standard_Integer>(slivers.size()); }
         const auto keptCount = static_cast<Standard_Integer>(kept.size());
-        if (keptCount == count || keptCount == 0) continue;
+        if (collapsedHere == 0 || keptCount == 0) continue;
         mesh->ResizeTriangles(keptCount, Standard_False);
         for (Standard_Integer index = 1; index <= keptCount; ++index) {
             mesh->SetTriangle(index, kept[static_cast<std::size_t>(index - 1)]);
         }
-        removed += count - keptCount;
+        removed += collapsedHere;
     }
     return removed;
 }
@@ -2968,6 +3046,7 @@ void MeshPrivateExportSurfaces(
     Message_ProgressScope piecesScope(whole.Next(4), "Refine export mesh",
         std::max<Standard_Integer>(1, static_cast<Standard_Integer>(pieces.size())));
     std::int64_t meshedNodes = 0, meshedTriangles = 0;
+    CollapsedExportTriangleCounts sliverCounts;
     // Cone part 1: ONE 2 s budget for every under-floor try of this export,
     // started at the first such try (CTO read 1 Dec 04:21 change B).
     std::optional<std::chrono::steady_clock::time_point> underFloorDeadline;
@@ -3180,14 +3259,7 @@ void MeshPrivateExportSurfaces(
                 "The committed geometry could not be meshed within the requested quality.");
         }
         if (qualityPreset) {
-            const Standard_Integer removedCollapsed = RemoveCollapsedExportTriangles(meshingShape, state);
-#if DEBUG
-            if (removedCollapsed > 0) {
-                NSLog(@"[NativeExportMeshDiagnostic] removedCollapsedTriangles=%d", removedCollapsed);
-            }
-#else
-            (void)removedCollapsed;
-#endif
+            RemoveCollapsedExportTriangles(meshingShape, state, &sliverCounts);
             for (TopExp_Explorer faces(meshingShape, TopAbs_FACE); faces.More(); faces.Next()) {
                 TopLoc_Location location;
                 const auto mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
@@ -3199,15 +3271,15 @@ void MeshPrivateExportSurfaces(
     // the display mesh, which carries the same collapsed fillet-corner
     // triangles; leave them out here too, as the presets, STL, FBX and USDZ do.
     if (state->meshQuality == Core3DExportMeshQualityViewport) {
-        const Standard_Integer removedViewport = RemoveCollapsedExportTriangles(compound, state);
-#if DEBUG
-        if (removedViewport > 0) {
-            NSLog(@"[NativeExportMeshDiagnostic] removedCollapsedViewportTriangles=%d", removedViewport);
-        }
-#else
-        (void)removedViewport;
-#endif
+        RemoveCollapsedExportTriangles(compound, state, &sliverCounts);
     }
+#if DEBUG
+    // One line per export (Fable review f7375c7d follow-ups 1 and 5): collapsed triangles found,
+    // of them slivers in one line, split into their neighbour, kept (no neighbour on the long edge).
+    NSLog(@"[NativeExportMeshDiagnostic] EXPORT-SLIVERS quality=%d collapsed=%d slivers=%d split=%d kept=%d",
+        static_cast<int>(state->meshQuality), sliverCounts.collapsed, sliverCounts.slivers,
+        sliverCounts.split, sliverCounts.kept);
+#endif
     ThrowIfCancelled(state);
 
     if (state->meshQuality != Core3DExportMeshQualityViewport) {
@@ -4763,6 +4835,40 @@ bool DebugMeshSavedGroupPrivateSurfaces(const TopoDS_Shape& shape) noexcept {
 
 + (void)debugE4EvictSharedCache {
     core3d::decal_layer::bake::publication::DebugEvictAll();
+}
+
++ (void)debugSetSliverWeldDisabled:(BOOL)disabled {
+    gDebugSliverWeldDisabled.store(disabled, std::memory_order_release);
+}
+
++ (NSDictionary<NSString *, id> *)debugSliverWeldOnFlatMesh:(NSArray<NSNumber *> *)points
+                                                   triangles:(NSArray<NSNumber *> *)triangles {
+    if (points.count % 3 != 0 || triangles.count % 3 != 0 || points.count == 0 || triangles.count == 0) return @{};
+    const Standard_Integer nodes = static_cast<Standard_Integer>(points.count / 3);
+    const Standard_Integer count = static_cast<Standard_Integer>(triangles.count / 3);
+    Handle(Poly_Triangulation) mesh = new Poly_Triangulation(nodes, count, false);
+    for (Standard_Integer i = 0; i < nodes; ++i) {
+        mesh->SetNode(i + 1, gp_Pnt(points[3 * i].doubleValue, points[3 * i + 1].doubleValue, points[3 * i + 2].doubleValue));
+    }
+    for (Standard_Integer i = 0; i < count; ++i) {
+        mesh->SetTriangle(i + 1, Poly_Triangle(triangles[3 * i].intValue, triangles[3 * i + 1].intValue,
+                                               triangles[3 * i + 2].intValue));
+    }
+    TopoDS_Face face = BRepBuilderAPI_MakeFace(gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), -1000, 1000, -1000, 1000).Face();
+    BRep_Builder().UpdateFace(face, mesh);
+    auto state = std::make_shared<NativeExportState>();
+    CollapsedExportTriangleCounts counts;
+    RemoveCollapsedExportTriangles(face, state, &counts);
+    TopLoc_Location location;
+    const Handle(Poly_Triangulation) result = BRep_Tool::Triangulation(face, location);
+    NSMutableArray<NSNumber *> *written = [NSMutableArray array];
+    for (Standard_Integer i = 1; !result.IsNull() && i <= result->NbTriangles(); ++i) {
+        Standard_Integer a = 0, b = 0, c = 0;
+        result->Triangle(i).Get(a, b, c);
+        [written addObjectsFromArray:@[@(a), @(b), @(c)]];
+    }
+    return @{@"collapsed": @(counts.collapsed), @"slivers": @(counts.slivers), @"split": @(counts.split),
+             @"kept": @(counts.kept), @"triangles": written};
 }
 
 + (BOOL)debugBinarySTLFacetHasZeroArea:(NSArray<NSNumber *> *)corners {
