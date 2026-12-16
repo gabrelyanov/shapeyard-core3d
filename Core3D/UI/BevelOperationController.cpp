@@ -1942,6 +1942,12 @@ Standard_Boolean PlainBevelBuildsAt(
         if (!theSource.guardShape.IsNull()
             && fillet_reach::ReachesFarBorder(theSource.guardShape,
                    theSource.guardEdges, theValue, theIsChamfer)) {
+#ifdef DEBUG
+            // The case follow-up 1 is for: the split part alone would have let
+            // this size reach the kernel.
+            std::fprintf(stderr, "BEVELGUARD whole part refuses %g, the split part alone passed it\n",
+                theValue);
+#endif
             return Standard_False;
         }
         Handle(BevelCancellationIndicator) aProgress =
