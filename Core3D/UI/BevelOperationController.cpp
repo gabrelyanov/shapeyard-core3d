@@ -58,6 +58,7 @@
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <ShapeUpgrade_ShapeDivideClosed.hxx>
 #include <ShapeUpgrade_ClosedFaceDivide.hxx>
+#include <ShapeUpgrade_WireDivide.hxx>
 #include <ShapeBuild_ReShape.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepTopAdaptor_FClass2d.hxx>
@@ -1499,6 +1500,9 @@ Standard_Boolean SplitClosedFacesForRound(const TopoDS_Shape& theShape,
         if (!aSplitAll) {
             Handle(SplitOnlyTriggeredFaces) aTool = new SplitOnlyTriggeredFaces();
             aTool->SetNbSplitPoints(1);
+            // As the stock tool (ShapeUpgrade_ShapeDivideClosed::SetNbSplitPoints): no splitting of wires, so the
+            // only difference from the old split is which faces are cut (FABLE-REVIEW-0cfd898c follow-up 2).
+            aTool->SetWireDivideTool(Handle(ShapeUpgrade_WireDivide)());
             for (Standard_Integer i = 1; i <= aTriggered.Extent(); ++i) {
                 TopLoc_Location aLoc;
                 aTool->surfaces.emplace_back(BRep_Tool::Surface(TopoDS::Face(aTriggered(i)), aLoc), aLoc);
