@@ -1388,6 +1388,10 @@ void DebugPrintBoundsGrowth(const char* theTag, const TopoDS_Shape& theSource,
     }
 }
 
+#endif
+// The seam trigger and the split below are not Debug-only: they were inside the Debug block above, so a Release
+// build (the App Store configuration) did not compile (release compile boolean dde7d8b73, 16 Dec). Debug builds are
+// unchanged.
 // SEAM-REPAIR-NOTE choice A (CTO 15:52 15 Dec), the trigger: a face closed in U (a cylinder, cone or revolved
 // side) where another edge of the same face lies on its seam line (its 2D curve sits at the seam's U along its whole
 // length). That is the A1 lid and the reach builds whose flat side ends exactly on the seam; a round there makes
@@ -1639,6 +1643,7 @@ Standard_Boolean SplitClosedFacesForRound(const TopoDS_Shape& theShape,
     }
 }
 
+#ifdef DEBUG
 // SEAM-REPAIR-NOTE section 3, the last net (reading first): every face the round made or changed is sampled on a
 // 3 x 3 grid inside its trimmed boundary and classified against the part before the round. A changed old face and a
 // made face whose middle lies inside the part (an outside round) may stand out at most r/100; a made face whose middle
