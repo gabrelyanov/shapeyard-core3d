@@ -4398,6 +4398,10 @@ static bool core3dAgentVector3(NSArray<NSNumber *> *values, double out[3]) {
 - (Core3DTransformInspectorPositionCommitResult)commitTransformInspectorValue:(double)value
     axis:(Core3DTransformInspectorAxis)axis expectedSnapshot:(Core3DTransformInspectorSnapshot *)snapshot
     kind:(core3d::TransformInspectorEditKind)kind placementPermit:(std::shared_ptr<core3d::NativeModelingCommitPermit>)permit;
+- (Core3DTransformInspectorPositionCommitResult)commitTransformInspectorValue:(double)value
+    axis:(Core3DTransformInspectorAxis)axis expectedSnapshot:(Core3DTransformInspectorSnapshot *)snapshot
+    kind:(core3d::TransformInspectorEditKind)kind placementPermit:(std::shared_ptr<core3d::NativeModelingCommitPermit>)permit
+    group:(const core3d::TransformInspectorGroupCommitRequest *)group;
 - (Core3DTransformInspectorPositionCommitResult)core3d_executeReservedPlacement:(Core3DModelingPreparedRequest *)request
     receiptFailure:(BOOL)receiptFailure;
 - (Core3DTransformInspectorPositionCommitResult)core3d_executeReservedPlacement:(Core3DModelingPreparedRequest *)request
@@ -25213,6 +25217,28 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
 - (Core3DTransformInspectorPositionCommitResult)commitTransformInspectorValue:(double)value
     axis:(Core3DTransformInspectorAxis)axis expectedSnapshot:(Core3DTransformInspectorSnapshot *)snapshot
     kind:(core3d::TransformInspectorEditKind)kind placementPermit:(std::shared_ptr<core3d::NativeModelingCommitPermit>)permit {
+    return [self commitTransformInspectorValue:value axis:axis expectedSnapshot:snapshot kind:kind
+        placementPermit:std::move(permit) group:nullptr];
+}
+
+- (Core3DTransformInspectorPositionCommitResult)
+    commitTransformInspectorGroupSize:(simd_double3)size
+                    displayedRotation:(simd_double3)degrees
+                             position:(simd_double3)position
+                     expectedSnapshot:(Core3DTransformInspectorSnapshot *)snapshot {
+    core3d::TransformInspectorGroupCommitRequest group;
+    group.size = {size.x, size.y, size.z};
+    group.displayedRotationDegrees = {degrees.x, degrees.y, degrees.z};
+    group.position = {position.x, position.y, position.z};
+    // The lease is filled from `snapshot` by the shared path; axis, kind and value are ignored for a group.
+    return [self commitTransformInspectorValue:0 axis:Core3DTransformInspectorAxisX expectedSnapshot:snapshot
+        kind:core3d::TransformInspectorEditKind::Dimension placementPermit:{} group:&group];
+}
+
+- (Core3DTransformInspectorPositionCommitResult)commitTransformInspectorValue:(double)value
+    axis:(Core3DTransformInspectorAxis)axis expectedSnapshot:(Core3DTransformInspectorSnapshot *)snapshot
+    kind:(core3d::TransformInspectorEditKind)kind placementPermit:(std::shared_ptr<core3d::NativeModelingCommitPermit>)permit
+    group:(const core3d::TransformInspectorGroupCommitRequest *)group {
     if (![NSThread isMainThread] || !_isSetuped || GLController == nil
         || GLController.viewer == nullptr) {
         return Core3DTransformInspectorPositionCommitResultUnavailable;
@@ -25285,8 +25311,14 @@ static std::vector<Handle(TopoDS_TShape)> Core3DDebugDocumentFaceShapes(const Ha
         request.axis = nativeAxis;
         request.value = value;
         request.kind = kind;
-        nativeResult = GLController.viewer
-            ->commitTransformInspectorPosition(request,std::move(permit));
+        if (group != nullptr) {
+            core3d::TransformInspectorGroupCommitRequest grouped = *group;
+            grouped.lease = request;
+            nativeResult = GLController.viewer->commitTransformInspectorGroup(grouped);
+        } else {
+            nativeResult = GLController.viewer
+                ->commitTransformInspectorPosition(request,std::move(permit));
+        }
     } catch (...) {
         nativeResult =
             core3d::TransformInspectorPositionCommitResult::InternalFailure;

@@ -1023,6 +1023,10 @@ namespace core3d {
                 const TransformInspectorPositionCommitRequest& request,
                 std::shared_ptr<NativeModelingCommitPermit> placementPermit = {})
                 noexcept;
+        //! By numbers: every typed value in one command (one Undo step), or nothing.
+        TransformInspectorPositionCommitResult
+            commitTransformInspectorGroup(
+                const TransformInspectorGroupCommitRequest& request) noexcept;
         //! Suppress any pending transform-inspector completion. Exact worker
         //! work already inside OCCT may still populate its bounded cache.
         void cancelTransformInspectorMeasurement() noexcept;

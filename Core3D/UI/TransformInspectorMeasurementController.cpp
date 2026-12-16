@@ -158,6 +158,19 @@ double DimensionFixedPoint(const std::array<double, 6>& theOwnBox, int theAxis, 
         : theOwnBox[i] * 0.5 + theOwnBox[i + 3] * 0.5;
 }
 
+// The own box after one typed size, placed as ResizeInspectorPrimitive places it (DIM-FLOOR:
+// the end resting on the floor stays, otherwise the middle).
+void ResizeDimensionBounds(std::array<double, 6>& theBox, int theAxis, double theTarget, int theEnd) noexcept
+{
+    const auto i = static_cast<std::size_t>(theAxis);
+    const double half = theTarget * 0.5;
+    const double center = theEnd == 0 ? theBox[i] + half
+        : theEnd == 1 ? theBox[i + 3] - half
+        : (theBox[i] + theBox[i + 3]) * 0.5;
+    theBox[i] = center - half;
+    theBox[i + 3] = center + half;
+}
+
 TopoDS_Shape ResizeInspectorPrimitive(int kind, const std::array<double, 6>& bounds,
                                       int axis, double target, int anchorEnd = -1) {
     std::array<double, 3> size, center;
@@ -2572,6 +2585,30 @@ TransformInspectorMeasurementController::commitPosition(
     const std::shared_ptr<OrdinaryEditController>& theEdits,
     std::shared_ptr<NativeModelingCommitPermit> placementPermit) noexcept
 {
+    // One typed size resizes only its own axis; every other kind ignores the size targets.
+    const double keep = std::numeric_limits<double>::quiet_NaN();
+    TransformInspectorVector3 aSizeTargets{keep, keep, keep};
+    if (theRequest.kind == TransformInspectorEditKind::Dimension) {
+        switch (theRequest.axis) {
+            case TransformInspectorPositionAxis::X: aSizeTargets.x = theRequest.value; break;
+            case TransformInspectorPositionAxis::Y: aSizeTargets.y = theRequest.value; break;
+            case TransformInspectorPositionAxis::Z: aSizeTargets.z = theRequest.value; break;
+            default: break; // commitEdit answers InvalidValue for an unknown axis
+        }
+    }
+    return commitEdit(theObjectInteractor, theShapeInteractor, theRequest, aSizeTargets,
+        theEdits, std::move(placementPermit));
+}
+
+TransformInspectorPositionCommitOutcome
+TransformInspectorMeasurementController::commitEdit(
+    const std::shared_ptr<ObjectInteractor>& theObjectInteractor,
+    const std::shared_ptr<ShapeInteractor>& theShapeInteractor,
+    const TransformInspectorPositionCommitRequest& theRequest,
+    const TransformInspectorVector3& theSizeTargets,
+    const std::shared_ptr<OrdinaryEditController>& theEdits,
+    std::shared_ptr<NativeModelingCommitPermit> placementPermit) noexcept
+{
     // Ordinary commit publishes synchronous observers; they may close the
     // viewer. Keep this controller alive until its optional readback is done.
     [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
@@ -2656,7 +2693,11 @@ TransformInspectorMeasurementController::commitPosition(
     std::optional<gp_GTrsf> dimensionTransform;
     TransformInspectorVector3 measuredDimensions;
     std::array<double, 6> dimensionBounds{};
-    int dimensionAnchorEnd = -1;
+    // Per axis X, Y, Z: the typed size (NaN = keep), the end that stays put, and whether the
+    // typed size differs from the measured one (an equal size is checked but never applied).
+    const std::array<double, 3> sizeValues = {theSizeTargets.x, theSizeTargets.y, theSizeTargets.z};
+    std::array<int, 3> dimensionAnchorEnds = {-1, -1, -1};
+    std::array<bool, 3> resizesAxis = {false, false, false};
     if (theRequest.kind == TransformInspectorEditKind::Dimension) {
         // Use the private shape/document cache, never caller-supplied extents.
         // Validate correctable numeric errors before consuming the edit lease.
@@ -2678,44 +2719,59 @@ TransformInspectorMeasurementController::commitPosition(
         const double extents[3] = {bounds.localDimensions.x, bounds.localDimensions.y,
                                    bounds.localDimensions.z};
         measuredDimensions = {extents[0] * scale, extents[1] * scale, extents[2] * scale};
-        if (!std::isfinite(extents[anAxis]) || extents[anAxis] <= Precision::Confusion()) {
-            anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
-            return anOutcome;
-        }
-        const double target = theRequest.value / scale;
-        const double ratio = target / extents[anAxis];
-        // DIM-FLOOR: the point that stays put, the middle unless the part stands on the floor.
-        dimensionAnchorEnd = DimensionAnchorEnd(captured.persistedTransform.transform,
-            bounds.bounds, static_cast<int>(anAxis), captured.metersPerUnit);
-        const double fixedPoint = DimensionFixedPoint(bounds.bounds, static_cast<int>(anAxis),
-            dimensionAnchorEnd);
-        const double center = fixedPoint
-            + ratio * (bounds.bounds[anAxis] * 0.5 + bounds.bounds[anAxis + 3] * 0.5 - fixedPoint);
-        if (!std::isfinite(target) || target <= Precision::Confusion()
-            || !std::isfinite(ratio) || ratio <= 0.0
-            || !std::isfinite(center) || !std::isfinite(fixedPoint)
-            || std::abs(center - target * 0.5) > limits::kMaximumModelCoordinateMagnitude
-            || std::abs(center + target * 0.5) > limits::kMaximumModelCoordinateMagnitude) {
-            anOutcome.result = TransformInspectorPositionCommitResult::InvalidValue;
-            return anOutcome;
-        }
-        // Reject ill-conditioned center/ratio combinations before they can
-        // cancel large products into an inaccurately sized small result.
-        const double offsetMagnitude = std::abs(fixedPoint * (1.0 - ratio));
-        const double operandMagnitude = std::abs(ratio) * std::max(
-            std::abs(bounds.bounds[anAxis]), std::abs(bounds.bounds[anAxis + 3]));
-        const double roundingBound = 16 * std::numeric_limits<double>::epsilon()
-            * (operandMagnitude + offsetMagnitude);
-        const double roundingBudget = std::max(Precision::Confusion(), 1.0e-10 * target);
-        if (!std::isfinite(roundingBound) || roundingBound > roundingBudget) {
-            anOutcome.result = TransformInspectorPositionCommitResult::InvalidValue;
-            return anOutcome;
+        const double measured[3] = {measuredDimensions.x, measuredDimensions.y, measuredDimensions.z};
+        // One diagonal map resizes every typed axis together (By numbers: one command). The
+        // axes are independent, so each ratio and anchor is the one a single size would use.
+        std::array<double, 3> ratios = {1.0, 1.0, 1.0};
+        std::array<double, 3> offsets = {0.0, 0.0, 0.0};
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            if (std::isnan(sizeValues[axis])) continue;
+            if (!std::isfinite(extents[axis]) || extents[axis] <= Precision::Confusion()) {
+                anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
+                return anOutcome;
+            }
+            const double target = sizeValues[axis] / scale;
+            const double ratio = target / extents[axis];
+            // DIM-FLOOR: the point that stays put, the middle unless the part stands on the floor.
+            dimensionAnchorEnds[axis] = DimensionAnchorEnd(captured.persistedTransform.transform,
+                bounds.bounds, static_cast<int>(axis), captured.metersPerUnit);
+            const double fixedPoint = DimensionFixedPoint(bounds.bounds, static_cast<int>(axis),
+                dimensionAnchorEnds[axis]);
+            const double center = fixedPoint
+                + ratio * (bounds.bounds[axis] * 0.5 + bounds.bounds[axis + 3] * 0.5 - fixedPoint);
+            if (!std::isfinite(target) || target <= Precision::Confusion()
+                || !std::isfinite(ratio) || ratio <= 0.0
+                || !std::isfinite(center) || !std::isfinite(fixedPoint)
+                || std::abs(center - target * 0.5) > limits::kMaximumModelCoordinateMagnitude
+                || std::abs(center + target * 0.5) > limits::kMaximumModelCoordinateMagnitude) {
+                anOutcome.result = TransformInspectorPositionCommitResult::InvalidValue;
+                return anOutcome;
+            }
+            // Reject ill-conditioned center/ratio combinations before they can
+            // cancel large products into an inaccurately sized small result.
+            const double offsetMagnitude = std::abs(fixedPoint * (1.0 - ratio));
+            const double operandMagnitude = std::abs(ratio) * std::max(
+                std::abs(bounds.bounds[axis]), std::abs(bounds.bounds[axis + 3]));
+            const double roundingBound = 16 * std::numeric_limits<double>::epsilon()
+                * (operandMagnitude + offsetMagnitude);
+            const double roundingBudget = std::max(Precision::Confusion(), 1.0e-10 * target);
+            if (!std::isfinite(roundingBound) || roundingBound > roundingBudget) {
+                anOutcome.result = TransformInspectorPositionCommitResult::InvalidValue;
+                return anOutcome;
+            }
+            // Same "unchanged" test as one typed size: the exact measured value.
+            resizesAxis[axis] = measured[axis] != sizeValues[axis];
+            ratios[axis] = ratio;
+            offsets[axis] = fixedPoint * (1.0 - ratio);
         }
         try {
             gp_Mat matrix(1,0,0, 0,1,0, 0,0,1);
-            matrix.SetValue(static_cast<int>(anAxis) + 1, static_cast<int>(anAxis) + 1, ratio);
             gp_XYZ offset(0, 0, 0);
-            offset.SetCoord(static_cast<int>(anAxis) + 1, fixedPoint * (1.0 - ratio));
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                if (std::isnan(sizeValues[axis])) continue;
+                matrix.SetValue(static_cast<int>(axis) + 1, static_cast<int>(axis) + 1, ratios[axis]);
+                offset.SetCoord(static_cast<int>(axis) + 1, offsets[axis]);
+            }
             dimensionTransform.emplace(matrix, offset);
         } catch (...) {
             anOutcome.result = TransformInspectorPositionCommitResult::InvalidValue;
@@ -2900,7 +2956,11 @@ TransformInspectorMeasurementController::commitPosition(
             &aCandidatePosition.y,
             &aCandidatePosition.z,
         };
-        const bool unchangedPlacement=(*aCandidateComponents[anAxis] == theRequest.value
+        // A size request is unchanged when no typed size differs from its measured size (one
+        // typed size: exactly the old test, the measured size equals the typed value).
+        const bool unchangedPlacement = sizes
+            ? !(resizesAxis[0] || resizesAxis[1] || resizesAxis[2])
+            : (*aCandidateComponents[anAxis] == theRequest.value
             || (rotates && std::remainder(theRequest.value - *aCandidateComponents[anAxis], 360.0) == 0.0));
         if(placementPermit&&(scales||sizes)){
             anOutcome.result=TransformInspectorPositionCommitResult::Unsupported;return anOutcome;
@@ -2998,15 +3058,34 @@ TransformInspectorMeasurementController::commitPosition(
             if (exactBaseline.inspectorPrimitive.IsCurrent(aStoredShape))
                 dimensionBounds = exactBaseline.inspectorPrimitive.bounds;
             if (kind != 0) {
-                candidateShape = ResizeInspectorPrimitive(kind, dimensionBounds, int(anAxis),
-                    theRequest.value / std::abs(aCurrentTransform.uniformScale), dimensionAnchorEnd);
+                // Typed axes in panel order X, Y, Z: each later axis starts from the box the
+                // earlier ones left (as single sizes typed one after another), and the last one
+                // builds the primitive. One typed size: one call on the measured box, as before.
+                std::array<double, 6> stepBounds = dimensionBounds;
+                std::array<double, 3> primitiveSize = {dimensionBounds[3] - dimensionBounds[0],
+                    dimensionBounds[4] - dimensionBounds[1], dimensionBounds[5] - dimensionBounds[2]};
+                int lastAxis = -1;
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (!resizesAxis[std::size_t(axis)]) continue;
+                    if (lastAxis >= 0) {
+                        ResizeDimensionBounds(stepBounds, lastAxis,
+                            sizeValues[std::size_t(lastAxis)] / std::abs(aCurrentTransform.uniformScale),
+                            dimensionAnchorEnds[std::size_t(lastAxis)]);
+                    }
+                    lastAxis = axis;
+                    primitiveSize[std::size_t(axis)] =
+                        sizeValues[std::size_t(axis)] / std::abs(aCurrentTransform.uniformScale);
+                }
+                if (lastAxis < 0) {
+                    anOutcome.result = TransformInspectorPositionCommitResult::InternalFailure;
+                    return anOutcome;
+                }
+                candidateShape = ResizeInspectorPrimitive(kind, stepBounds, lastAxis,
+                    sizeValues[std::size_t(lastAxis)] / std::abs(aCurrentTransform.uniformScale),
+                    dimensionAnchorEnds[std::size_t(lastAxis)]);
                 if (kind == 2) {
-                    double x = dimensionBounds[3] - dimensionBounds[0];
-                    double y = dimensionBounds[4] - dimensionBounds[1];
-                    const double target = theRequest.value / std::abs(aCurrentTransform.uniformScale);
-                    if (anAxis == 0) x = target;
-                    if (anAxis == 1) y = target;
-                    inspectorPrimitiveKind = std::abs(x - y) > Precision::Confusion() ? 2 : 0;
+                    inspectorPrimitiveKind = std::abs(primitiveSize[0] - primitiveSize[1])
+                        > Precision::Confusion() ? 2 : 0;
                 }
             } else {
                 // Other solids keep the general deformation. Copy without a
@@ -3094,13 +3173,13 @@ TransformInspectorMeasurementController::commitPosition(
         if (sizes && dimensionTransform) change.faceColourMap = *dimensionTransform;
         change.inspectorPrimitiveKind = inspectorPrimitiveKind;
         if (inspectorPrimitiveKind != 0) {
-            const double half = theRequest.value / std::abs(aCurrentTransform.uniformScale) * 0.5;
             // DIM-FLOOR: the end resting on the floor stays, as in ResizeInspectorPrimitive.
-            const double center = dimensionAnchorEnd == 0 ? dimensionBounds[anAxis] + half
-                : dimensionAnchorEnd == 1 ? dimensionBounds[anAxis + 3] - half
-                : (dimensionBounds[anAxis] + dimensionBounds[anAxis + 3]) * 0.5;
-            dimensionBounds[anAxis] = center - half;
-            dimensionBounds[anAxis + 3] = center + half;
+            for (int axis = 0; axis < 3; ++axis) {
+                if (!resizesAxis[std::size_t(axis)]) continue;
+                ResizeDimensionBounds(dimensionBounds, axis,
+                    sizeValues[std::size_t(axis)] / std::abs(aCurrentTransform.uniformScale),
+                    dimensionAnchorEnds[std::size_t(axis)]);
+            }
             change.inspectorPrimitiveBounds = dimensionBounds;
         }
         change.transform = aCandidateTransform;
@@ -3170,6 +3249,64 @@ TransformInspectorMeasurementController::commitPosition(
             TransformInspectorPositionCommitResult::InternalFailure;
         return anOutcome;
     }
+}
+
+TransformInspectorPositionCommitOutcome
+TransformInspectorMeasurementController::commitGroup(
+    const std::shared_ptr<ObjectInteractor>& theObjectInteractor,
+    const std::shared_ptr<ShapeInteractor>& theShapeInteractor,
+    const TransformInspectorGroupCommitRequest& theRequest,
+    const std::shared_ptr<OrdinaryEditController>& theEdits) noexcept
+{
+    TransformInspectorPositionCommitOutcome anOutcome;
+    anOutcome.result = TransformInspectorPositionCommitResult::InternalFailure;
+    if (myStopped || pthread_main_np() == 0 || myImpl == nullptr
+        || myContext.IsNull() || myDoc.IsNull() || !theEdits) {
+        anOutcome.result = TransformInspectorPositionCommitResult::Unavailable;
+        return anOutcome;
+    }
+    // By numbers slice 1: typed sizes only. A typed turn or move waits for its own operation
+    // (a later slice); until then the whole group is refused and nothing changes.
+    const auto typed = [](const double theValue) { return !std::isnan(theValue); };
+    const TransformInspectorVector3& aTurn = theRequest.displayedRotationDegrees;
+    const TransformInspectorVector3& aMove = theRequest.position;
+    if (typed(aTurn.x) || typed(aTurn.y) || typed(aTurn.z)
+        || typed(aMove.x) || typed(aMove.y) || typed(aMove.z)) {
+        anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
+        return anOutcome;
+    }
+    // Every typed size passes the single-size value test before the lease is consumed, so a
+    // bad entry keeps the lease and the field can be corrected.
+    const double aSizes[3] = {theRequest.size.x, theRequest.size.y, theRequest.size.z};
+    int aFirstAxis = -1;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (!typed(aSizes[axis])) continue;
+        if (!std::isfinite(aSizes[axis]) || aSizes[axis] <= 0.0
+            || std::abs(aSizes[axis]) > limits::kMaximumModelCoordinateMagnitude) {
+            anOutcome.result = TransformInspectorPositionCommitResult::InvalidValue;
+            return anOutcome;
+        }
+        if (aFirstAxis < 0) aFirstAxis = axis;
+    }
+    if (aFirstAxis < 0) {
+        // Nothing typed: no command.
+        anOutcome.result = TransformInspectorPositionCommitResult::Unchanged;
+        return anOutcome;
+    }
+    // The same lease and path as one typed size; commitEdit resizes every typed axis in one
+    // OrdinaryTransformChange (operation Scale), so the group is one Undo step.
+    TransformInspectorPositionCommitRequest aSizeRequest;
+    try {
+        aSizeRequest = theRequest.lease;
+    } catch (...) {
+        return anOutcome;
+    }
+    aSizeRequest.kind = TransformInspectorEditKind::Dimension;
+    aSizeRequest.axis = aFirstAxis == 0 ? TransformInspectorPositionAxis::X
+        : aFirstAxis == 1 ? TransformInspectorPositionAxis::Y : TransformInspectorPositionAxis::Z;
+    aSizeRequest.value = aSizes[aFirstAxis];
+    return commitEdit(theObjectInteractor, theShapeInteractor, aSizeRequest, theRequest.size,
+        theEdits, {});
 }
 
 void TransformInspectorMeasurementController::acceptWorkerResult(

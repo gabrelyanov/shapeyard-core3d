@@ -7304,6 +7304,18 @@ Core3DViewer::commitTransformInspectorPosition(
         _objectInteractor, _shapeInteractor, theRequest, _ordinaryEditController,std::move(placementPermit)).result;
 }
 
+TransformInspectorPositionCommitResult
+Core3DViewer::commitTransformInspectorGroup(
+    const TransformInspectorGroupCommitRequest& theRequest) noexcept
+{
+    if (hasUnresolvedOrdinaryEdit() || !_transformInspectorMeasurementController
+        || !_ordinaryEditController) {
+        return TransformInspectorPositionCommitResult::Unavailable;
+    }
+    return _transformInspectorMeasurementController->commitGroup(
+        _objectInteractor, _shapeInteractor, theRequest, _ordinaryEditController).result;
+}
+
 bool Core3DViewer::restoreTransformInspectorDisplayedAngles(
     const std::string& entity, const std::string& definition,
     const TransformInspectorVector3& angles,

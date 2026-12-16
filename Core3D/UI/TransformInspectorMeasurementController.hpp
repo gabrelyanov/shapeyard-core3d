@@ -10,6 +10,7 @@
 #include "OcctDocument.h"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -145,6 +146,16 @@ struct TransformInspectorPositionCommitRequest {
     double value = 0.0;
 };
 
+//! By numbers (editor, release 3): several values typed in the one panel, applied as ONE command (one Undo
+//! step). The lease fields of `lease` are checked exactly as for one value; its kind, axis and value are ignored.
+//! A NaN component means "not typed, keep it". Design: OWNERS/editor/BYNUMBERS-SLICE1-DESIGN.md.
+struct TransformInspectorGroupCommitRequest {
+    TransformInspectorPositionCommitRequest lease;
+    TransformInspectorVector3 size{std::nan(""), std::nan(""), std::nan("")};
+    TransformInspectorVector3 displayedRotationDegrees{std::nan(""), std::nan(""), std::nan("")};
+    TransformInspectorVector3 position{std::nan(""), std::nan(""), std::nan("")};
+};
+
 struct TransformInspectorPositionCommitOutcome {
     TransformInspectorPositionCommitResult result =
         TransformInspectorPositionCommitResult::InternalFailure;
@@ -242,6 +253,14 @@ public:
         const std::shared_ptr<OrdinaryEditController>& edits,
         std::shared_ptr<NativeModelingCommitPermit> placementPermit = {}) noexcept;
 
+    //! By numbers: apply every typed value of `request` in panel order (Size, Rotation, Position) as ONE
+    //! command, or change nothing. Same lease, results and refusals as commitPosition.
+    TransformInspectorPositionCommitOutcome commitGroup(
+        const std::shared_ptr<ObjectInteractor>& objectInteractor,
+        const std::shared_ptr<ShapeInteractor>& shapeInteractor,
+        const TransformInspectorGroupCommitRequest& request,
+        const std::shared_ptr<OrdinaryEditController>& edits) noexcept;
+
     //! Invalidate the current generation and suppress its completion. Exact
     //! AddOptimal work already inside OCCT may finish and populate the cache.
     void cancelPendingMeasurement() noexcept;
@@ -279,6 +298,17 @@ public:
 
 private:
     struct Impl;
+
+    //! The one commit path behind commitPosition and commitGroup. For a Dimension request
+    //! `sizeTargets` holds the typed size of every axis to resize (NaN = keep); commitPosition
+    //! passes only `request.axis` = `request.value`, commitGroup up to three axes.
+    TransformInspectorPositionCommitOutcome commitEdit(
+        const std::shared_ptr<ObjectInteractor>& objectInteractor,
+        const std::shared_ptr<ShapeInteractor>& shapeInteractor,
+        const TransformInspectorPositionCommitRequest& request,
+        const TransformInspectorVector3& sizeTargets,
+        const std::shared_ptr<OrdinaryEditController>& edits,
+        std::shared_ptr<NativeModelingCommitPermit> placementPermit) noexcept;
 
     void acceptWorkerResult(
         TransformInspectorBoundsWorkerResult result) noexcept;

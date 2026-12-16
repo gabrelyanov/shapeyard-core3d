@@ -1820,6 +1820,16 @@ __attribute__((objc_subclassing_restricted))
                           expectedSnapshot:(Core3DTransformInspectorSnapshot *)snapshot
     NS_SWIFT_NAME(commitTransformInspectorDimension(_:axis:expected:));
 
+//! By numbers: Size, then turn (displayed angles), then Position, typed together and applied as ONE Undo step,
+//! or nothing at all. A NaN component means "not typed". Same compare-and-swap lease and results as the
+//! single-value calls. Main-thread only.
+- (Core3DTransformInspectorPositionCommitResult)
+    commitTransformInspectorGroupSize:(simd_double3)size
+                    displayedRotation:(simd_double3)degrees
+                             position:(simd_double3)position
+                     expectedSnapshot:(Core3DTransformInspectorSnapshot *)snapshot
+    NS_SWIFT_NAME(commitTransformInspectorGroup(size:rotation:position:expected:));
+
 //! Release-safe counters for opt-in signed-device performance qualification.
 //! Values are observational only and never alter inspector admission policy.
 - (NSDictionary<NSString *, NSNumber *> *)
