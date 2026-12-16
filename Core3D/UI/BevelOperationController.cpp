@@ -4900,6 +4900,16 @@ BevelApplyResult BevelOperationController::apply() noexcept
                     &&(!source.bakesRamp
                         ||myDoc->ForgetVariableRadiusFilletOwner(source.label))
                     &&myDoc->CaptureFaceColours(source.label,1.0,faceLabels,colouredFaces);
+                // A round between faces of one colour takes that colour (CTO 07:00 16 Dec item 3). Listed
+                // first: CarryFaceColours matches these faces of the result to themselves.
+                if(staged&&!colouredFaces.empty()){
+                    const auto rounds=myDoc->RoundFaceLooks(XCAFDoc_ShapeTool::GetShape(source.label),
+                        myPreviewResults[anIndex]->Shape(),colouredFaces);
+                    colouredFaces.insert(colouredFaces.begin(),rounds.begin(),rounds.end());
+#ifdef DEBUG
+                    fprintf(stderr,"BEVELLOOKS rounds that take a neighbour colour: %zu\n",rounds.size());
+#endif
+                }
                 // Spin Bevel: the Spin record sits on a child label that holds the shape it
                 // was built from, so the face-colour list takes it for an old face and
                 // would wipe it. It is no face: it stays, and after the new shape it must

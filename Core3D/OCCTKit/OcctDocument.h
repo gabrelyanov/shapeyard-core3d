@@ -1998,6 +1998,11 @@ public:
     Standard_EXPORT std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> GrownFaceLooks(
         const TopoDS_Shape& original, const TopoDS_Shape& result,
         const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& looks) const noexcept;
+    //! Bevel: a new face of `result` (a round) whose tangent neighbours were all there in `original` and all
+    //! lie on `looks` of one colour takes that look; any other round keeps the part's colour.
+    Standard_EXPORT std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> RoundFaceLooks(
+        const TopoDS_Shape& original, const TopoDS_Shape& result,
+        const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& looks) const noexcept;
     //! Inside the tool's open command, after the shape is replaced: drop the old face labels and
     //! give every face of `result` that lies on a coloured face that colour.
     Standard_EXPORT Standard_Boolean CarryFaceColours(const TDF_Label& label, const TopoDS_Shape& result,

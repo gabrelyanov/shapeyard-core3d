@@ -13930,6 +13930,100 @@ std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> OcctDocument::GrownF
     return grown;
 }
 
+// ---- Bevel: the round between two faces of one colour (CTO 07:00 16 Dec, item 3; DEFAULT TAKEN in FOR-CTO) ----
+// A round lies on no old face, so CarryFaceColours left it the part's colour even between two orange faces.
+// Rule: a new face whose tangent neighbours (the faces it rounds, which were there before) all have one look
+// takes that look; neighbours of different looks, or an unpainted one, leave it the part's colour (R9-S18).
+// Rounds meeting rounds (corner patches) only count faces that were there before. No saved-format change.
+#include <GeomLProp_SLProps.hxx>
+#include <ShapeAnalysis_Surface.hxx>
+std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> OcctDocument::RoundFaceLooks(
+    const TopoDS_Shape& original, const TopoDS_Shape& result,
+    const std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>>& looks) const noexcept {
+    std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> decided;
+    try {
+        OCC_CATCH_SIGNALS
+        if (original.IsNull() || result.IsNull() || looks.empty()) return decided;
+        Bnd_Box box; BRepBndLib::Add(result, box);
+        if (box.IsVoid()) return decided;
+        const double tolerance = 1.0e-5 * std::sqrt(box.SquareExtent());
+        const std::vector<Bnd_Box> lookBoxes = ExactFaceBoxes(looks, tolerance);
+        TopTools_IndexedMapOfShape oldFaces;
+        TopExp::MapShapes(original, TopAbs_FACE, oldFaces);
+        std::vector<Bnd_Box> oldBoxes;
+        for (Standard_Integer i = 1; i <= oldFaces.Extent(); ++i) {
+            Bnd_Box b; BRepBndLib::AddOptimal(oldFaces(i), b, Standard_False, Standard_False);
+            b.Enlarge(tolerance); oldBoxes.push_back(b);
+        }
+        TopTools_IndexedMapOfShape faces;
+        TopExp::MapShapes(result, TopAbs_FACE, faces);
+        TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
+        TopExp::MapShapesAndAncestors(result, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+        // Per result face: -2 not asked yet, -1 new (on no old face), 0 there before and unpainted, k+1 look k.
+        std::vector<int> state(faces.Extent() + 1, -2);
+        const auto stateOf = [&](const Standard_Integer index) {
+            if (state[index] != -2) return state[index];
+            int found = -1;
+            gp_Pnt point;
+            if (InteriorPointOfFace(TopoDS::Face(faces(index)), point)) {
+                bool existed = false;
+                for (Standard_Integer i = 1; i <= oldFaces.Extent() && !existed; ++i)
+                    existed = !oldBoxes[i - 1].IsOut(point) && PointOnFace(point, TopoDS::Face(oldFaces(i)), tolerance);
+                if (existed) {
+                    found = 0;
+                    for (std::size_t k = 0; k < looks.size(); ++k)
+                        if (!lookBoxes[k].IsOut(point) && PointOnFace(point, looks[k].first, tolerance)) {
+                            found = static_cast<int>(k) + 1; break;
+                        }
+                }
+            }
+            return state[index] = found;
+        };
+        const auto normalAt = [](const TopoDS_Face& face, const gp_Pnt& point, gp_Dir& normal) {
+            const Handle(Geom_Surface) surface = BRep_Tool::Surface(face);
+            if (surface.IsNull()) return false;
+            Handle(ShapeAnalysis_Surface) analysis = new ShapeAnalysis_Surface(surface);
+            const gp_Pnt2d uv = analysis->ValueOfUV(point, Precision::Confusion());
+            GeomLProp_SLProps props(surface, uv.X(), uv.Y(), 1, Precision::Confusion());
+            if (!props.IsNormalDefined()) return false;
+            normal = props.Normal();
+            return true;
+        };
+        for (Standard_Integer index = 1; index <= faces.Extent(); ++index) {
+            // A face OCCT cannot handle keeps the part's colour.
+            try {
+                if (stateOf(index) != -1) continue;
+                const TopoDS_Face face = TopoDS::Face(faces(index));
+                int look = 0, tangent = 0;
+                bool same = true;
+                for (TopExp_Explorer edge(face, TopAbs_EDGE); edge.More() && same; edge.Next()) {
+                    const TopoDS_Edge& e = TopoDS::Edge(edge.Current());
+                    if (BRep_Tool::Degenerated(e) || !edgeFaces.Contains(e)) continue;
+                    BRepAdaptor_Curve curve(e);
+                    const gp_Pnt middle = curve.Value(0.5 * (curve.FirstParameter() + curve.LastParameter()));
+                    for (TopTools_ListIteratorOfListOfShape other(edgeFaces.FindFromKey(e)); other.More(); other.Next()) {
+                        if (other.Value().IsSame(face)) continue;
+                        const Standard_Integer neighbour = faces.FindIndex(other.Value());
+                        if (neighbour <= 0) continue;
+                        const int neighbourState = stateOf(neighbour);
+                        if (neighbourState < 0) continue;   // another new face (a round meeting a round)
+                        gp_Dir mine, theirs;
+                        if (!normalAt(face, middle, mine) || !normalAt(TopoDS::Face(other.Value()), middle, theirs)
+                            || !mine.IsParallel(theirs, 1.0e-3)) continue;   // a sharp edge: not a face it rounds
+                        ++tangent;
+                        if (neighbourState == 0) { same = false; break; }
+                        if (look == 0) look = neighbourState;
+                        else if (look != neighbourState
+                                 && !looks[look - 1].second.IsEqual(looks[neighbourState - 1].second)) { same = false; break; }
+                    }
+                }
+                if (same && tangent >= 2 && look > 0) decided.emplace_back(face, looks[look - 1].second);
+            } catch (...) {}
+        }
+    } catch (...) { decided.clear(); }
+    return decided;
+}
+
 Standard_Boolean OcctDocument::HasVariableRadiusFilletOwner(
     const TDF_Label& label) const noexcept {
     try {
