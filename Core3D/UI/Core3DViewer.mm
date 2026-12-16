@@ -3078,12 +3078,13 @@ TopoDS_Shape SeatGuide(const TopoDS_Shape& placed, const gp_Dir& along) {
 struct SeatSlideMemo {
     bool valid = false;
     TopoDS_Shape shape, target;
-    gp_Trsf local;
+    gp_Trsf local, targetLocal;
     gp_Ax1 axis, targetAxis;
     gp_Vec movingEnd, targetEnd;
     double t = 0, side = 0;
 };
 SeatSlideMemo& SeatMemo() { static SeatSlideMemo memo; return memo; }
+void SeatForgetSlide() { SeatMemo() = SeatSlideMemo(); }
 bool SeatSameTrsf(const gp_Trsf& a, const gp_Trsf& b) {
     if (std::abs(a.ScaleFactor() - b.ScaleFactor()) > 1e-12 || a.IsNegative() != b.IsNegative()) return false;
     if (!a.TranslationPart().IsEqual(b.TranslationPart(), 1e-12)) return false;
@@ -3117,8 +3118,8 @@ void SeatSpan(const TopoDS_Shape& placed, const gp_Dir& along, double& low, doub
 // still overlaps nothing, it scans on in small steps until the parts would overlap and halves its way back to the
 // first place they touch. If the part would pass the target without stopping (a peg through a through hole), its near
 // end stops level with the target's near end. False when a distance or an overlap cannot be measured.
-bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoDS_Shape& target,
-    const gp_Ax1& axis, const gp_Ax1& targetAxis, const gp_Vec& movingEnd, const gp_Vec& targetEnd, double gap,
+bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoDS_Shape& targetShape,
+    const gp_Trsf& targetLocal, const gp_Ax1& axis, const gp_Ax1& targetAxis, const gp_Vec& movingEnd, const gp_Vec& targetEnd, double gap,
     bool& turned, gp_Trsf& delta) {
     delta = gp_Trsf(); turned = false;
     const gp_Vec from(axis.Direction());
@@ -3135,8 +3136,8 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
         gp_Trsf move = delta; move.SetTranslationPart(gp_Vec(across + along.XYZ() * t));
         return move;
     };
-    const TopoDS_Shape placed = SeatPlaced(shape, local);
-    if (placed.IsNull()) return false;
+    const TopoDS_Shape placed = SeatPlaced(shape, local), target = SeatPlaced(targetShape, targetLocal);
+    if (placed.IsNull() || target.IsNull()) return false;
     const auto shift = [&](double t) {
         gp_Trsf move; move.SetTranslation(gp_Vec(along.XYZ() * t));
         return TopLoc_Location(move);
@@ -3181,8 +3182,10 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
     const auto started = std::chrono::steady_clock::now();
     const auto late = [&] { return std::chrono::steady_clock::now() - started > std::chrono::milliseconds(1500); };
     SeatSlideMemo& memo = SeatMemo();
-    const bool remembered = memo.valid && memo.shape.IsEqual(shape) && memo.target.IsEqual(target)
-        && SeatSameTrsf(memo.local, local) && SeatSameAxis(memo.axis, axis) && SeatSameAxis(memo.targetAxis, targetAxis)
+    // Each part is compared as its own shape and its place: a placed copy gets a new location object on every call,
+    // and shapes compare their location objects, not the numbers (review c174281e follow-up 3).
+    const bool remembered = memo.valid && memo.shape.IsEqual(shape) && memo.target.IsEqual(targetShape)
+        && SeatSameTrsf(memo.local, local) && SeatSameTrsf(memo.targetLocal, targetLocal) && SeatSameAxis(memo.axis, axis) && SeatSameAxis(memo.targetAxis, targetAxis)
         && memo.movingEnd.IsEqual(movingEnd, 1e-12, 1e-12) && memo.targetEnd.IsEqual(targetEnd, 1e-12, 1e-12)
         && memo.side == side;
     const TopoDS_Shape movingGuide = remembered ? TopoDS_Shape() : SeatGuide(start, along);
@@ -3192,7 +3195,7 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
     const double probe = std::max(nudge, size * 1e-4);
     double t = side > 0 ? th - ml + size * 1e-3 : tl - mh - size * 1e-3;   // wholly beyond the target
     double lastFree = t;   // the last place known to overlap nothing
-    bool touched = false;
+    bool touched = false, grazed = false;
     for (int step = 0; !remembered; ++step) {
         if (step >= 4096 || late()) return false;
         BRepExtrema_DistShapeShape distance(movingGuide.Moved(shift(t)), targetGuide);
@@ -3202,7 +3205,7 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
             const int ahead = overlaps(t - side * probe);
             if (ahead < 0) return false;
             if (ahead == 1) { touched = true; break; }
-            lastFree = t;
+            lastFree = t; grazed = true;
             t -= side * nudge;   // only grazing an edge
         } else {
             t -= side * d;
@@ -3218,7 +3221,13 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
         // and no level place after passing, where the parts overlap: halve back to the last free place; none, refuse.
         const int here = overlaps(t);
         if (here < 0) return false;
-        if (here == 1) {
+        if (here == 1 && grazed) {
+            // Review c174281e follow-up 1: no zero distance was met between the last graze and here, so the overlap
+            // began at that graze: it is the stop (a 1 mm pin's end on the floor under a thick plate). Halving would
+            // end where the overlap reaches its limit, about 0.1 mm into the floor.
+            if (overlaps(lastFree) != 0) return false;
+            t = lastFree;
+        } else if (here == 1) {
             if (overlaps(lastFree) != 0) return false;
             double free = lastFree, blocked = t;
             for (int half = 0; half < 60 && std::abs(blocked - free) > tolerance; ++half) {
@@ -3230,7 +3239,7 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
             }
             t = free;
         }
-        memo.valid = true; memo.shape = shape; memo.target = target; memo.local = local;
+        memo.valid = true; memo.shape = shape; memo.target = targetShape; memo.local = local; memo.targetLocal = targetLocal;
         memo.axis = axis; memo.targetAxis = targetAxis; memo.movingEnd = movingEnd; memo.targetEnd = targetEnd;
         memo.t = t; memo.side = side;
     }
@@ -3296,7 +3305,7 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
                 if (pegRadius > boreRadius * (1 + 1e-9) + 1e-9) { refusal = "does-not-fit"; return false; }
             }
             if (!SeatRoundPlace(XCAFDoc_ShapeTool::GetShape(label), presentation->LocalTransformation(),
-                    SeatPlaced(XCAFDoc_ShapeTool::GetShape(targetLabel), targetPresentation->LocalTransformation()),
+                    XCAFDoc_ShapeTool::GetShape(targetLabel), targetPresentation->LocalTransformation(),
                     axis, targetAxis,
                     SeatMeetingEnd(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(), bore),
                     SeatMeetingEnd(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
@@ -3413,6 +3422,9 @@ bool Core3DViewer::seatFaceIsRound(const std::string& entity, std::uint32_t face
             axis, round, radius, bore);
     } catch (...) { round = false; return false; }
 }
+
+// Review c174281e follow-up 2: the kept slide holds two shapes; Seat's end and the document's close let them go.
+void Core3DViewer::forgetSeatSlide() noexcept { SeatForgetSlide(); }
 
 bool Core3DViewer::clearSeatPreview() noexcept {
     if (![NSThread isMainThread]) return false;
@@ -7075,6 +7087,7 @@ struct DocumentReplacementWork {
 };
 
 void Core3DViewer::release() noexcept {
+    SeatForgetSlide();
     _measurePicks.clear();
     _measureMeshPicks.clear();
     if (_nativeOpeningState) _nativeOpeningState->owner = nullptr;

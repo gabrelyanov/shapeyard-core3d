@@ -1264,6 +1264,8 @@ __attribute__((objc_subclassing_restricted))
     NS_SWIFT_NAME(seat(entity:face:onto:face:pointX:y:z:gap:apply:refusal:));
 //! Puts a Seat preview back where the part was. YES when there was none or it was cleared.
 - (BOOL)clearSeatPreview NS_SWIFT_NAME(clearSeatPreview());
+//! Lets go of the kept round slide (Seat has ended). Safe to call at any time.
+- (void)forgetSeatSlide NS_SWIFT_NAME(forgetSeatSlide());
 //! Seat's first pick (CTO 15 Dec 03:05 item 6; slice 2): 1 when face `face` of `entity` is flat, 2 when it is round (a
 //! cylinder: slice 2 lines its axis up), 0 when it is neither (Seat would refuse it "not-flat"), -1 when it cannot be
 //! told (no such part or face, off the main thread). Reads only.

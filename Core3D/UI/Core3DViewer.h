@@ -614,6 +614,7 @@ namespace core3d {
         std::string& refusal) noexcept;
     //! Puts a Seat preview's part back where it was. True when nothing is shown any more.
     bool clearSeatPreview() noexcept;
+    void forgetSeatSlide() noexcept;
     //! Seat's first pick, before the second tap: is face `faceIndex` of `entity` flat, by the same test seatPart
     //! uses ("not-flat")? Reads only. False when the part or face is not found, off the main thread (flat false then),
     //! or the face is flat but has no area (flat true then; callers treat any false as "cannot tell").

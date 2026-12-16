@@ -5549,6 +5549,13 @@ core3d_visibleRawR2RoundFailureObservation {
     return viewer ? viewer->clearSeatPreview() : YES;
 }
 
+- (void)forgetSeatSlide {
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    if (viewer) viewer->forgetSeatSlide();
+}
+
 #if DEBUG
 
 - (nullable NSArray<NSNumber *> *)debugDrawnPlaceOfEntity:(NSString *)entity {
