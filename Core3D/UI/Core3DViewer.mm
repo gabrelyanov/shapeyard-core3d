@@ -2966,6 +2966,76 @@ bool SeatRimFace(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Tr
     return true;
 }
 
+// A flat face closed by circles of one centre and radius only (a peg's end, a shaft's cap, a blind hole's floor).
+bool SeatDiscFace(const TopoDS_Face& face) {
+    if (BRepAdaptor_Surface(face, Standard_False).GetType() != GeomAbs_Plane) return false;
+    int wires = 0;
+    for (TopExp_Explorer w(face, TopAbs_WIRE); w.More(); w.Next()) ++wires;
+    if (wires != 1) return false;
+    bool found = false;
+    for (TopExp_Explorer e(face, TopAbs_EDGE); e.More(); e.Next()) {
+        const TopoDS_Edge& edge = TopoDS::Edge(e.Current());
+        if (BRep_Tool::Degenerated(edge)) continue;
+        if (BRepAdaptor_Curve(edge).GetType() != GeomAbs_Circle) return false;
+        found = true;
+    }
+    return found;
+}
+
+// Seat repair A (review FABLE-REVIEW-4b72d74a): the end of a round pick through which the other part meets it, as a
+// world direction (zero when it cannot be told). A rim: the way it faces. A peg or shaft: its one capped (free) end. A
+// bore: its one end that is not capped (the open end; a capped end is the floor). Two or no such ends: zero.
+gp_Vec SeatMeetingEnd(const TopoDS_Shape& shape, std::uint32_t faceIndex, const gp_Trsf& toWorld, bool bore) {
+    TopTools_IndexedMapOfShape faces; TopExp::MapShapes(shape, TopAbs_FACE, faces);
+    if (faceIndex >= std::uint32_t(faces.Extent())) return gp_Vec();
+    const TopoDS_Face face = TopoDS::Face(faces(int(faceIndex) + 1));
+    BRepAdaptor_Surface surface(face, Standard_False);
+    gp_Vec end;
+    if (surface.GetType() == GeomAbs_Plane) {
+        if (!SeatDiscFace(face)) return gp_Vec();
+        const gp_Ax3 frame = surface.Plane().Position();
+        end = gp_Vec(frame.XDirection().Crossed(frame.YDirection()));
+        if (face.Orientation() == TopAbs_REVERSED) end.Reverse();
+    } else if (surface.GetType() == GeomAbs_Cylinder) {
+        const gp_Ax1 axis = surface.Cylinder().Axis();
+        TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
+        TopExp::MapShapesAndAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
+        std::vector<std::pair<double, bool>> ends;   // place along the axis, capped
+        for (TopExp_Explorer e(face, TopAbs_EDGE); e.More(); e.Next()) {
+            const TopoDS_Edge& edge = TopoDS::Edge(e.Current());
+            if (BRep_Tool::Degenerated(edge)) continue;
+            BRepAdaptor_Curve curve(edge);
+            if (curve.GetType() != GeomAbs_Circle) continue;   // the seam
+            bool capped = false;
+            if (edgeFaces.Contains(edge)) {
+                for (TopTools_ListIteratorOfListOfShape it(edgeFaces.FindFromKey(edge)); it.More(); it.Next()) {
+                    if (!it.Value().IsSame(face) && SeatDiscFace(TopoDS::Face(it.Value()))) capped = true;
+                }
+            }
+            ends.emplace_back(gp_Vec(axis.Location(), curve.Circle().Location()).Dot(gp_Vec(axis.Direction())), capped);
+        }
+        if (ends.empty()) return gp_Vec();
+        double low = ends.front().first, high = low;
+        for (const auto& e : ends) { low = std::min(low, e.first); high = std::max(high, e.first); }
+        const double tolerance = std::max(1e-9, (high - low) * 1e-6);
+        if (high - low <= tolerance) return gp_Vec();
+        bool lowCapped = true, highCapped = true;
+        for (const auto& e : ends) {
+            if (std::abs(e.first - low) <= tolerance) lowCapped = lowCapped && e.second;
+            else if (std::abs(e.first - high) <= tolerance) highCapped = highCapped && e.second;
+        }
+        const bool lowMeets = bore ? !lowCapped : lowCapped, highMeets = bore ? !highCapped : highCapped;
+        if (lowMeets == highMeets) return gp_Vec();
+        end = gp_Vec(axis.Direction());
+        if (lowMeets) end.Reverse();
+    } else {
+        return gp_Vec();
+    }
+    end.Transform(toWorld);
+    if (end.Magnitude() <= gp::Resolution()) return gp_Vec();
+    return end.Normalized();
+}
+
 // Where along `along` a shape reaches, world: [low, high]. The shape is turned so `along` points up (a turn keeps every
 // point's distance along it) and its tight box is read, so a part that ends level with another (a peg through a through
 // hole) ends exactly level: the plain box is padded and its corners overreach on a tilted axis.
@@ -2990,7 +3060,8 @@ void SeatSpan(const TopoDS_Shape& placed, const gp_Dir& along, double& low, doub
 // first place they touch. If the part would pass the target without stopping (a peg through a through hole), its near
 // end stops level with the target's near end. False when a distance or an overlap cannot be measured.
 bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoDS_Shape& target,
-    const gp_Ax1& axis, const gp_Ax1& targetAxis, double gap, bool& turned, gp_Trsf& delta) {
+    const gp_Ax1& axis, const gp_Ax1& targetAxis, const gp_Vec& movingEnd, const gp_Vec& targetEnd, double gap,
+    bool& turned, gp_Trsf& delta) {
     delta = gp_Trsf(); turned = false;
     const gp_Vec from(axis.Direction());
     gp_Vec to(targetAxis.Direction());
@@ -3011,7 +3082,18 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
     SeatSpan(target, along, tl, th);
     if (!std::isfinite(ml) || !std::isfinite(mh) || !std::isfinite(tl) || !std::isfinite(th)) return false;
     const double size = std::max(mh - ml, th - tl);
-    const double side = (ml + mh) / 2 >= (tl + th) / 2 ? 1.0 : -1.0;   // the part comes from the side it is on
+    // The side the part comes from (repair A): through the target's open or free end; else led by the moving part's
+    // own open or free end (turned with it); only when neither tells, the side the part is on.
+    double side = 0;
+    if (targetEnd.Magnitude() > 0.5) {
+        const double c = targetEnd.Dot(gp_Vec(along));
+        if (std::abs(c) > 1e-6) side = c > 0 ? 1.0 : -1.0;
+    }
+    if (side == 0 && movingEnd.Magnitude() > 0.5) {
+        const double c = movingEnd.Transformed(delta).Dot(gp_Vec(along));
+        if (std::abs(c) > 1e-6) side = c > 0 ? -1.0 : 1.0;   // the leading end faces the target
+    }
+    if (side == 0) side = (ml + mh) / 2 >= (tl + th) / 2 ? 1.0 : -1.0;
     const double tolerance = std::max(1e-9, size * 1e-9);
     const auto passed = [&](double at) { return (side > 0 && mh + at < tl) || (side < 0 && ml + at > th); };
     // 1 when the part placed at `at` overlaps the target by more than a sliver, 0 when not, -1 when it cannot be told.
@@ -3127,7 +3209,11 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
             }
             if (!SeatRoundPlace(XCAFDoc_ShapeTool::GetShape(label), presentation->LocalTransformation(),
                     XCAFDoc_ShapeTool::GetShape(targetLabel).Located(TopLoc_Location(targetPresentation->LocalTransformation())),
-                    axis, targetAxis, gap, turned, delta)) return false;
+                    axis, targetAxis,
+                    SeatMeetingEnd(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(), bore),
+                    SeatMeetingEnd(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
+                        targetPresentation->LocalTransformation(), targetBore),
+                    gap, turned, delta)) return false;
             roundSeat = true;
         }
         if (!roundSeat) {
