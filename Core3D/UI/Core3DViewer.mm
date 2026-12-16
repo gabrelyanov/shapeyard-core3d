@@ -3047,22 +3047,51 @@ TopoDS_Shape SeatPlaced(const TopoDS_Shape& shape, const gp_Trsf& place) {
     return copy.IsDone() ? copy.Shape() : TopoDS_Shape();
 }
 
-// The faces of a placed shape that are not round walls about `line` (a cylinder on that axis, any radius), as one
-// compound; the whole shape when every face is such a wall.
-TopoDS_Shape SeatGuide(const TopoDS_Shape& placed, const gp_Ax1& line, double tolerance) {
+// The faces of a placed shape that do not run along `along`: a plane the axis lies along, a cylinder or an extrusion
+// whose direction is the axis are left out (review E follow-up 3). Such a face slides along itself, so it is first met
+// at an edge across the axis, and that edge belongs to a face that stays. One compound; the whole shape when no face
+// is left.
+TopoDS_Shape SeatGuide(const TopoDS_Shape& placed, const gp_Dir& along) {
     TopoDS_Compound guide; BRep_Builder builder; builder.MakeCompound(guide);
     int kept = 0;
     for (TopExp_Explorer f(placed, TopAbs_FACE); f.More(); f.Next()) {
         const TopoDS_Face& face = TopoDS::Face(f.Current());
         BRepAdaptor_Surface surface(face, Standard_True);
-        if (surface.GetType() == GeomAbs_Cylinder) {
-            const gp_Ax1 axis = surface.Cylinder().Axis();
-            const bool parallel = std::abs(axis.Direction().Dot(line.Direction())) > 1.0 - 1e-9;
-            if (parallel && gp_Lin(line).Distance(axis.Location()) <= tolerance) continue;
+        bool alongAxis = false;
+        switch (surface.GetType()) {
+        case GeomAbs_Plane:
+            alongAxis = std::abs(surface.Plane().Axis().Direction().Dot(along)) < 1e-9; break;
+        case GeomAbs_Cylinder:
+            alongAxis = std::abs(surface.Cylinder().Axis().Direction().Dot(along)) > 1.0 - 1e-9; break;
+        case GeomAbs_SurfaceOfExtrusion:
+            alongAxis = std::abs(surface.Direction().Dot(along)) > 1.0 - 1e-9; break;
+        default: break;
         }
+        if (alongAxis) continue;
         builder.Add(guide, face); ++kept;
     }
     return kept > 0 ? TopoDS_Shape(guide) : placed;
+}
+
+// The last round slide, kept so a preview, each new Gap and the tick for the same picks do not slide again (review E
+// follow-up 4). The shapes are held, so a changed part can never match.
+struct SeatSlideMemo {
+    bool valid = false;
+    TopoDS_Shape shape, target;
+    gp_Trsf local;
+    gp_Ax1 axis, targetAxis;
+    gp_Vec movingEnd, targetEnd;
+    double t = 0, side = 0;
+};
+SeatSlideMemo& SeatMemo() { static SeatSlideMemo memo; return memo; }
+bool SeatSameTrsf(const gp_Trsf& a, const gp_Trsf& b) {
+    if (std::abs(a.ScaleFactor() - b.ScaleFactor()) > 1e-12 || a.IsNegative() != b.IsNegative()) return false;
+    if (!a.TranslationPart().IsEqual(b.TranslationPart(), 1e-12)) return false;
+    for (int r = 1; r <= 3; ++r) for (int c = 1; c <= 4; ++c) if (std::abs(a.Value(r, c) - b.Value(r, c)) > 1e-12) return false;
+    return true;
+}
+bool SeatSameAxis(const gp_Ax1& a, const gp_Ax1& b) {
+    return a.Location().Distance(b.Location()) <= 1e-12 && a.Direction().XYZ().IsEqual(b.Direction().XYZ(), 1e-12);
 }
 
 // Where along `along` a shape reaches, world: [low, high]. The shape is turned so `along` points up (a turn keeps every
@@ -3151,16 +3180,20 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
     // step limit refuse the slide when they run out; it never reports a stop it did not find.
     const auto started = std::chrono::steady_clock::now();
     const auto late = [&] { return std::chrono::steady_clock::now() - started > std::chrono::milliseconds(1500); };
-    const double lineTolerance = std::max(1e-7, size * 1e-6);
-    const gp_Ax1 line(gp_Pnt(targetAxis.Location().XYZ()), along);
-    const TopoDS_Shape movingGuide = SeatGuide(start, line, lineTolerance);
-    const TopoDS_Shape targetGuide = SeatGuide(target, line, lineTolerance);
+    SeatSlideMemo& memo = SeatMemo();
+    const bool remembered = memo.valid && memo.shape.IsEqual(shape) && memo.target.IsEqual(target)
+        && SeatSameTrsf(memo.local, local) && SeatSameAxis(memo.axis, axis) && SeatSameAxis(memo.targetAxis, targetAxis)
+        && memo.movingEnd.IsEqual(movingEnd, 1e-12, 1e-12) && memo.targetEnd.IsEqual(targetEnd, 1e-12, 1e-12)
+        && memo.side == side;
+    const TopoDS_Shape movingGuide = remembered ? TopoDS_Shape() : SeatGuide(start, along);
+    const TopoDS_Shape targetGuide = remembered ? TopoDS_Shape() : SeatGuide(target, along);
     const double nudge = std::max(tolerance * 10, size * 1e-6);
     // How far past a touch the overlap is tried: deep enough for a sure overlap volume where two walls lie on each other.
     const double probe = std::max(nudge, size * 1e-4);
     double t = side > 0 ? th - ml + size * 1e-3 : tl - mh - size * 1e-3;   // wholly beyond the target
+    double lastFree = t;   // the last place known to overlap nothing
     bool touched = false;
-    for (int step = 0;; ++step) {
+    for (int step = 0; !remembered; ++step) {
         if (step >= 4096 || late()) return false;
         BRepExtrema_DistShapeShape distance(movingGuide.Moved(shift(t)), targetGuide);
         if (!distance.IsDone()) return false;
@@ -3169,13 +3202,38 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
             const int ahead = overlaps(t - side * probe);
             if (ahead < 0) return false;
             if (ahead == 1) { touched = true; break; }
+            lastFree = t;
             t -= side * nudge;   // only grazing an edge
         } else {
             t -= side * d;
         }
         if (passed(t)) break;   // passed it without a touch
     }
-    if (!touched) t = side > 0 ? th - ml : tl - mh;
+    if (remembered) {
+        t = memo.t;
+    } else {
+        if (!touched) t = side > 0 ? th - ml : tl - mh;
+        // Review E: a small contact (a thin pin's end on a hole's floor) can be under the overlap limit and taken for a
+        // graze; the part then goes on into the material, where the guide's distance grows again. So no stop is taken,
+        // and no level place after passing, where the parts overlap: halve back to the last free place; none, refuse.
+        const int here = overlaps(t);
+        if (here < 0) return false;
+        if (here == 1) {
+            if (overlaps(lastFree) != 0) return false;
+            double free = lastFree, blocked = t;
+            for (int half = 0; half < 60 && std::abs(blocked - free) > tolerance; ++half) {
+                if (late()) return false;
+                const double middle = (free + blocked) / 2;
+                const int m = overlaps(middle);
+                if (m < 0) return false;
+                (m == 0 ? free : blocked) = middle;
+            }
+            t = free;
+        }
+        memo.valid = true; memo.shape = shape; memo.target = target; memo.local = local;
+        memo.axis = axis; memo.targetAxis = targetAxis; memo.movingEnd = movingEnd; memo.targetEnd = targetEnd;
+        memo.t = t; memo.side = side;
+    }
     t += side * gap;
     delta = moved(t);
     return true;
