@@ -2999,10 +2999,12 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
     NS_SWIFT_NAME(lessonEdgeSegments(entityIdentifier:));
 //! More > Corners (CTO 15 Dec 15:08; every build, read-only): with exactly ONE flat face of one editable part
 //! picked, the part's edges (same zero-based topology numbers as lessonEdgeSegments / lessonSelectEdges) that are
-//! straight, stand square to that face (within 0.5 degrees), touch its OUTER outline and meet their two faces at a
-//! sharp convex angle: the upright edges at the face's sharp outside corners. Holes, slots, inside corners, rims and
-//! corners already round are never in it. Empty when the flat face has no such corner (a cylinder's cap); nil when
-//! the pick is not exactly one flat face of one part. Changes nothing.
+//! straight, stand square to that face (within 0.5 degrees), start at its OUTER outline and go from it into the part,
+//! and meet two flat faces at a sharp convex angle: the upright edges at the face's sharp outside corners. Holes and
+//! closed slots (inner outlines), inside corners, rims, corners already round and edges that rise from the face are
+//! never in it; an open slot in a side adds the two sharp corners at its mouth. Mirrored faces count the same.
+//! Empty when the flat face has no such corner (a cylinder's cap); nil when the pick is not exactly one flat face of
+//! one part, or the part has more than 4,096 edges. Changes nothing.
 - (nullable NSArray<NSNumber *> *)outsideCornerEdgesOfPickedFace
     NS_SWIFT_NAME(outsideCornerEdgesOfPickedFace());
 

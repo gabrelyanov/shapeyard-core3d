@@ -72,9 +72,9 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include <TopoDS_Wire.hxx>
 #include <set>
 #include <vector>
+#include <BRepAdaptor_Surface.hxx>
 #ifdef DEBUG
 #include <IntCurvesFace_ShapeIntersector.hxx>
-#include <BRepAdaptor_Surface.hxx>
 #endif
 #include <XCAFPrs_Texture.hxx>
 #include <algorithm>
@@ -6534,6 +6534,18 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
 // convex angle? Each face's material lies to the left of its edges, seen from the face's outside; so the
 // direction into face 0 is n0 x t, and the edge is convex when face 1's outside normal points back against it.
 // A seam (one face twice), a curved neighbour (a round, a tangent seam) or a near-flat join is never a corner.
+// A flat face's outside normal. A plane made by Mirror can carry a left-handed (indirect) frame, whose
+// geometric normal is opposite the stored axis (as FacePushPullSelector::outward; Fable review of 9ce73a5d).
+static bool CornersOutsideNormal(const TopoDS_Face& face, gp_Dir& normal) {
+	BRepAdaptor_Surface surface(face, Standard_False);
+	if (surface.GetType() != GeomAbs_Plane) return false;
+	const gp_Pln plane = surface.Plane();
+	normal = plane.Axis().Direction();
+	if (!plane.Position().Direct()) normal.Reverse();
+	if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
+	return true;
+}
+
 static bool CornersEdgeIsSharpConvex(const TopoDS_Edge& edge,
 	const TopTools_IndexedDataMapOfShapeListOfShape& edgeFaces, double sharp) {
 	const Standard_Integer at = edgeFaces.FindIndex(edge);
@@ -6546,15 +6558,8 @@ static bool CornersEdgeIsSharpConvex(const TopoDS_Edge& edge,
 		if (!known) faces.push_back(candidate);
 	}
 	if (faces.size() != 2) return false;
-	auto outside = [](const TopoDS_Face& face, gp_Dir& normal) {
-		BRepAdaptor_Surface surface(face, Standard_False);
-		if (surface.GetType() != GeomAbs_Plane) return false;
-		normal = surface.Plane().Axis().Direction();
-		if (face.Orientation() == TopAbs_REVERSED) normal.Reverse();
-		return true;
-	};
 	gp_Dir n0, n1;
-	if (!outside(faces[0], n0) || !outside(faces[1], n1)) return false;
+	if (!CornersOutsideNormal(faces[0], n0) || !CornersOutsideNormal(faces[1], n1)) return false;
 	TopoDS_Edge inFirst;
 	for (TopExp_Explorer it(faces[0], TopAbs_EDGE); it.More() && inFirst.IsNull(); it.Next()) {
 		if (it.Current().IsSame(edge)) inFirst = TopoDS::Edge(it.Current());
@@ -6605,9 +6610,8 @@ static bool CornersEdgeIsSharpConvex(const TopoDS_Edge& edge,
 			face = TopoDS::Face(faces(index));
 		}
 		if (face.IsNull()) return nil;
-		BRepAdaptor_Surface surface(face, Standard_False);
-		if (surface.GetType() != GeomAbs_Plane) return nil;
-		const gp_Dir normal = surface.Plane().Axis().Direction();
+		gp_Dir normal;
+		if (!CornersOutsideNormal(face, normal)) return nil;
 		TopTools_IndexedMapOfShape edges;
 		TopExp::MapShapes(part, TopAbs_EDGE, edges);
 		if (edges.Extent() > 4096) return nil;
@@ -6623,6 +6627,7 @@ static bool CornersEdgeIsSharpConvex(const TopoDS_Edge& edge,
 		const double sharp = std::sin(1.0 * M_PI / 180.0);  // at least 1 degree away from flat
 		std::set<Standard_Integer> found;
 		for (Standard_Integer v = 1; v <= outline.Extent(); ++v) {
+			const gp_Pnt corner = BRep_Tool::Pnt(TopoDS::Vertex(outline(v)));
 			const Standard_Integer at = vertexEdges.FindIndex(outline(v));
 			if (at == 0) continue;
 			for (TopTools_ListIteratorOfListOfShape it(vertexEdges(at)); it.More(); it.Next()) {
@@ -6631,6 +6636,16 @@ static bool CornersEdgeIsSharpConvex(const TopoDS_Edge& edge,
 				BRepAdaptor_Curve curve(edge);
 				if (curve.GetType() != GeomAbs_Line) continue;
 				if (std::abs(curve.Line().Direction().Dot(normal)) < square) continue;
+				// It must go from the face INTO the part (against the outside normal), never rise from it:
+				// a block standing flush on a plate's corner starts its own edges at the plate's outline
+				// (Fable review of 9ce73a5d, follow-up 2).
+				TopoDS_Vertex first, last;
+				TopExp::Vertices(edge, first, last);
+				if (first.IsNull() || last.IsNull()) continue;
+				const gp_Pnt a = BRep_Tool::Pnt(first), b = BRep_Tool::Pnt(last);
+				const gp_Pnt far = a.Distance(corner) > b.Distance(corner) ? a : b;
+				const gp_Vec away(corner, far);
+				if (away.Magnitude() < 1e-9 || away.Dot(gp_Vec(normal)) >= 0) continue;
 				if (!CornersEdgeIsSharpConvex(edge, edgeFaces, sharp)) continue;
 				const Standard_Integer index = edges.FindIndex(edge);
 				if (index > 0) found.insert(index - 1);
