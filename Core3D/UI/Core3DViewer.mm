@@ -221,6 +221,9 @@ private:
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <TopoDS_Compound.hxx>
+#include <BRep_Builder.hxx>
+#include <gp_Lin.hxx>
 
 namespace {
 #if DEBUG
@@ -3036,6 +3039,32 @@ gp_Vec SeatMeetingEnd(const TopoDS_Shape& shape, std::uint32_t faceIndex, const 
     return end.Normalized();
 }
 
+// A shape put at a place. A place with a scale or a mirror cannot be a shape's location in this kernel (Located raises,
+// review FABLE-REVIEW-4b72d74a item C), so it is baked into a copy; a turn and shift stay a plain location.
+TopoDS_Shape SeatPlaced(const TopoDS_Shape& shape, const gp_Trsf& place) {
+    if (std::abs(place.ScaleFactor() - 1.0) <= 1e-12 && !place.IsNegative()) return shape.Located(TopLoc_Location(place));
+    BRepBuilderAPI_Transform copy(shape, place, Standard_True);
+    return copy.IsDone() ? copy.Shape() : TopoDS_Shape();
+}
+
+// The faces of a placed shape that are not round walls about `line` (a cylinder on that axis, any radius), as one
+// compound; the whole shape when every face is such a wall.
+TopoDS_Shape SeatGuide(const TopoDS_Shape& placed, const gp_Ax1& line, double tolerance) {
+    TopoDS_Compound guide; BRep_Builder builder; builder.MakeCompound(guide);
+    int kept = 0;
+    for (TopExp_Explorer f(placed, TopAbs_FACE); f.More(); f.Next()) {
+        const TopoDS_Face& face = TopoDS::Face(f.Current());
+        BRepAdaptor_Surface surface(face, Standard_True);
+        if (surface.GetType() == GeomAbs_Cylinder) {
+            const gp_Ax1 axis = surface.Cylinder().Axis();
+            const bool parallel = std::abs(axis.Direction().Dot(line.Direction())) > 1.0 - 1e-9;
+            if (parallel && gp_Lin(line).Distance(axis.Location()) <= tolerance) continue;
+        }
+        builder.Add(guide, face); ++kept;
+    }
+    return kept > 0 ? TopoDS_Shape(guide) : placed;
+}
+
 // Where along `along` a shape reaches, world: [low, high]. The shape is turned so `along` points up (a turn keeps every
 // point's distance along it) and its tight box is read, so a part that ends level with another (a peg through a through
 // hole) ends exactly level: the plain box is padded and its corners overreach on a tilted axis.
@@ -3077,8 +3106,15 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
         gp_Trsf move = delta; move.SetTranslationPart(gp_Vec(across + along.XYZ() * t));
         return move;
     };
+    const TopoDS_Shape placed = SeatPlaced(shape, local);
+    if (placed.IsNull()) return false;
+    const auto shift = [&](double t) {
+        gp_Trsf move; move.SetTranslation(gp_Vec(along.XYZ() * t));
+        return TopLoc_Location(move);
+    };
+    const TopoDS_Shape start = placed.Moved(TopLoc_Location(moved(0)));   // turned and on the axis line, t = 0
     double ml = 0, mh = 0, tl = 0, th = 0;
-    SeatSpan(shape.Located(TopLoc_Location(moved(0) * local)), along, ml, mh);
+    SeatSpan(start, along, ml, mh);
     SeatSpan(target, along, tl, th);
     if (!std::isfinite(ml) || !std::isfinite(mh) || !std::isfinite(tl) || !std::isfinite(th)) return false;
     const double size = std::max(mh - ml, th - tl);
@@ -3099,69 +3135,45 @@ bool SeatRoundPlace(const TopoDS_Shape& shape, const gp_Trsf& local, const TopoD
     // 1 when the part placed at `at` overlaps the target by more than a sliver, 0 when not, -1 when it cannot be told.
     double volumeTolerance = 0;
     {
-        GProp_GProps own; BRepGProp::VolumeProperties(shape, own);
+        GProp_GProps own; BRepGProp::VolumeProperties(placed, own);
         volumeTolerance = std::max(1e-12, std::abs(own.Mass()) * 1e-7);
     }
     const auto overlaps = [&](double at) -> int {
-        BRepAlgoAPI_Common common(shape.Located(TopLoc_Location(moved(at) * local)), target);
+        BRepAlgoAPI_Common common(start.Moved(shift(at)), target);
         if (!common.IsDone()) return -1;
         GProp_GProps shared; BRepGProp::VolumeProperties(common.Shape(), shared);
         return std::abs(shared.Mass()) > volumeTolerance ? 1 : 0;
     };
-    // Repair B (review FABLE-REVIEW-4b72d74a): the slide has a clock (1.5 s) and step limits; when either runs out it
-    // refuses, never reports success. Inside a hole with little play the distance steps are as small as the play, so
-    // after 16 of them it goes on with the overlap scan, whose stride does not depend on the play.
+    // Repairs B and D (review FABLE-REVIEW-4b72d74a): the slide steps by the distance between the two parts with the
+    // round walls about the seat axis left out on both. Those walls only slide along each other, so the play between them
+    // no longer sets the step (B), and nothing is stepped over by a fixed stride: a thin plate across the axis is met (D).
+    // A zero distance that does not lead into an overlap only grazes an edge: the part goes on. A clock (1.5 s) and a
+    // step limit refuse the slide when they run out; it never reports a stop it did not find.
     const auto started = std::chrono::steady_clock::now();
     const auto late = [&] { return std::chrono::steady_clock::now() - started > std::chrono::milliseconds(1500); };
+    const double lineTolerance = std::max(1e-7, size * 1e-6);
+    const gp_Ax1 line(gp_Pnt(targetAxis.Location().XYZ()), along);
+    const TopoDS_Shape movingGuide = SeatGuide(start, line, lineTolerance);
+    const TopoDS_Shape targetGuide = SeatGuide(target, line, lineTolerance);
+    const double nudge = std::max(tolerance * 10, size * 1e-6);
+    // How far past a touch the overlap is tried: deep enough for a sure overlap volume where two walls lie on each other.
+    const double probe = std::max(nudge, size * 1e-4);
     double t = side > 0 ? th - ml + size * 1e-3 : tl - mh - size * 1e-3;   // wholly beyond the target
-    bool touched = false, slow = true;
-    for (int step = 0; step < 16; ++step) {
-        BRepExtrema_DistShapeShape distance(shape.Located(TopLoc_Location(moved(t) * local)), target);
+    bool touched = false;
+    for (int step = 0;; ++step) {
+        if (step >= 4096 || late()) return false;
+        BRepExtrema_DistShapeShape distance(movingGuide.Moved(shift(t)), targetGuide);
         if (!distance.IsDone()) return false;
         const double d = distance.Value();
-        if (d <= tolerance) { touched = true; slow = false; break; }
-        t -= side * d;
-        if (passed(t)) { slow = false; break; }   // passed it without a touch
-        if (late()) return false;
-    }
-    // From a place that overlaps nothing, step on by a fixed stride until the parts would overlap, then halve back to
-    // where they first touch. 1: found (t set); 0: passed the target with no overlap; -1: cannot tell or out of time.
-    const auto scanFrom = [&](double free) -> int {
-        const double stride = size / 64;
-        for (int step = 0; step < 512; ++step) {
-            if (late()) return -1;
-            const double next = free - side * stride;
-            if (passed(next)) return 0;
-            const int o = overlaps(next);
-            if (o < 0) return -1;
-            if (o == 0) { free = next; continue; }
-            double blocked = next;
-            for (int half = 0; half < 48 && std::abs(blocked - free) > tolerance; ++half) {
-                if (late()) return -1;
-                const double middle = (free + blocked) / 2;
-                const int m = overlaps(middle);
-                if (m < 0) return -1;
-                (m == 0 ? free : blocked) = middle;
-            }
-            t = free;
-            return 1;
+        if (d <= tolerance) {
+            const int ahead = overlaps(t - side * probe);
+            if (ahead < 0) return false;
+            if (ahead == 1) { touched = true; break; }
+            t -= side * nudge;   // only grazing an edge
+        } else {
+            t -= side * d;
         }
-        return -1;   // the steps ran out: refuse
-    };
-    if (touched) {
-        // A touch from the side only: going on a little overlaps nothing, so scan on and find where overlap starts.
-        const double nudge = std::max(tolerance * 10, size * 1e-6);
-        const int ahead = overlaps(t - side * nudge);
-        if (ahead < 0) return false;
-        if (ahead == 0) {
-            const int found = scanFrom(t);
-            if (found < 0) return false;
-            touched = found == 1;
-        }
-    } else if (slow) {
-        const int found = scanFrom(t);
-        if (found < 0) return false;
-        touched = found == 1;
+        if (passed(t)) break;   // passed it without a touch
     }
     if (!touched) t = side > 0 ? th - ml : tl - mh;
     t += side * gap;
@@ -3226,7 +3238,7 @@ bool Core3DViewer::seatPart(const std::string& entity, std::uint32_t faceIndex, 
                 if (pegRadius > boreRadius * (1 + 1e-9) + 1e-9) { refusal = "does-not-fit"; return false; }
             }
             if (!SeatRoundPlace(XCAFDoc_ShapeTool::GetShape(label), presentation->LocalTransformation(),
-                    XCAFDoc_ShapeTool::GetShape(targetLabel).Located(TopLoc_Location(targetPresentation->LocalTransformation())),
+                    SeatPlaced(XCAFDoc_ShapeTool::GetShape(targetLabel), targetPresentation->LocalTransformation()),
                     axis, targetAxis,
                     SeatMeetingEnd(XCAFDoc_ShapeTool::GetShape(label), faceIndex, presentation->LocalTransformation(), bore),
                     SeatMeetingEnd(XCAFDoc_ShapeTool::GetShape(targetLabel), targetFaceIndex,
