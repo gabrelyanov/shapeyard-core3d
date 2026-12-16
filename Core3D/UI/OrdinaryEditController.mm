@@ -35,6 +35,7 @@ struct Cut475Scope {
 #include "../OCCTKit/RetainedEdgeTreatmentSaveView.hxx"
 #import <Foundation/Foundation.h>
 #include <gp_Quaternion.hxx>
+#include <Bnd_Box.hxx>
 #include <Standard_Failure.hxx>
 #include <Standard_GUID.hxx>
 #include <cmath>
@@ -231,6 +232,35 @@ bool MatricesEqual(const gp_Trsf& a, const gp_Trsf& b) {
         }
     }
     return true;
+}
+// CTO 09:10 13 Dec, option (c): the round Scale handle sizes a part with a saved cut about the middle
+// of the part's box, where the handles sit (design 7.2), not about the part's origin. Admitted only
+// as exactly that: the same rotation, a new scale factor, and the place moved by the matching amount
+// for a scale about the middle of the presentation's box (the box the handles are put at; a scale
+// about that point leaves it where it is, so the box after the change gives the same point). This is
+// the transform By numbers (new size) followed by Move (new place) stores. The rule admits this transform
+// from any caller that sends a presentation, not only the round handle; that is fine because it is the
+// same stored form as a Move after a Scale (Fable review 4421ac51 follow-up 6).
+bool ScaledAboutPresentationMiddle(const gp_Trsf& previous, const OrdinaryTransformChange& request) {
+    if (request.presentation.IsNull()) { return false; }
+    Bnd_Box box;
+    request.presentation->BoundingBox(box);
+    if (box.IsVoid()) { return false; }
+    double x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+    box.Get(x0, y0, z0, x1, y1, z1);
+    const gp_XYZ middle((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5);
+    const double k0 = previous.ScaleFactor(), k1 = request.transform.ScaleFactor();
+    if (!std::isfinite(middle.X()) || !std::isfinite(middle.Y()) || !std::isfinite(middle.Z())
+        || !std::isfinite(k0) || !std::isfinite(k1) || k0 == 0.0 || k1 == k0) { return false; }
+    const double ratio = k1 / k0;
+    gp_Trsf rotationAndScale = previous;
+    rotationAndScale.SetScaleFactor(k1);
+    rotationAndScale.SetTranslationPart(gp_Vec(request.transform.TranslationPart()));
+    if (!MatricesEqual(rotationAndScale, request.transform)) { return false; }
+    const gp_XYZ place = previous.TranslationPart();
+    const gp_XYZ expected = middle + (place - middle) * ratio;
+    const double reach = std::max({1.0, place.Modulus(), middle.Modulus()}) * std::max(1.0, std::abs(ratio));
+    return (request.transform.TranslationPart() - expected).Modulus() <= 1e-7 * reach;
 }
 // Admission accounts only for bounded floating-point arithmetic in composing
 // a rotation with a persisted transform. Candidate sealing/readback below
@@ -536,6 +566,7 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
             OrdinaryTransformRecord record;
             if (request.operation != OrdinaryTransformOperation::Translate
                 && request.operation != OrdinaryTransformOperation::Rotate
+                && request.operation != OrdinaryTransformOperation::Place
                 && request.operation != OrdinaryTransformOperation::Scale
                 && request.operation != OrdinaryTransformOperation::MeshUVAtlas
                 && request.operation != OrdinaryTransformOperation::MeshVertexMove
@@ -709,6 +740,15 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
                         }
                     }
                 }
+            } else if (request.operation == OrdinaryTransformOperation::Place) {
+                // Seat: one part turned and moved in one step. Only its placement may change:
+                // the same shape, the same size, no mirror, alone, never collective or permitted.
+                if (permit || changes.size() != 1 || request.collectiveWorldDelta
+                    || !record.previous.shape.IsEqual(request.shape)
+                    || record.previous.transform.ScaleFactor() != request.transform.ScaleFactor()
+                    || record.previous.transform.IsNegative() != request.transform.IsNegative()) {
+                    CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
+                }
             }
             const bool geometryChanges = !record.previous.shape.IsEqual(request.shape);
             if (request.inspectorPrimitiveKind != 0
@@ -857,6 +897,7 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
                 if(permit||changes.size()!=1||geometryChanges
                     ||(request.operation!=OrdinaryTransformOperation::Translate
                         &&request.operation!=OrdinaryTransformOperation::Rotate
+                        &&request.operation!=OrdinaryTransformOperation::Place
                         &&request.operation!=OrdinaryTransformOperation::Scale))
                     CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
                 if(wholeProgram){
@@ -875,7 +916,8 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
                 if(request.operation==OrdinaryTransformOperation::Scale) {
                     auto expected=record.previous.transform;
                     expected.SetScaleFactor(request.transform.ScaleFactor());
-                    if(!MatricesEqual(expected,request.transform))CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
+                    if(!MatricesEqual(expected,request.transform)
+                        &&!ScaledAboutPresentationMiddle(record.previous.transform,request))CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
                 }
                 ledger.cutPrevious=_document->CaptureSavedCutSceneState(request.label);
                 if(!ledger.cutPrevious)CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));

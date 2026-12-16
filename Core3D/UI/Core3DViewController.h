@@ -30,6 +30,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+//! The reason the newest touch's Move or Scale handle was refused at touch-down (1 several parts and
+//! one has a saved hole, 2 a one-way stretch of a swept part, 3 the round Scale handle on a holed
+//! part; 0 none), and clears it. Declared here so the app calls it directly: a build without it does
+//! not compile. Main thread only.
+FOUNDATION_EXTERN int ShapeyardTakeHandleDragRefusal(void);
+//! The newest handle-drag outcomes, "site:mMODE:sSTAGE:dDETAIL" joined by "+", or "none". Read by
+//! the app's dropped-drag report. Main thread only.
+FOUNDATION_EXTERN const char *ShapeyardDebugGestureDropTrace(void);
+
 //! Native-only history witness. Providers cannot construct or serialize it.
 __attribute__((objc_subclassing_restricted))
 @interface Core3DModelingPlanHistory : NSObject
@@ -1178,6 +1187,12 @@ __attribute__((objc_subclassing_restricted))
 + (NSDictionary<NSString *, id> *_Nullable)
     debugAnalyticBooleanPlanarPCurves:(double)metersPerUnit
     NS_SWIFT_NAME(debugAnalyticBooleanPlanarPCurves(metersPerUnit:));
+//! DEBUG checks: the route the last Hole size took on the main thread: "ring" (a smaller through hole filled by its
+//! ring), "close-and-drill", "widen" or "refused". Empty in Release builds.
++ (NSString *)debugLastHoleResizeRoute NS_SWIFT_NAME(debugLastHoleResizeRoute());
+//! DEBUG checks: where a part is drawn now ([x, y, z] of its drawing's placement, scene units); a Seat preview moves
+//! only this, the document keeps the part's place. nil when the part is not drawn.
+- (nullable NSArray<NSNumber *> *)debugDrawnPlaceOfEntity:(NSString *)entity NS_SWIFT_NAME(debugDrawnPlace(entity:));
 //! UI-test fixture: asset data for one retained box with one adopted E3 image
 //! resource and one committed face-image binding in the requested unit
 //! system. nil on any failure; never mutates an open document.
@@ -1233,6 +1248,26 @@ __attribute__((objc_subclassing_restricted))
 + (nullable NSData *)debugFaceImageUnsupportedDownstreamFixtureAssetData:(double)metersPerUnit
     NS_SWIFT_NAME(debugFaceImageUnsupportedDownstreamFixtureAssetData(metersPerUnit:));
 #endif
+//! Seat (CTO 14 Dec, slice 1: flat on flat). Moves `entity` so its flat face `face` lies on the flat face
+//! `targetFace` of `target`, faces touching with opposed normals and `gap` (scene units) between them, the centre
+//! of `face` on the world point (x, y, z) of the target face. apply NO: live preview only (no history, the part's
+//! drawing moves; clearSeatPreview puts it back). apply YES: one Undo step. NO with a refusal code on failure:
+//! "not-selected" (the part must be the one selected), "not-flat" (pick 1), "target-not-flat" (pick 2), "same-part", "point-off-face", "busy", "invalid".
+- (BOOL)seatEntity:(NSString *)entity
+              face:(uint32_t)face
+        ontoEntity:(NSString *)target
+              face:(uint32_t)targetFace
+            pointX:(double)x y:(double)y z:(double)z
+               gap:(double)gap
+             apply:(BOOL)apply
+           refusal:(NSString *_Nullable *_Nullable)refusal
+    NS_SWIFT_NAME(seat(entity:face:onto:face:pointX:y:z:gap:apply:refusal:));
+//! Puts a Seat preview back where the part was. YES when there was none or it was cleared.
+- (BOOL)clearSeatPreview NS_SWIFT_NAME(clearSeatPreview());
+//! Seat's first pick (CTO 15 Dec 03:05 item 6): 1 when face `face` of `entity` is flat, 0 when it is not (Seat would
+//! refuse it "not-flat"), -1 when it cannot be told (no such part or face, off the main thread). Reads only.
+- (NSInteger)seatFaceFlatnessForEntity:(NSString *)entity face:(uint32_t)face
+    NS_SWIFT_NAME(seatFaceFlatness(entity:face:));
 - (nullable Core3DStoredRectangularLoftSnapshot *)storedRectangularLoftWithEntityIdentifier:(NSString *)entityIdentifier
     expected:(Core3DSceneSnapshot *)expected NS_SWIFT_NAME(storedRectangularLoft(entityIdentifier:expected:));
 - (void)rebuildStoredRectangularLoft:(Core3DStoredRectangularLoftSnapshot *)original
@@ -1821,6 +1856,31 @@ __attribute__((objc_subclassing_restricted))
 - (NSInteger)insertPartsFromImportedDocumentAtURL:(NSURL *)url
     NS_SWIFT_NAME(insertPartsFromImportedDocument(at:));
 
+//! Job 4 (22 Nov): "+" Import of an STL or OBJ. As insertPartsFromImportedDocumentAtURL, but every closed
+//! triangle part becomes one solid in the same single step, so Hole, Cut, Measure and Push-pull work on it.
+//! Returns how many parts were added; 0 when nothing could be added. A part whose surface is not closed (CTO
+//! 27 Nov 04:10), over the triangle budget or of several bodies comes in as a mesh, as before Job 4.
+//! Core3DImportRefusalOpenSurface is no longer returned (until 27 Nov an open part refused the whole file).
+typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface = -1 };
+- (NSInteger)insertSolidPartsFromImportedDocumentAtURL:(NSURL *)url
+    NS_SWIFT_NAME(insertSolidParts(fromImportedDocumentAt:));
+//! As above; `partsWithGaps` (may be NULL) is set to how many added parts stayed meshes because their
+//! surface has a gap, so the app can say why they are not solids. 0 when nothing was added.
+- (NSInteger)insertSolidPartsFromImportedDocumentAtURL:(NSURL *)url partsWithGaps:(nullable NSInteger *)partsWithGaps
+    NS_SWIFT_NAME(insertSolidParts(fromImportedDocumentAt:partsWithGaps:));
+//! CTO 27 Nov 04:10 item (1): as above, but the file is read and its closed parts are made solid on a
+//! background queue, so a large STL or OBJ does not freeze the editor (19200 triangles held the main thread
+//! 2.94 s on iPad). The parts are then added on the main thread as one creation (one Undo). `completion` is
+//! called once, always later on the main queue, with how many parts were added (0: the model is unchanged)
+//! and how many of them stayed meshes because their surface has a gap, or because they were over the triangle
+//! limit (20000 per part, 60000 for the whole file: the later parts stay meshes, the file is not refused).
+//! When the parts are ready while another tool is open (the editor is busy), they wait and are added as soon
+//! as it closes (up to 5 minutes), and `completion` is called then.
+- (void)insertSolidPartsOffTheMainThreadFromImportedDocumentAtURL:(NSURL *)url
+                                                       completion:(void (^)(NSInteger inserted, NSInteger partsWithGaps,
+                                                                            NSInteger partsTooLarge))completion
+    NS_SWIFT_NAME(insertSolidPartsOffTheMainThread(fromImportedDocumentAt:completion:));
+
 #ifdef DEBUG
 //! Re-run the production selection callback without changing AIS owners.
 - (void)debugRefreshSelectionState;
@@ -1926,6 +1986,8 @@ __attribute__((objc_subclassing_restricted))
 - (void)debugSetForceSelectionOutlineFallback:(BOOL)force;
 //! The colour (r, g, b, 0...1) the engine highlight draws the first selected part in.
 - (NSArray<NSNumber *> *_Nullable)debugSelectedPartHighlightRGB;
+//! Section 10 item 6: how the picked edges are drawn now (see GLViewController); empty before set-up.
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState;
 //! Where the real hit test finds each Scale handle (X, Y, Z cube, uniform sphere) as
 //! fractions of the viewport [x0,y0,...,x3,y3], -1 when not found; nil without a gizmo.
 - (NSArray<NSNumber *> *_Nullable)debugScaleHandleViewportFractions;
@@ -2206,6 +2268,14 @@ __attribute__((objc_subclassing_restricted))
 //! and framed ("busy-open-command n=1 used=0"); empty after a framing.
 - (NSString *)debugLastFrameRefusalReason NS_SWIFT_NAME(debugLastFrameRefusalReason());
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe NS_SWIFT_NAME(debugLoftCutProofProbe());
+//! Mesh copy row (CTO 13 Dec 21:39): a meshed sphere and ring with normals (more triangles than points) turned
+//! and scaled by core3d::MeshSafeTransform; counts faces that OCCT alone would overrun, normals checked and wrong.
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformProbe NS_SWIFT_NAME(debugMeshSafeTransformProbe());
+/// Running totals of the safe mesh copy (calls, privateCopies = the new path, facesMoved), for checks.
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformTotals NS_SWIFT_NAME(debugMeshSafeTransformTotals());
+//! Fable review 65a98a00 item 6: for a part, whether Bevel may bake it (BooleanResultRecordForBake) and whether the Join
+//! tidy / face edits may (CanBakeBooleanResultForFaceEdit), with the tidy's DEBUG refusal reason ("bnodes4", ...).
+- (NSDictionary<NSString *, id> *)debugBakeRulesForEntity:(NSString *)entity NS_SWIFT_NAME(debugBakeRules(entity:));
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity
     NS_SWIFT_NAME(debugSavedBooleanWedgeGeometry(_:));
 + (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanFilletProbe:(NSInteger)scenario NS_SWIFT_NAME(debugSavedBooleanFilletProbe(_:));
@@ -2427,6 +2497,10 @@ __attribute__((objc_subclassing_restricted))
 - (NSNumber *_Nullable)debugDocumentMetersPerUnit;
 //! Authoritative OCAF history depth for migration/transaction assertions.
 - (NSInteger)debugDocumentUndoCount;
+//! CTO 27 Nov 04:10 item (1), step 3: the time cap (seconds) after which an import's remaining closed parts
+//! stay meshes. A negative value restores the default (12 s). Process-wide; tests restore what they read.
+- (double)debugImportSolidTimeCapSeconds;
+- (void)debugSetImportSolidTimeCapSeconds:(double)seconds;
 //! Row279a K3: bounded read-only document-evidence inspection of one exact
 //! retained request key after an ordinary reopen. Descriptive only; it never
 //! grants verified-receipt, replay or Undo authority, opens no OCAF command
@@ -2555,6 +2629,22 @@ __attribute__((objc_subclassing_restricted))
 //! route for a touch that is not the first). NO when the viewer could not take it.
 - (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point
     NS_SWIFT_NAME(debugBeginSecondRawTouch(atDrawablePoint:));
+//! dc163dc4 review follow-up 1 check: the next debugReplayGesture puts the handles' centre this
+//! fraction of the touch-down limit (1e-7 x the part's reach) off the part's origin, as rounding would.
+- (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit
+    NS_SWIFT_NAME(debugSetNextReplayHandleCentreNudge(fractionOfLimit:));
+#ifdef DEBUG
+//! Fable review 4421ac51 follow-up 7 check: opens saved file bytes with the safe BinXCAF reader and lists
+//! every label as "entry|kind@GUID|value" lines, one per attribute (value: the attribute's Dump, or the 12
+//! numbers of an XCAFDoc_Location). nil when the bytes do not open. Reads only.
+- (NSArray<NSString *> *_Nullable)debugSavedFileInventory:(NSData *)data
+    NS_SWIFT_NAME(debugSavedFileInventory(_:));
+#endif
+//! Review follow-up 2: a one-finger tap on a handle (mode as debugReplayGesture) through the
+//! viewport's own touch path (touch-down, lift, tap). nil when no pixel finds the handle; else
+//! the drawable "x" and "y" tapped.
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
+    axis:(NSInteger)axis NS_SWIFT_NAME(debugTapHandleThroughTouchPath(mode:axis:));
 //! Current XCAF visual-material table size for ownership/GC regressions.
 - (NSInteger)debugVisualMaterialDefinitionCount;
 - (NSDictionary<NSString *,id> *_Nullable)debugScalarPBREvidence:(NSString *)entity;
@@ -2583,6 +2673,8 @@ __attribute__((objc_subclassing_restricted))
 //! Lower the immutable visual-material definition cap for batch replacement
 //! tests. Values above 2048 reset to the production cap.
 - (void)debugSetMaximumVisualMaterialDefinitions:(NSUInteger)limit;
+//! Tighten the additional XCAF label allowance for copies in the current document.
+- (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit;
 //! Remove cached face triangulations without remeshing. Texture assignment
 //! must fail closed while texture removal remains available.
 - (BOOL)debugClearSelectedCachedTriangulationsForTextureTest;

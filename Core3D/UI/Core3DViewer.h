@@ -249,6 +249,9 @@ namespace core3d {
     struct QueuedAssetLoadWork;
     struct ObjectAlignmentWork;
     struct ObjectAlignmentMeasurement;
+    //! CTO 27 Nov 04:10 item (1): the parts of an import document read and (for STL/OBJ) made solid, off the
+    //! main thread; published on the main thread by Core3DViewer::publishPreparedImport (Core3DViewer.mm).
+    struct PreparedImportedDocument;
     enum class ObjectAlignmentAnchor { Minimum, Center, Maximum, Ground, EqualCenters, EqualGaps, CenterGround, GroupBaseOrigin };
 
     class Core3DViewer: public OcctViewer, private OrdinaryEditPresentationHost {
@@ -582,6 +585,22 @@ namespace core3d {
     //! or not on the face) and the direction into the part, in world coordinates.
     bool holeAnchor(const std::string& entity, std::uint32_t faceIndex,
         gp_Pnt& worldPoint, gp_Dir& worldDirection) noexcept;
+    //! Seat (release 3): turn and move `entity` so its flat face `faceIndex` lies against the flat
+    //! face `targetFaceIndex` of `targetEntity`, normals opposed, the face's centre on `worldPoint`
+    //! (world, document units) lifted `gap` off the target face. Turns only as far as needed.
+    //! apply=false shows it without changing the document; apply=true is one Undo step.
+    //! `refusal`: not-selected (it must be the one selected part), not-flat, target-not-flat,
+    //! same-part, point-off-face, busy or invalid.
+    bool seatPart(const std::string& entity, std::uint32_t faceIndex, const std::string& targetEntity,
+        std::uint32_t targetFaceIndex, const gp_Pnt& worldPoint, double gap, bool apply,
+        std::string& refusal) noexcept;
+    //! Puts a Seat preview's part back where it was. True when nothing is shown any more.
+    bool clearSeatPreview() noexcept;
+    //! Seat's first pick, before the second tap: is face `faceIndex` of `entity` flat, by the same test seatPart
+    //! uses ("not-flat")? Reads only. False (flat false) when the part or face is not found or off the main thread.
+    bool seatFaceIsFlat(const std::string& entity, std::uint32_t faceIndex, bool& flat) noexcept;
+    //! Where a part's drawing is placed now (its presentation's location; a preview moves only this).
+    bool drawnPlace(const std::string& entity, gp_XYZ& place) noexcept;
     //! True when the part is a Join, Cut or Overlap result keeping its originals.
     bool isBooleanResult(const std::string& entity) noexcept;
     //! Fix list A4: the part keeps the saved hole Hole size resizes, of the kind a Ramp makes fixed.
@@ -613,6 +632,13 @@ namespace core3d {
     bool applyThroughHole(const std::string& entity, const gp_Pnt& worldPoint,
         const gp_Dir& worldDirection, double radius, double depth,
         std::string& refusal) noexcept;
+    //! True when a "Through" hole there would stop at its first way out with more of the
+    //! part straight behind it (a hollow). World coordinates; read-only.
+    bool throughHoleStopsShort(const std::string& entity, const gp_Pnt& worldPoint,
+        const gp_Dir& worldDirection) noexcept;
+    //! True when two of the faces picked in Face mode (all on one part) share an edge:
+    //! the reason Shell is not offered for them. Read-only.
+    bool selectedFacesShareEdge() noexcept;
     //! Round holes of a part read from its solid, world coordinates and document units:
     //! [px, py, pz, dx, dy, dz, radius, depth] each (depth 0: through).
     std::vector<std::vector<double>> roundHoles(const std::string& entity) noexcept;
@@ -1006,7 +1032,32 @@ namespace core3d {
         TransformInspectorMeasurementPerformanceState
             transformInspectorMeasurementPerformanceState() const noexcept;
         //! Adds every part of an app-created import document at `path` as one creation (fault 3).
-        OrdinaryEditResult insertPartsFromImportedDocument(const std::string& path, int& inserted) noexcept;
+        //! Job 4 (22 Nov): with `solidify`, every closed triangle part (STL, OBJ) becomes one solid in the same
+        //! creation; a part whose surface is not closed comes in as a mesh and is counted in *partsWithGaps
+        //! (CTO 27 Nov 04:10; until then it refused the whole file). *partsWithGaps is set only on Committed.
+        OrdinaryEditResult insertPartsFromImportedDocument(const std::string& path, int& inserted,
+            bool solidify = false, int* partsWithGaps = nullptr) noexcept;
+        //! CTO 27 Nov 04:10 item (1): insertPartsFromImportedDocument in two halves, so a large STL or OBJ does
+        //! not hold the main thread while its parts are made solid (2.94 s for 19200 triangles on iPad).
+        //! prepareImportedDocument touches no viewer state and may run on any thread: it opens the document
+        //! privately, makes every closed triangle part solid (with `solidify`) and scales the parts from the
+        //! document's unit to `targetMeters` (importTargetLengthMeters(), read on the main thread first).
+        //! nullptr when the document cannot be read. publishPreparedImport (main thread) adds the parts as one
+        //! creation (one Undo), with the same "as before Job 4" fallback; *partsWithGaps only on Committed.
+        //! Step 1: closed parts are made solid in file order up to 60000 triangles for the whole file (20000 per
+        //! part); the parts over either limit come in as meshes and are counted in *partsTooLarge (on Committed).
+        static std::shared_ptr<const PreparedImportedDocument> prepareImportedDocument(const std::string& path,
+            double targetMeters, bool solidify) noexcept;
+        //! Step 3 (time cap): once making parts solid has taken longer than this (12 s by default), the file's
+        //! remaining closed parts come in as meshes and are counted in *partsTooLarge, as a part over the limits
+        //! is. The part being made when the cap passes is finished (it is inside the 20000 per-part limit).
+        //! Any thread; the setter is for tests (a negative or non-finite value restores 12 s). 12 s, not 4 s: the
+        //! full 60000-triangle budget takes ~9 s on the iPad simulator (2.94 s per 19200 triangles).
+        static double importSolidTimeCapSeconds() noexcept;
+        static void setImportSolidTimeCapSeconds(double seconds) noexcept;
+        double importTargetLengthMeters() const noexcept;
+        OrdinaryEditResult publishPreparedImport(const std::shared_ptr<const PreparedImportedDocument>& prepared,
+            int& inserted, int* partsWithGaps = nullptr, int* partsTooLarge = nullptr) noexcept;
 
         void setOrthoProjection(const OrthoProjectionType orthoType);
         //! Change projection while retaining target, direction and apparent
@@ -1354,6 +1405,9 @@ namespace core3d {
         std::shared_ptr<QueuedAssetLoadWork> _queuedAssetLoadWork;
         bool hasUnresolvedOrdinaryEditExcludingQueuedLoad() const noexcept;
         bool restoreDocumentReplacement(bool afterImportFailure = false) noexcept;
+        Handle(AIS_Shape) _seatPreview;   // Seat preview: the part shown moved, and where it really is.
+        gp_Trsf _seatPreviewRestore;
+        TDF_Label _seatPreviewLabel;      // its part, to put it back where the document has it (review 8b55ccb1 item 2)
 #ifdef DEBUG
         bool _debugFailNextDocumentAdoption = false;
         bool _debugFailNextDocumentPreparation = false;

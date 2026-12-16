@@ -16,6 +16,9 @@
 #include <BRepAlgoAPI_Splitter.hxx>
 #include <BRepBuilderAPI_Copy.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeVertex.hxx>
+#include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
@@ -2549,6 +2552,18 @@ void BevelOperationController::notifyPreviewStateChanged() noexcept
     }
 }
 
+namespace {
+//! Fable review 65a98a00 item 3: the tool-availability questions (canBegin, canBeginRound) run on
+//! every selection change and the joined-side tidy never changes their yes or no, so they skip it;
+//! begin keeps it. Main thread only; set for the length of one question.
+thread_local bool tBevelAvailabilityOnly = false;
+struct AvailabilityOnly {
+    const bool myWas = tBevelAvailabilityOnly;
+    AvailabilityOnly() noexcept { tBevelAvailabilityOnly = true; }
+    ~AvailabilityOnly() { tBevelAvailabilityOnly = myWas; }
+};
+} // namespace
+
 Standard_Boolean BevelOperationController::canBegin(
     const std::vector<BevelSourceSelection>& theSelection) const noexcept
 {
@@ -2557,6 +2572,7 @@ Standard_Boolean BevelOperationController::canBegin(
         return Standard_False;
     }
     std::vector<Source> aSources;
+    const AvailabilityOnly anAvailabilityOnly;
     return tryPrepareSources(theSelection, aSources);
 }
 
@@ -2567,9 +2583,78 @@ Standard_Boolean BevelOperationController::canBeginRound(
         return Standard_False;
     }
     std::vector<Source> aSources;
+    const AvailabilityOnly anAvailabilityOnly;
     return (!hasActiveOperation() || canAtomicallyReplaceSelectingSources())
         && tryPrepareSources(theSelection, aSources)
         && aSources.size() == 1;
+}
+
+//! Join seam, step 1 (option B): the picked edges followed onto the part with its touching flat
+//! pieces made one face each. Leaves the three outputs unchanged when there is nothing to tidy or
+//! any doubt.
+static void TidyJoinedSidesForBevel(const Handle(OcctDocument)& myDoc, const TDF_Label& theLabel,
+    TopoDS_Shape& theShape, std::vector<TopoDS_Edge>& theEdges,
+    std::vector<Standard_Size>& theEdgeTopologyIndices) noexcept
+{
+    try {
+        OCC_CATCH_SIGNALS
+        if (myDoc.IsNull() || theShape.IsNull() || theEdges.empty()) return;
+        const core3d::CheckedBitsGuard aKeepSourceBits({theShape});
+        TopTools_IndexedDataMapOfShapeListOfShape aFacesOfEdge;
+        TopExp::MapShapesAndAncestors(theShape, TopAbs_EDGE, TopAbs_FACE, aFacesOfEdge);
+        std::vector<TopoDS_Face> aBeside;
+        TopTools_MapOfShape aSeen;
+        for (const TopoDS_Edge& anEdge : theEdges) {
+            const Standard_Integer anIndex = aFacesOfEdge.FindIndex(anEdge);
+            if (anIndex <= 0) return;
+            for (TopTools_ListIteratorOfListOfShape aFace(aFacesOfEdge.FindFromIndex(anIndex));
+                 aFace.More(); aFace.Next()) {
+                if (aSeen.Add(aFace.Value())) aBeside.push_back(TopoDS::Face(aFace.Value()));
+            }
+        }
+        TopoDS_Shape aTidied;
+        std::vector<TopoDS_Face> anUnusedSides;
+        std::vector<Standard_Size> anUnusedIndices;
+        if (aBeside.empty()
+            || !myDoc->TidiedBooleanResultForShell(theLabel, theShape, aBeside,
+                aTidied, anUnusedSides, anUnusedIndices)
+            || aTidied.IsNull() || aTidied.ShapeType() != TopAbs_SOLID) return;
+        // Each picked piece lies on exactly one edge of the tidied solid: the whole edge. Two
+        // pieces of one edge are that one edge. None, two, or a curved edge: no tidy at all.
+        TopTools_IndexedMapOfShape aTidiedEdges;
+        TopExp::MapShapes(aTidied, TopAbs_EDGE, aTidiedEdges);
+        Bnd_Box aBox; BRepBndLib::Add(aTidied, aBox);
+        const Standard_Real aTolerance = aBox.IsVoid() ? 1.0e-6 : 1.0e-5 * std::sqrt(aBox.SquareExtent());
+        std::vector<TopoDS_Edge> anEdges;
+        std::vector<Standard_Size> anIndices;
+        for (const TopoDS_Edge& aPiece : theEdges) {
+            BRepAdaptor_Curve aPieceCurve(aPiece);
+            const gp_Pnt aMiddle = aPieceCurve.Value(
+                0.5 * (aPieceCurve.FirstParameter() + aPieceCurve.LastParameter()));
+            Standard_Integer aMatch = 0;
+            for (Standard_Integer anIndex = 1; anIndex <= aTidiedEdges.Extent(); ++anIndex) {
+                const TopoDS_Edge& aCandidate = TopoDS::Edge(aTidiedEdges(anIndex));
+                if (BRep_Tool::Degenerated(aCandidate)) continue;
+                BRepExtrema_DistShapeShape aDistance(
+                    BRepBuilderAPI_MakeVertex(aMiddle).Vertex(), aCandidate);
+                if (!aDistance.IsDone() || aDistance.Value() > aTolerance) continue;
+                if (aMatch != 0) return;
+                aMatch = anIndex;
+            }
+            if (aMatch == 0) return;
+            if (std::find(anIndices.begin(), anIndices.end(),
+                    static_cast<Standard_Size>(aMatch - 1)) != anIndices.end()) continue;
+            const TopoDS_Edge aWhole = TopoDS::Edge(aTidiedEdges(aMatch));
+            if (!IsBevelEdgeEligible(aWhole)) return;
+            anEdges.push_back(aWhole);
+            anIndices.push_back(static_cast<Standard_Size>(aMatch - 1));
+        }
+        if (anEdges.empty()) return;
+        theShape = aTidied;
+        theEdges = std::move(anEdges);
+        theEdgeTopologyIndices = std::move(anIndices);
+    } catch (...) {
+    }
 }
 
 Standard_Boolean BevelOperationController::tryPrepareSources(
@@ -2780,13 +2865,30 @@ Standard_Boolean BevelOperationController::tryPrepareSources(
                     != aSource.edgeTopologyIndices) {
                 return Standard_False;
             }
+            if (bakesBooleanResult && !tBevelAvailabilityOnly) {
+                // Join seam, step 1 (CTO 12 Dec 18:45, option B): a Join/Cut that keeps its parts
+                // keeps the flat sides its parts share in pieces, and an edge along such a side in
+                // pieces split at the seam. A person sees one edge and taps one piece of it: the
+                // whole edge bevels. The Bevel is built on the part with those pieces made one face
+                // each (the plain Join's tidy, with its guards), the solid Apply bakes anyway. Read
+                // only; nothing to tidy, or any doubt: the stored solid and the picked pieces.
+                TidyJoinedSidesForBevel(myDoc, aSelection.documentLabel,
+                    aSource.shape, aSource.edges, aSource.edgeTopologyIndices);
+            }
             aSource.transform = aCapturedTransform;
             aSource.selectionMode = aSelection.selectionMode;
             aSource.entityIdentifier = anIdentifier;
             aSource.definitionIdentifier = aDefinitionIdentifier;
             aSource.topologyNodeCount = aSourceTopologyNodeCount;
-            aSource.sourceEdgeCount =
-                static_cast<Standard_Size>(anEdges.Extent());
+            // From the solid the Bevel is built on (the tidied joined part when it was tidied;
+            // Fable review 65a98a00 item 4), like edgeTopologyIndices.
+            if (aSource.shape.IsSame(aShape)) {
+                aSource.sourceEdgeCount = static_cast<Standard_Size>(anEdges.Extent());
+            } else {
+                TopTools_IndexedMapOfShape aBuiltEdges;
+                TopExp::MapShapes(aSource.shape, TopAbs_EDGE, aBuiltEdges);
+                aSource.sourceEdgeCount = static_cast<Standard_Size>(aBuiltEdges.Extent());
+            }
             aSources.push_back(std::move(aSource));
         }
         theSources = std::move(aSources);

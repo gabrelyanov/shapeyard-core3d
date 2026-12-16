@@ -33,6 +33,10 @@
 #if DEBUG
 #include "../OCCTKit/DetachedPlanarSweepProbe.hxx"
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepLib_ToolTriangulatedShape.hxx>
+#include <BRepPrimAPI_MakeSphere.hxx>
+#include <BRepPrimAPI_MakeTorus.hxx>
+#include "../OCCTKit/MeshSafeTransform.hxx"
 #include <StlAPI_Writer.hxx>
 #endif
 #if DEBUG
@@ -5210,6 +5214,8 @@ bool B1Placement(Core3DRetainedBooleanInputPlacementR2 *dto,core3d::composite_re
     (double)metersPerLocalUnit;
 @end
 
+std::string Core3DDebugLastHoleResizeRoute();   // OcctDocument.mm (Hole size route, DEBUG checks)
+
 @implementation Core3DViewController {
     __weak dispatch_cancelable_block_t _uiStateChangingBlock;
     UIStateChanging _sendingState;
@@ -5499,7 +5505,68 @@ core3d_visibleRawR2RoundFailureObservation {
     return !_visibleRawR2BevelActive;
 }
 
+- (BOOL)seatEntity:(NSString *)entity face:(uint32_t)face ontoEntity:(NSString *)target face:(uint32_t)targetFace
+            pointX:(double)x y:(double)y z:(double)z gap:(double)gap apply:(BOOL)apply
+           refusal:(NSString *_Nullable *_Nullable)refusal {
+    if (refusal) *refusal = @"invalid";
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class] || ![target isKindOfClass:NSString.class])
+        return NO;
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        if (!viewer) return NO;
+        std::string why;
 #if DEBUG
+        const auto diagnostic = std::make_shared<core3d::cylindrical_cut::DebugRefusalRecord>();
+        core3d::cylindrical_cut::DebugRefusalScope diagnosticScope(diagnostic);
+#endif
+        const bool done = viewer->seatPart(entity.UTF8String ?: "", face, target.UTF8String ?: "", targetFace,
+            gp_Pnt(x, y, z), gap, apply, why);
+#if DEBUG
+        if (!done && why.rfind("invalid", 0) == 0 && diagnostic->reason.load())
+            why += std::string(" at ") + diagnostic->reason.load();
+#endif
+        if (refusal) *refusal = done ? nil : ([NSString stringWithUTF8String:why.c_str()] ?: @"invalid");
+        if (done && apply) [self sendNotifyUIState:UIStateChangingHistory];
+        return done;
+    } catch (...) { return NO; }
+}
+
+- (NSInteger)seatFaceFlatnessForEntity:(NSString *)entity face:(uint32_t)face {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return -1;
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    bool flat = false;
+    if (!viewer || !viewer->seatFaceIsFlat(entity.UTF8String ?: "", face, flat)) return -1;
+    return flat ? 1 : 0;
+}
+
+- (BOOL)clearSeatPreview {
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    return viewer ? viewer->clearSeatPreview() : YES;
+}
+
+#if DEBUG
+
+- (nullable NSArray<NSNumber *> *)debugDrawnPlaceOfEntity:(NSString *)entity {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return nil;
+    GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+        ? (GLViewController *)self.glController : nil;
+    const auto viewer = gl ? gl.viewer : nullptr;
+    gp_XYZ place;
+    if (!viewer || !viewer->drawnPlace(entity.UTF8String ?: "", place)) return nil;
+    return @[@(place.X()), @(place.Y()), @(place.Z())];
+}
+
++ (NSString *)debugLastHoleResizeRoute {
+    const std::string route = Core3DDebugLastHoleResizeRoute();
+    return [NSString stringWithUTF8String:route.c_str()] ?: @"";
+}
+
 + (NSDictionary<NSString *,NSNumber *> *)debugNativeDocumentSessionLifecycleProbe {
     if (!NSThread.isMainThread) return @{};
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
@@ -5711,6 +5778,112 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     }
 }
 
+- (NSInteger)insertSolidPartsFromImportedDocumentAtURL:(NSURL *)url {
+    return [self insertSolidPartsFromImportedDocumentAtURL:url partsWithGaps:NULL];
+}
+
+- (NSInteger)insertSolidPartsFromImportedDocumentAtURL:(NSURL *)url partsWithGaps:(NSInteger *)partsWithGaps {
+    if (partsWithGaps) *partsWithGaps = 0;
+    if (!NSThread.isMainThread || !url.isFileURL || !GLController.viewer) return 0;
+    int inserted = 0, gaps = 0;
+    const auto result = GLController.viewer->insertPartsFromImportedDocument(
+        std::string(url.path.UTF8String ?: ""), inserted, /*solidify*/ true, &gaps);
+    if (result != core3d::OrdinaryEditResult::Committed || inserted <= 0) return 0;
+    if (partsWithGaps) *partsWithGaps = gaps;
+    [self sendNotifyUIState:UIStateChangingHistory];
+    return inserted;
+}
+
+// How long ready parts wait for a tool the user opened meanwhile to close (then the file is not added).
+static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
+
+// CTO 27 Nov 04:10 item (1): the slow half (reading the document and making closed parts solid) runs on a
+// background queue with no viewer state; the parts are added on the main thread as one creation.
+- (NSInteger)core3d_publishPreparedImport:(const std::shared_ptr<const core3d::PreparedImportedDocument> &)prepared
+                            partsWithGaps:(NSInteger *)partsWithGaps
+                            partsTooLarge:(NSInteger *)partsTooLarge
+                                     busy:(BOOL *)busy {
+    if (partsWithGaps) *partsWithGaps = 0;
+    if (partsTooLarge) *partsTooLarge = 0;
+    if (busy) *busy = NO;
+    if (!NSThread.isMainThread || !prepared || !GLController.viewer) return 0;
+    int inserted = 0, gaps = 0, tooLarge = 0;
+    const auto result = GLController.viewer->publishPreparedImport(prepared, inserted, &gaps, &tooLarge);
+    if (busy) *busy = result == core3d::OrdinaryEditResult::Busy;
+    if (result != core3d::OrdinaryEditResult::Committed || inserted <= 0) return 0;
+    if (partsWithGaps) *partsWithGaps = gaps;
+    if (partsTooLarge) *partsTooLarge = tooLarge;
+    [self sendNotifyUIState:UIStateChangingHistory];
+    return inserted;
+}
+
+- (void)insertSolidPartsOffTheMainThreadFromImportedDocumentAtURL:(NSURL *)url
+                                                       completion:(void (^)(NSInteger, NSInteger, NSInteger))completion {
+    if (!completion) return;
+    if (!NSThread.isMainThread || !url.isFileURL || !url.path.UTF8String || !GLController.viewer) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(0, 0, 0); });
+        return;
+    }
+    const std::string path(url.path.UTF8String);
+    const double targetMeters = GLController.viewer->importTargetLengthMeters();
+    // The parts belong to the model that was open when the file was chosen: if the editor is closed or another
+    // project is loaded before they are ready, they are dropped (the app hears 0), never added to that other model.
+    // Neither is owned (Fable 0398542e follow-up 1): an owning copy in these blocks could make the background thread
+    // let go of the last reference and tear the document down off the main thread when the editor closes mid-import.
+    // The document's address is only compared, never used, and only while the same viewer is still alive.
+    // An address can repeat only if this viewer loaded a second project (Fable e26d7e47 follow-ups 1-2): the app never
+    // does that. Its editor reads one project per life (ModelEditorViewModel.swift `private let assetId`, set once in
+    // init; loadAsset() only from ModelEditorViewController.viewDidLoad) and calls neither setAssetData nor
+    // setAssetFileURL; opening another project always makes a new editor, so a new viewer, which the weak viewer
+    // compare above already tells apart.
+    const std::weak_ptr<core3d::Core3DViewer> startViewer = GLController.viewer;
+    const void* const startDocument = GLController.viewer->getDocument().get();
+    __weak __typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        const auto prepared = core3d::Core3DViewer::prepareImportedDocument(path, targetMeters, /*solidify*/ true);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !prepared) { completion(0, 0, 0); return; }
+            [strongSelf core3d_publishPreparedImportWhenTheEditorIsFree:prepared viewer:startViewer document:startDocument
+                deadline:CFAbsoluteTimeGetCurrent() + kCore3DImportPublishWaitSeconds completion:completion];
+        });
+    });
+}
+
+// The import runs in the background, so the user may open another tool (Push-pull, Hole, a Move) before the parts
+// are ready; the engine then answers Busy. The parts wait and are added as soon as that tool closes (tried every
+// 0.2 s on the main queue) instead of being dropped. Past the wait, or when the editor is gone, the app hears 0
+// (its sentence "The file could not be added. Nothing changed.").
+- (void)core3d_publishPreparedImportWhenTheEditorIsFree:(std::shared_ptr<const core3d::PreparedImportedDocument>)prepared
+                                                 viewer:(std::weak_ptr<core3d::Core3DViewer>)startViewer
+                                               document:(const void*)startDocument
+                                               deadline:(CFAbsoluteTime)deadline
+                                             completion:(void (^)(NSInteger, NSInteger, NSInteger))completion {
+    // A closed editor (its view no longer in a window, even if it is not freed yet) never takes the parts either.
+    const auto viewer = GLController.viewer;
+    if (!self.isViewLoaded || !self.view.window
+        || !viewer || viewer != startViewer.lock() || !startDocument
+        || static_cast<const void*>(viewer->getDocument().get()) != startDocument) {
+        completion(0, 0, 0);
+        return;
+    }
+    NSInteger gaps = 0, tooLarge = 0;
+    BOOL busy = NO;
+    const NSInteger inserted = [self core3d_publishPreparedImport:prepared partsWithGaps:&gaps
+                                                    partsTooLarge:&tooLarge busy:&busy];
+    if (inserted <= 0 && busy && CFAbsoluteTimeGetCurrent() < deadline) {
+        __weak __typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong __typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) { completion(0, 0, 0); return; }
+            [strongSelf core3d_publishPreparedImportWhenTheEditorIsFree:prepared viewer:startViewer
+                document:startDocument deadline:deadline completion:completion];
+        });
+        return;
+    }
+    completion(inserted, inserted > 0 ? gaps : 0, inserted > 0 ? tooLarge : 0);
+}
+
 -(void)core3d_updateSelectedFacesWithPBR:(Core3DPBRMaterial*)pbr
                                 preset:(Core3DMaterial*)preset
                                  color:(Core3DColor*)color {
@@ -5798,7 +5971,7 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
             if (label.IsNull()) { Core3DAbortCommandNoThrow(transaction); return; }
             updates.push_back({label, style.material, {}, {}});
         }
-        if (!doc->SaveObjectPBRMaterials(updates) || !transaction->CommitCommand()) {
+        if (!doc->SaveFacePaletteMaterials(updates) || !transaction->CommitCommand()) {
             Core3DAbortCommandNoThrow(transaction); return;
         }
     } catch (...) { Core3DAbortCommandNoThrow(transaction); return; }
@@ -8606,6 +8779,11 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     return [GLController debugSelectedPartHighlightRGB];
 }
 
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState {
+    if (![NSThread isMainThread] || GLController == nil) { return @{}; }
+    return [GLController debugPickedEdgeDrawState];
+}
+
 - (NSInteger)debugPartsWithOwnHighlightStyle {
     if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return -1; }
     const Handle(AIS_InteractiveContext) context = GLController.viewer->AisContext();
@@ -10209,11 +10387,206 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         GLController.viewer->debugLastFrameInstances(),GLController.viewer->debugLastFrameUsed()];
 }
 
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformProbe {
+    // Every case is checked in world space, face by face in walk order (OCCT's rebuild keeps it):
+    // the normal of each point of a result face must be the source normal moved by the transform,
+    // and the point itself must sit where the transform puts it.
+    int overrun = 0, checked = 0, wrong = 0, missing = 0, wrongPoints = 0, sourceKept = 1, done = 1;
+    int rowFacesMoved = -1, rowSharedMeshes = -1, zeroDone = 0, zeroKept = 0, floatFarDone = 0, farStage = 0, farSourceDouble = -1, farResultDouble = -1;
+    std::string farError;
+    try {
+        const TopoDS_Shape ball = BRepPrimAPI_MakeSphere(10.0).Shape();
+        const TopoDS_Shape ring = BRepPrimAPI_MakeTorus(12.0, 4.0).Shape();
+        for (const TopoDS_Shape& shape : {ball, ring}) {
+            BRepMesh_IncrementalMesh(shape, 0.05, Standard_False, 0.2);
+            for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
+                const TopoDS_Face face = TopoDS::Face(faces.Current());
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(face, location);
+                if (mesh.IsNull()) { done = 0; continue; }
+                BRepLib_ToolTriangulatedShape::ComputeNormals(face, mesh); // what the viewer does for a shown part
+                if (mesh->HasNormals() && mesh->NbTriangles() > mesh->NbNodes()) ++overrun;
+            }
+        }
+        // A ball copied In a row three times: three faces at three places share one mesh.
+        TopoDS_Compound row; BRep_Builder builder; builder.MakeCompound(row);
+        for (int i = 0; i < 3; ++i) {
+            gp_Trsf step; step.SetTranslation(gp_Vec(30.0 * i, 0, 0));
+            builder.Add(row, ball.Moved(TopLoc_Location(step)));
+        }
+        gp_Trsf turnSmaller;
+        turnSmaller.SetRotation(gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), M_PI / 6);
+        turnSmaller.SetScaleFactor(0.72);
+        gp_Trsf mirror; mirror.SetMirror(gp_Ax2(gp_Pnt(1, 2, 3), gp_Dir(1, 1, 0)));
+        gp_Trsf negative; negative.SetScale(gp_Pnt(0, 0, 0), -1.3);
+        const std::pair<TopoDS_Shape, gp_Trsf> cases[] = {
+            {ball, turnSmaller}, {ring, turnSmaller}, {row, turnSmaller}, {ring, mirror}, {ball, negative}};
+        for (const auto& [shape, trsf] : cases) {
+            struct Before { TopLoc_Location location; Handle(Poly_Triangulation) mesh; std::vector<gp_Vec3f> normals; gp_Pnt first; };
+            std::vector<Before> before;
+            for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
+                Before entry;
+                entry.mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), entry.location);
+                if (entry.mesh.IsNull() || !entry.mesh->HasNormals()) { done = 0; continue; }
+                for (int node = 1; node <= entry.mesh->NbNodes(); ++node) {
+                    gp_Vec3f n; entry.mesh->Normal(node, n); entry.normals.push_back(n);
+                }
+                entry.first = entry.mesh->Node(1).Transformed(entry.location.Transformation());
+                before.push_back(std::move(entry));
+            }
+            core3d::MeshSafeTransform moved(shape, trsf);
+            if (!moved.IsDone()) { done = 0; continue; }
+            if (shape.IsSame(row)) {
+                rowFacesMoved = moved.FacesMovedHere();
+                std::vector<Handle(Poly_Triangulation)> meshes;
+                for (TopExp_Explorer faces(moved.Shape(), TopAbs_FACE); faces.More(); faces.Next()) {
+                    TopLoc_Location location;
+                    const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                    if (std::find(meshes.begin(), meshes.end(), mesh) == meshes.end()) meshes.push_back(mesh);
+                }
+                rowSharedMeshes = static_cast<int>(meshes.size());
+            }
+            size_t index = 0;
+            for (TopExp_Explorer faces(moved.Shape(), TopAbs_FACE); faces.More(); faces.Next(), ++index) {
+                if (index >= before.size()) { done = 0; break; }
+                const Before& source = before[index];
+                if (!source.mesh->HasNormals() || source.mesh->NbNodes() != (int)source.normals.size()) sourceKept = 0;
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                if (mesh.IsNull() || !mesh->HasNormals() || mesh->NbNodes() != (int)source.normals.size()) { ++missing; continue; }
+                const gp_Pnt wantFirst = source.first.Transformed(trsf);
+                if (mesh->Node(1).Transformed(location.Transformation()).Distance(wantFirst) > 1e-6) ++wrongPoints;
+                for (int node = 1; node <= mesh->NbNodes(); ++node) {
+                    const gp_Vec3f& n = source.normals[node - 1];
+                    gp_Dir want(n.x(), n.y(), n.z());
+                    want.Transform(source.location.Transformation());
+                    want.Transform(trsf);
+                    gp_Vec3f g; mesh->Normal(node, g);
+                    gp_Dir got(g.x(), g.y(), g.z());
+                    got.Transform(location.Transformation());
+                    ++checked;
+                    if (got.Angle(want) > 1e-4) ++wrong;
+                }
+            }
+            if (index != before.size()) done = 0;
+        }
+        // Review cfebdbf0 follow-up 1: a stored normal of zero length stays zero and the move is still done.
+        const TopoDS_Shape small = BRepPrimAPI_MakeSphere(8.0).Shape();
+        BRepMesh_IncrementalMesh(small, 0.05, Standard_False, 0.2);
+        TopExp_Explorer smallFaces(small, TopAbs_FACE);
+        TopLoc_Location smallLocation;
+        const Handle(Poly_Triangulation) smallMesh =
+            BRep_Tool::Triangulation(TopoDS::Face(smallFaces.Current()), smallLocation);
+        if (smallMesh.IsNull()) { done = 0; }
+        else {
+            BRepLib_ToolTriangulatedShape::ComputeNormals(TopoDS::Face(smallFaces.Current()), smallMesh);
+            smallMesh->SetNormal(1, gp_Vec3f(0.0f, 0.0f, 0.0f));
+            core3d::MeshSafeTransform moved(small, turnSmaller);
+            zeroDone = moved.IsDone() ? 1 : 0;
+            if (moved.IsDone()) {
+                TopExp_Explorer resultFaces(moved.Shape(), TopAbs_FACE);
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh =
+                    BRep_Tool::Triangulation(TopoDS::Face(resultFaces.Current()), location);
+                if (!mesh.IsNull() && mesh->HasNormals() && mesh->NbNodes() > 1) {
+                    gp_Vec3f first, second; mesh->Normal(1, first); mesh->Normal(2, second);
+                    zeroKept = (first.x() == 0.0f && first.y() == 0.0f && first.z() == 0.0f
+                                && second.SquareModulus() > 0.5f) ? 1 : 0;
+                }
+            }
+        }
+        // Review 353bc312 follow-up 1: a GLB import keeps its points as floats. A ball whose float points sit
+        // near (1000, 0, 0), under a place that moves it by (-1000, 0, 0), scaled 0,9: the move must be done.
+        try {
+            farStage = 1;
+            const TopoDS_Shape far = BRepPrimAPI_MakeSphere(gp_Pnt(1000.1234, 0.4567, 0.789), 10.0).Shape();
+            BRepMesh_IncrementalMesh(far, 0.05, Standard_False, 0.2);
+            for (TopExp_Explorer faces(far, TopAbs_FACE); faces.More(); faces.Next()) {
+                farStage = 2;
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) mesh = BRep_Tool::Triangulation(TopoDS::Face(faces.Current()), location);
+                if (mesh.IsNull()) { farStage = 20; continue; }
+                farStage = 3;
+                // A GLB-like mesh: points kept as floats (chosen before the points are allocated, as OCCT
+                // asks) and normals pointing out from the ball's centre.
+                Handle(Poly_Triangulation) floats = new Poly_Triangulation();
+                floats->SetDoublePrecision(Standard_False);
+                floats->ResizeNodes(mesh->NbNodes(), Standard_False);
+                floats->ResizeTriangles(mesh->NbTriangles(), Standard_False);
+                floats->AddNormals();
+                const gp_Pnt centre(1000.1234, 0.4567, 0.789); // off the float grid: points round
+                for (int node = 1; node <= mesh->NbNodes(); ++node) {
+                    const gp_Pnt point = mesh->Node(node);
+                    floats->SetNode(node, point);
+                    floats->SetNormal(node, gp_Dir(point.XYZ() - centre.XYZ()));
+                }
+                for (int triangle = 1; triangle <= mesh->NbTriangles(); ++triangle)
+                    floats->SetTriangle(triangle, mesh->Triangle(triangle));
+                farStage = 4;
+                BRep_Builder().UpdateFace(TopoDS::Face(faces.Current()), floats);
+            }
+            farStage = 5;
+            gp_Trsf back; back.SetTranslation(gp_Vec(-1000.1234, -0.4567, -0.789));
+            gp_Trsf shrink; shrink.SetScale(gp_Pnt(0, 0, 0), 0.9);
+            core3d::MeshSafeTransform farMoved(far.Moved(TopLoc_Location(back)), shrink);
+            farStage = farMoved.IsDone() ? 7 : 6;
+            floatFarDone = farMoved.IsDone() && farMoved.FacesMovedHere() > 0 ? 1 : 0;
+            // Which precision the points have before and after the move (1 = doubles): if the move gives
+            // doubles, float rounding never reaches the pairing proof.
+            {
+                TopExp_Explorer sourceFace(far, TopAbs_FACE);
+                TopLoc_Location location;
+                const Handle(Poly_Triangulation) sourceMesh =
+                    BRep_Tool::Triangulation(TopoDS::Face(sourceFace.Current()), location);
+                farSourceDouble = sourceMesh.IsNull() ? -1 : (sourceMesh->IsDoublePrecision() ? 1 : 0);
+                if (farMoved.IsDone()) {
+                    TopExp_Explorer resultFace(farMoved.Shape(), TopAbs_FACE);
+                    const Handle(Poly_Triangulation) resultMesh =
+                        BRep_Tool::Triangulation(TopoDS::Face(resultFace.Current()), location);
+                    farResultDouble = resultMesh.IsNull() ? -1 : (resultMesh->IsDoublePrecision() ? 1 : 0);
+                }
+            }
+        } catch (const Standard_Failure& failure) {
+            farError = failure.GetMessageString() ? failure.GetMessageString() : "";
+            farError = std::string(failure.DynamicType()->Name()) + ": " + farError;
+        }
+        if (!farError.empty()) NSLog(@"MESHSAFE-FAR stage=%d %s", farStage, farError.c_str());
+    } catch (const Standard_Failure&) { done = 0; }
+    return @{@"overrunFaces": @(overrun), @"checkedNormals": @(checked), @"wrongNormals": @(wrong),
+             @"facesWithoutNormals": @(missing), @"wrongPoints": @(wrongPoints),
+             @"rowFacesMoved": @(rowFacesMoved), @"rowSharedMeshes": @(rowSharedMeshes),
+             @"zeroNormalDone": @(zeroDone), @"zeroNormalKept": @(zeroKept), @"floatFarDone": @(floatFarDone), @"farStage": @(farStage), @"farSourceDouble": @(farSourceDouble), @"farResultDouble": @(farResultDouble),
+             @"sourceKept": @(sourceKept), @"done": @(done)};
+}
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformTotals {
+    const core3d::MeshSafeTransform::Totals totals = core3d::MeshSafeTransform::ReadTotals();
+    return @{@"calls": @(totals.calls), @"privateCopies": @(totals.privateCopies), @"facesMoved": @(totals.facesMoved)};
+}
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for(const auto& row:core3d::detached_loft_cut_probe::Run())
         result[[NSString stringWithUTF8String:row.first.c_str()]]=@(row.second);
     return result;
+}
+- (NSDictionary<NSString *, id> *)debugBakeRulesForEntity:(NSString *)entity {
+    if (!NSThread.isMainThread || !GLController || !GLController.viewer || ![entity isKindOfClass:NSString.class]
+        || entity.length > 128) return @{};
+    try {
+        const Handle(OcctDocument) owner = GLController.viewer->getDocument();
+        if (owner.IsNull() || owner->Document().IsNull() || owner->Document()->HasOpenCommand()) return @{};
+        TDF_LabelSequence roots;
+        XCAFDoc_DocumentTool::ShapeTool(owner->Document()->Main())->GetFreeShapes(roots);
+        for (int i = 1; i <= roots.Length() && i <= 50000; ++i) {
+            if (owner->EntityIdentifierForLabel(roots.Value(i)) != (entity.UTF8String ?: "")) continue;
+            TDF_Label record;
+            const bool bevel = owner->BooleanResultRecordForBake(roots.Value(i), record);
+            core3d::g_bakeSavedCutRefusal.clear();
+            const bool tidy = owner->CanBakeBooleanResultForFaceEdit(roots.Value(i));
+            return @{@"bevel": @(bevel), @"tidy": @(tidy),
+                     @"tidyRefusal": [NSString stringWithUTF8String:core3d::g_bakeSavedCutRefusal.c_str()] ?: @""};
+        }
+    } catch (...) {}
+    return @{};
 }
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity {
     if(!NSThread.isMainThread||!GLController||!GLController.viewer||![entity isKindOfClass:NSString.class]||entity.length>128)return @{};
@@ -13369,6 +13742,14 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
     return [self core3d_documentUndoCount];
 }
 
+- (double)debugImportSolidTimeCapSeconds {
+    return core3d::Core3DViewer::importSolidTimeCapSeconds();
+}
+
+- (void)debugSetImportSolidTimeCapSeconds:(double)seconds {
+    core3d::Core3DViewer::setImportSolidTimeCapSeconds(seconds);
+}
+
 - (NSArray<NSDictionary<NSString *, NSNumber *> *> *_Nullable)
     debugReplayGesture:(NSInteger)mode axis:(NSInteger)axis
     values:(NSArray<NSNumber *> *)values {
@@ -13448,6 +13829,80 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
 - (BOOL)debugBeginSecondRawTouchAtDrawablePoint:(CGPoint)point {
     return [NSThread isMainThread] && GLController != nil
         && [GLController debugBeginSecondRawTouchAtDrawablePoint:point];
+}
+
+#ifdef DEBUG
+- (NSArray<NSString *> *_Nullable)debugSavedFileInventory:(NSData *)data {
+    // Main thread only: the safe-read rejection flag is shared (Fable review 81db7283).
+    if (![NSThread isMainThread] || data.length == 0) { return nil; }
+    try {
+        Handle(TDocStd_Application) reader = new TDocStd_Application();
+        Core3DDefineSafeBinXCAFFormat(reader);
+        Handle(TDocStd_Document) opened;
+        std::istringstream input(std::string(static_cast<const char *>(data.bytes), data.length),
+                                 std::ios::in | std::ios::binary);
+        Core3DBeginSafeBinaryRead();
+        const PCDM_ReaderStatus status = reader->Open(input, opened);
+        if (status != PCDM_RS_OK || Core3DSafeBinaryReadWasRejected() || opened.IsNull()) {
+            if (!opened.IsNull()) { reader->Close(opened); }
+            return nil;
+        }
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        const auto describe = [&](const TDF_Label& label) {
+            TCollection_AsciiString entry;
+            TDF_Tool::Entry(label, entry);
+            for (TDF_AttributeIterator attributes(label); attributes.More(); attributes.Next()) {
+                const Handle(TDF_Attribute) attribute = attributes.Value();
+                std::ostringstream value;
+                value.precision(17);
+                if (const Handle(XCAFDoc_Location) location = Handle(XCAFDoc_Location)::DownCast(attribute);
+                    !location.IsNull()) {
+                    const gp_Trsf transform = location->Get().Transformation();
+                    for (int row = 1; row <= 3; ++row) {
+                        for (int column = 1; column <= 4; ++column) { value << transform.Value(row, column) << ' '; }
+                    }
+                } else {
+                    attribute->Dump(value);
+                }
+                std::string text = value.str();
+                std::replace(text.begin(), text.end(), '\n', ' ');
+                // The kind carries the attribute's GUID, so two attributes of one type on one label stay
+                // apart; the ordinary edit counter (one more per edit) is named so a check can tell it.
+                char guid[Standard_GUID_SIZE_ALLOC];
+                attribute->ID().ToCString(guid);
+                const bool editCounter = attribute->ID() == Core3DOrdinaryEditCommandOwnerAttributeID();
+                [lines addObject:[NSString stringWithFormat:@"%s|%s@%s%s|%s", entry.ToCString(),
+                    attribute->DynamicType()->Name(), guid, editCounter ? " (edit counter)" : "", text.c_str()]];
+            }
+        };
+        describe(opened->GetData()->Root());
+        for (TDF_ChildIterator children(opened->GetData()->Root(), Standard_True); children.More(); children.Next()) {
+            describe(children.Value());
+        }
+        reader->Close(opened);
+        return lines;
+    } catch (...) {
+        return nil;
+    }
+}
+#endif
+
+- (void)debugSetNextReplayHandleCentreNudge:(double)fractionOfLimit {
+    if (![NSThread isMainThread] || GLController.viewer == nullptr) { return; }
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor != nullptr) { interactor->debugSetNextReplayCentreNudge(fractionOfLimit); }
+}
+
+- (NSDictionary<NSString *, NSNumber *> *_Nullable)debugTapHandleThroughTouchPath:(NSInteger)mode
+    axis:(NSInteger)axis {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) { return nil; }
+    [self setGizmoType:mode >= 2 ? PrimitiveGizmoTypeScale : PrimitiveGizmoTypeMoveRotate];
+    const auto interactor = GLController.viewer->getObjectInteractor();
+    if (interactor == nullptr) { return nil; }
+    Standard_Integer x = 0, y = 0;
+    if (!interactor->debugFindHandlePixel((Standard_Integer)mode, (Standard_Integer)axis, x, y)) { return nil; }
+    if (![GLController debugTapThroughTouchPathAtDrawablePoint:CGPointMake(x, y)]) { return nil; }
+    return @{@"x": @(x), @"y": @(y)};
 }
 
 - (NSNumber *_Nullable)debugDocumentMetersPerUnit {
@@ -14076,6 +14531,12 @@ static void Core3DRepickFacesAfterRedraw(const Handle(AIS_InteractiveContext)& c
         result[role] = record;
     }
     return result;
+}
+
+- (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) return;
+    const Handle(OcctDocument) document = GLController.viewer->getDocument();
+    if (!document.IsNull()) document->SetAdditionalCopyLabelLimitForTesting(limit);
 }
 
 - (void)debugSetMaximumVisualMaterialDefinitions:(NSUInteger)limit {
