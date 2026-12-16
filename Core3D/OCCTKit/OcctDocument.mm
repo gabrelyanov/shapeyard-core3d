@@ -4,6 +4,7 @@ extern "C" bool Core3DDebugSaveRefuse(const char* where, int line); // DEBUG sav
 #include "SavedCutSourceEdit.hxx"
 #include "PartBooleanOwner.hxx"
 #include "PartBooleanBuild.hxx"
+#include "MeshSafeTransform.hxx"
 #include "PartBooleanCorrespondence.hxx"
 #include "PartBooleanRebuild.hxx"
 #include "RetainedRecipeAdmission.hxx"
@@ -3158,6 +3159,7 @@ bool ValidateAttachmentRigDocument(
 #include <BRepLib.hxx>
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <chrono>
 #include <Standard_ErrorHandler.hxx>
@@ -12115,7 +12117,8 @@ void RetirePaintBinding(const TDF_Label& label) {
 
 bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
     const TDF_Label& label, OcctScalarAppearanceState& output,
-    TDF_LabelSequence* emptyFaces = nullptr) noexcept {
+    TDF_LabelSequence* emptyFaces = nullptr,
+    OcctDocument::ExtrusionPaint* extrusion = nullptr) noexcept {
     output = {};
     try {
         const auto document = wrapper.Document();
@@ -12125,17 +12128,35 @@ bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
             || !core3d::composite_recipe::Read(document, label, record)
             || !record.value || !OriginalsFeature(record.value->definition)) return false;
         // This owner has its own SYCR/3 record. Never route it through the
-        // legacy saved-cut/R2 carrier-child gate or accept styled subshapes.
+        // legacy saved-cut/R2 carrier-child gate.
         TDF_LabelSequence children;
         XCAFDoc_ShapeTool::GetSubShapes(label, children);
         if (children.Length() > core3d::profile::MaximumLabels) return false;
         // Only Edit originals can retire old, unstyled paint bindings in its
-        // own Apply command. Face edits and baking keep their strict gate.
+        // own Apply command. Extrusion has a separate, painted-only route.
         if (emptyFaces) emptyFaces->Clear();
         TopTools_IndexedMapOfShape faces;
         for (int index = 1; index <= children.Length(); ++index) {
             const auto& child = children.Value(index);
             if (child.IsEqual(record.label)) continue;
+            if (extrusion) {
+                // One local finish on the selected face of a two-input Cut.
+                // Never remove a second binding, a picture or custom metadata.
+                const auto* feature = OriginalsFeature(record.value->definition);
+                pb::OriginalsDefinition pair;
+                XCAFDoc_VisMaterialPBR pbr;
+                if (emptyFaces || extrusion->material.localPBR
+                    || record.value->definition.nodes.size() != 3
+                    || !feature || !pb::DecodeBooleanOriginals(feature->parameters, pair)
+                    || pair.operation != pb::Operation::Subtract
+                    || !IsPaintBinding(label, child, true)
+                    || !XCAFDoc_ShapeTool::GetShape(child).IsSame(extrusion->picked)
+                    || !wrapper.IsFaceOfCurrentShape(label, extrusion->picked)
+                    || !CaptureWholeObjectScalarAppearance(document, child, extrusion->material)
+                    || !extrusion->material.localPBR || !wrapper.TryPBRMaterialForLabel(child, pbr)
+                    || pbr.BaseColor.Alpha() != 1.0f) return false;
+                continue;
+            }
             if (!emptyFaces || record.value->definition.nodes.size() != 3
                 || !IsPaintBinding(label, child, false)) {
                 std::fprintf(stderr, "NCOM_A2_CAPTURE stage=foreign-subshape index=%d\n", index);
@@ -14245,9 +14266,6 @@ static bool EveryFaceLiesOnOneOf(const TopoDS_Shape& solid, const std::vector<To
 // the 64 KB limit (the 12-post slab).
 static void PartsWhoseLinesStay(const Handle(TDocStd_Document)& document, const TDF_Label& label,
                                 const TopoDS_Shape& stored, std::vector<TopoDS_Shape>& out) {
-#if DEBUG
-    if (std::getenv("SHAPEYARD_DEBUG_NO_PARTS_UNWRAP")) { out.push_back(stored); return; }
-#endif
     try {
         OCC_CATCH_SIGNALS
         core3d::composite_recipe::Record record;
@@ -14270,9 +14288,6 @@ Standard_Boolean OcctDocument::TidiedBooleanResultForShell(const TDF_Label& labe
     const std::vector<TopoDS_Face>& picked, TopoDS_Shape& tidied,
     std::vector<TopoDS_Face>& openings, std::vector<Standard_Size>& openingIndices) const noexcept {
     tidied.Nullify(); openings.clear(); openingIndices.clear();
-#if DEBUG
-    if (std::getenv("SHAPEYARD_DEBUG_JOINED_SIDE_OFF")) return Standard_False;
-#endif
     try {
         OCC_CATCH_SIGNALS
         if (![NSThread isMainThread] || myOcafDoc.IsNull() || label.IsNull()
@@ -14394,7 +14409,7 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
             const Standard_Real scale = placement.ScaleFactor();
             if (std::abs(scale - 1.0) > 1.0e-12) {
                 gp_Trsf sizeUp; sizeUp.SetScale(gp_Pnt(0, 0, 0), scale);
-                BRepBuilderAPI_Transform sized(result, sizeUp, Standard_True, Standard_True);
+                core3d::MeshSafeTransform sized(result, sizeUp);
                 if (!sized.IsDone() || sized.Shape().IsNull()) { refusal = "invalid-result"; return Standard_False; }
                 result = sized.Shape();
                 if ((result.ShapeType() != TopAbs_SOLID && result.ShapeType() != TopAbs_COMPOUND)
@@ -14449,7 +14464,9 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
                         PartsWhoseLinesStay(myOcafDoc, label, stored, kept);
                         gp_Trsf whole = sizeUp; whole.Multiply(toTarget);
                         for (const TopoDS_Shape& part : kept) {
-                            BRepBuilderAPI_Transform moved(part, whole, Standard_True, Standard_False);
+                            // copyMesh must stay Standard_False: OCCT 7.8.0
+                            // BRepTools_TrsfModification::NewTriangulation writes past the normals.
+                            core3d::MeshSafeTransform moved(part, whole, core3d::MeshSafeTransform::Mesh::Drop);
                             if (!moved.IsDone() || moved.Shape().IsNull()) return false;
                             sources.push_back(moved.Shape());
                         }
@@ -14462,9 +14479,6 @@ Standard_Boolean OcctDocument::ApplyBakedBooleanBatch(
                         sourcesBuilt = addInResultFrame(tools[tool].first, toolShapes[tool].first, toolToTarget);
                     }
                 } catch (...) { sourcesBuilt = false; }
-#if DEBUG
-                if (std::getenv("SHAPEYARD_DEBUG_BATCH_TIDY_OFF")) sourcesBuilt = false;
-#endif
                 const std::vector<TopoDS_Shape>* lines = &sources;
 #if DEBUG
                 // Diagnosis switch: the tidy as it was before the Split-line rule (every flat seam merged).
@@ -18961,6 +18975,18 @@ Standard_Boolean OcctDocument::HasNoSavedSweepForTopology(const TDF_Label& label
         && core3d::loft_persistence::Read(myOcafDoc,label,loft) && loft.label.IsNull();
 }
 
+namespace {
+// Row 112: a part with two or more saved holes carries a program of bores, not
+// the one-hole envelope; both are plain saved cuts whose stored shape is current.
+// A program that also holds rounds made in the hole editor (filletSteps) is not
+// a plain saved cut and stays refused, as it was before row 112 (b8f7e12d rule).
+bool IsBakeableSavedCutRecipe(const core3d::retained_boolean::Recipe& recipe) noexcept {
+    if (std::holds_alternative<core3d::retained_solid::Envelope>(recipe)) return true;
+    const auto* program = std::get_if<core3d::retained_boolean::Program>(&recipe);
+    return program && program->filletSteps.empty();
+}
+} // namespace
+
 Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
     const TDF_Label& label) const noexcept {
     try {
@@ -18980,8 +19006,11 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
             return Standard_False;
 
         // The existing capture validates the carrier, current shape, identities,
-        // units and immutable base. Only the legacy cut envelope is consumed;
-        // programs and companion treatments retain their own replay contracts.
+        // units and immutable base. A saved cut is baked whether it holds one
+        // hole (the legacy envelope) or several (a program of bores, made by a
+        // second saved hole): the stored shape is the current one either way,
+        // and the Apply command that removes the record restores it on Undo.
+        // Companion treatments still retain their own replay contracts.
         OcctObjectTransformState state;
         const bool captured = CaptureObjectTransformStateForLabel(label, state);
 #if DEBUG
@@ -18989,7 +19018,7 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
         core3d::g_bakeSavedCutRefusal =
             !captured ? "capture"
             : !(state.retained.value && !state.retained.label.IsNull()) ? "no-retained"
-            : !std::holds_alternative<core3d::retained_solid::Envelope>(state.retained.value->envelope) ? "not-envelope"
+            : !IsBakeableSavedCutRecipe(state.retained.value->envelope) ? "not-bakeable-recipe"
             : !state.profile.label.IsNull() ? "profile"
             : !state.enclosure.label.IsNull() ? "enclosure"
             : !(state.sweep.label.IsNull() && state.loft.label.IsNull()) ? "sweep-loft"
@@ -19001,8 +19030,7 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
 #endif
         return captured
             && state.retained.value && !state.retained.label.IsNull()
-            && std::holds_alternative<core3d::retained_solid::Envelope>(
-                state.retained.value->envelope)
+            && IsBakeableSavedCutRecipe(state.retained.value->envelope)
             && state.profile.label.IsNull() && state.enclosure.label.IsNull()
             && state.sweep.label.IsNull() && state.loft.label.IsNull()
             && !state.edgeTreatment && !state.edgeTreatmentR2
@@ -19122,8 +19150,85 @@ Standard_Boolean OcctDocument::CanUseBooleanResultAsPlainSolid(
     }
 }
 
+Standard_Boolean OcctDocument::CheckExtrusionPaint(const TDF_Label& label,
+    const TopoDS_Face& expected, const OcctScalarAppearanceState& paint,
+    bool split) const noexcept {
+    try {
+        // Split must cover the whole front. A push into a notch can leave
+        // a smaller front, but must still paint the entire surviving face.
+        if (myOcafDoc.IsNull() || !myOcafDoc->HasOpenCommand()
+            || expected.IsNull() || !paint.localPBR) return Standard_False;
+        TDF_LabelSequence children;
+        XCAFDoc_ShapeTool::GetSubShapes(label, children);
+        if (split ? children.Length() < 2 : children.Length() != 1) return Standard_False;
+        const BRepAdaptor_Surface source(expected);
+        if (source.GetType() != GeomAbs_Plane) return Standard_False;
+        const gp_Pln plane = source.Plane();
+        GProp_GProps before, after;
+        BRepGProp::SurfaceProperties(expected, before);
+        TopTools_IndexedMapOfShape seen;
+        for (int i = 1; i <= children.Length(); ++i) {
+            const auto& child = children.Value(i);
+            const auto shape = XCAFDoc_ShapeTool::GetShape(child);
+            OcctScalarAppearanceState written;
+            if (!IsFaceOfCurrentShape(label, shape) || seen.Contains(shape)
+                || !CaptureWholeObjectScalarAppearance(myOcafDoc, child, written)
+                || !paint.IsEqual(written)) return Standard_False;
+            seen.Add(shape);
+            const auto& face = TopoDS::Face(shape);
+            const BRepAdaptor_Surface surface(face);
+            gp_Pnt inside;
+            if (surface.GetType() != GeomAbs_Plane
+                || !plane.Axis().Direction().IsParallel(surface.Plane().Axis().Direction(), Precision::Angular())
+                || !InteriorPointOfFace(face, inside)
+                || !PointOnFace(inside, expected, Precision::Confusion())) return Standard_False;
+            GProp_GProps piece;
+            BRepGProp::SurfaceProperties(face, piece);
+            if (!(piece.Mass() > 0)) return Standard_False;
+            if (!split && piece.Mass() < before.Mass() * (1.0 - 1.e-7)) {
+                // One matching interior point is insufficient if the push
+                // also merged an unpainted neighbour. Require a filled
+                // rectangular source and contain the entire new UV box in
+                // that rectangle. Both surfaces are planes.
+                int edges = 0;
+                for (TopExp_Explorer it(expected, TopAbs_EDGE); it.More(); it.Next()) {
+                    if (++edges > 4 || BRepAdaptor_Curve(TopoDS::Edge(it.Current())).GetType() != GeomAbs_Line)
+                        return Standard_False;
+                }
+                if (edges != 4) return Standard_False;
+                Standard_Real u0, u1, v0, v1;
+                BRepTools::UVBounds(expected, u0, u1, v0, v1);
+                const double rectangle = (u1 - u0) * (v1 - v0);
+                if (!(std::abs(rectangle - before.Mass()) <= 1.e-7 * before.Mass()))
+                    return Standard_False;
+                BRepTools::UVBounds(face, u0, u1, v0, v1);
+                for (double u : {u0, u1})
+                    for (double v : {v0, v1})
+                        if (!PointOnFace(surface.Value(u, v), expected, Precision::Confusion()))
+                            return Standard_False;
+
+                // A second face on the destination plane makes it unclear
+                // whether another surviving piece was left without paint.
+                const auto result = XCAFDoc_ShapeTool::GetShape(label);
+                for (TopExp_Explorer it(result, TopAbs_FACE); it.More(); it.Next()) {
+                    if (it.Current().IsSame(face)) continue;
+                    const BRepAdaptor_Surface other(TopoDS::Face(it.Current()));
+                    if (other.GetType() == GeomAbs_Plane
+                        && plane.Axis().Direction().IsParallel(other.Plane().Axis().Direction(), Precision::Angular())
+                        && plane.Distance(other.Plane().Location()) <= Precision::Confusion())
+                        return Standard_False;
+                }
+                return Standard_True;
+            }
+            after.Add(piece);
+        }
+        return before.Mass() > 0 && std::abs(after.Mass() - before.Mass()) <= 1.e-7 * before.Mass()
+            && after.CentreOfMass().Distance(before.CentreOfMass()) <= Precision::Confusion();
+    } catch (...) { return Standard_False; }
+}
+
 Standard_Boolean OcctDocument::PrepareBooleanResultForFaceEdit(
-    const TDF_Label& label) noexcept {
+    const TDF_Label& label, ExtrusionPaint* extrusion) noexcept {
     try {
         OCC_CATCH_SIGNALS
         if (![NSThread isMainThread] || myOcafDoc.IsNull()
@@ -19153,7 +19258,7 @@ Standard_Boolean OcctDocument::PrepareBooleanResultForFaceEdit(
             || !OriginalsFeature(record.value->definition)
             || record.label.IsNull()
             || record.label.IsAttribute(core3d::retained_edge_treatment::AttributeID())
-            || !PairCaptureOriginalsAppearance(*this, label, appearance))
+            || !PairCaptureOriginalsAppearance(*this, label, appearance, nullptr, extrusion))
             return Standard_False;
 
         // The caller has already checked its original shape and owns this
@@ -19544,6 +19649,11 @@ Standard_Boolean OcctDocument::CanDuplicateGeometryDefinitions(
                     kMaximumGeometryDocumentLabels)) {
                 return Standard_False;
             }
+#ifdef DEBUG
+            // Exercise the remaining label budget without adding 100,000 labels.
+            if (projectedLabels - current.labels > myAdditionalCopyLabelLimit)
+                return Standard_False;
+#endif
         }
         return Standard_True;
     } catch (...) {
@@ -24794,17 +24904,31 @@ bool CutPlacementStableRootEqual(const PBRRootEntry& before,const PBRRootEntry& 
 bool OcctDocument::SealSavedCutPlacementState(const std::shared_ptr<const OcctSavedCutSceneState>& previous,
     const gp_Trsf& expected,std::shared_ptr<const OcctSavedCutSceneState>& candidate)const noexcept {
     candidate.reset();if(!previous||!previous->scene)return false;
+    // DEBUG only: names the first comparison that refuses the seal (PASS 13 Dec 20:12 item 4).
+    const auto refuse=[](const char* what){
+#ifdef DEBUG
+        NSLog(@"SEAL-CUT-PLACEMENT refused: %s (expected before == found after)",what);
+#endif
+        (void)what;return false;
+    };
     try {
-        const auto& before=*previous->scene;const auto selected=before.roots.find(before.target);if(selected==before.roots.end())return false;
-        const auto after=CaptureSavedCutSceneState(selected->second.object.object.object.label);if(!after||!after->scene)return false;const auto& now=*after->scene;
-        if(before.data!=now.data||before.target!=now.target||std::memcmp(&before.metersPerUnit,&now.metersPerUnit,8)
-            ||before.materials!=now.materials||before.links!=now.links||before.objectMaterialAttributes!=now.objectMaterialAttributes
-            ||!before.groups.IsEqual(now.groups)||!before.receipts.matches(now.receipts)||before.roots.size()!=now.roots.size()
-            ||previous->layers!=after->layers||previous->layerGraph!=after->layerGraph)return false;
+        const auto& before=*previous->scene;const auto selected=before.roots.find(before.target);if(selected==before.roots.end())return refuse("target root");
+        const auto after=CaptureSavedCutSceneState(selected->second.object.object.object.label);if(!after||!after->scene)return refuse("capture after");const auto& now=*after->scene;
+        if(before.data!=now.data)return refuse("data");
+        if(before.target!=now.target)return refuse("target");
+        if(std::memcmp(&before.metersPerUnit,&now.metersPerUnit,8))return refuse("metersPerUnit");
+        if(before.materials!=now.materials)return refuse("materials");
+        if(before.links!=now.links)return refuse("links");
+        if(before.objectMaterialAttributes!=now.objectMaterialAttributes)return refuse("objectMaterialAttributes");
+        if(!before.groups.IsEqual(now.groups))return refuse("groups");
+        if(!before.receipts.matches(now.receipts))return refuse("receipts");
+        if(before.roots.size()!=now.roots.size())return refuse("root count");
+        if(previous->layers!=after->layers)return refuse("layers");
+        if(previous->layerGraph!=after->layerGraph)return refuse("layerGraph");
         for(const auto& [key,old]:before.roots) {
             auto at=now.roots.find(key);auto extra=after->roots.find(key);auto prior=previous->roots.find(key);
-            if(at==now.roots.end()||extra==after->roots.end()||prior==previous->roots.end())return false;
-            if(key!=before.target){if(!old.equals(at->second)||!prior->second.equals(extra->second))return false;continue;}
+            if(at==now.roots.end()||extra==after->roots.end()||prior==previous->roots.end())return refuse("root missing");
+            if(key!=before.target){if(!old.equals(at->second)||!prior->second.equals(extra->second))return refuse("other root");continue;}
             const auto& source=old.object.object.object;const auto& actual=at->second.object.object.object;
             double beforeRadius=0,afterRadius=0;
             if(!source.retained.value||!actual.retained.value
@@ -24819,10 +24943,10 @@ bool OcctDocument::SealSavedCutPlacementState(const std::shared_ptr<const OcctSa
                 if(!core3d::retained_boolean::OccurrenceRadiiMM(source.retained.value->envelope,source.transform)
                     ||!core3d::retained_boolean::OccurrenceRadiiMM(actual.retained.value->envelope,actual.transform))return false;
             }
-            if(!CutPlacementStableRootEqual(old,at->second,expected)
-                ||!CutPlacementRawEqual(prior->second.stableRaw,extra->second.stableRaw,source,actual))return false;
+            if(!CutPlacementStableRootEqual(old,at->second,expected))return refuse("target placement");
+            if(!CutPlacementRawEqual(prior->second.stableRaw,extra->second.stableRaw,source,actual))return refuse("target raw");
             auto stable=prior->second;stable.stableRaw=extra->second.stableRaw;
-            if(!stable.equals(extra->second))return false; // exact base/envelope and complete frame archive
+            if(!stable.equals(extra->second))return refuse("target frame archive"); // exact base/envelope and complete frame archive
         }
         candidate=after;return true;
     }catch(...){return false;}

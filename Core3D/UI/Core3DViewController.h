@@ -1989,6 +1989,8 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 - (void)debugSetForceSelectionOutlineFallback:(BOOL)force;
 //! The colour (r, g, b, 0...1) the engine highlight draws the first selected part in.
 - (NSArray<NSNumber *> *_Nullable)debugSelectedPartHighlightRGB;
+//! Section 10 item 6: how the picked edges are drawn now (see GLViewController); empty before set-up.
+- (NSDictionary<NSString *, NSNumber *> *)debugPickedEdgeDrawState;
 //! Where the real hit test finds each Scale handle (X, Y, Z cube, uniform sphere) as
 //! fractions of the viewport [x0,y0,...,x3,y3], -1 when not found; nil without a gizmo.
 - (NSArray<NSNumber *> *_Nullable)debugScaleHandleViewportFractions;
@@ -2269,6 +2271,14 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 //! and framed ("busy-open-command n=1 used=0"); empty after a framing.
 - (NSString *)debugLastFrameRefusalReason NS_SWIFT_NAME(debugLastFrameRefusalReason());
 + (NSDictionary<NSString *, NSNumber *> *)debugLoftCutProofProbe NS_SWIFT_NAME(debugLoftCutProofProbe());
+//! Mesh copy row (CTO 13 Dec 21:39): a meshed sphere and ring with normals (more triangles than points) turned
+//! and scaled by core3d::MeshSafeTransform; counts faces that OCCT alone would overrun, normals checked and wrong.
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformProbe NS_SWIFT_NAME(debugMeshSafeTransformProbe());
+/// Running totals of the safe mesh copy (calls, privateCopies = the new path, facesMoved), for checks.
++ (NSDictionary<NSString *, NSNumber *> *)debugMeshSafeTransformTotals NS_SWIFT_NAME(debugMeshSafeTransformTotals());
+//! Fable review 65a98a00 item 6: for a part, whether Bevel may bake it (BooleanResultRecordForBake) and whether the Join
+//! tidy / face edits may (CanBakeBooleanResultForFaceEdit), with the tidy's DEBUG refusal reason ("bnodes4", ...).
+- (NSDictionary<NSString *, id> *)debugBakeRulesForEntity:(NSString *)entity NS_SWIFT_NAME(debugBakeRules(entity:));
 - (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanWedgeGeometry:(NSString *)entity
     NS_SWIFT_NAME(debugSavedBooleanWedgeGeometry(_:));
 + (NSDictionary<NSString *, NSNumber *> *)debugSavedBooleanFilletProbe:(NSInteger)scenario NS_SWIFT_NAME(debugSavedBooleanFilletProbe(_:));
@@ -2666,6 +2676,8 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 //! Lower the immutable visual-material definition cap for batch replacement
 //! tests. Values above 2048 reset to the production cap.
 - (void)debugSetMaximumVisualMaterialDefinitions:(NSUInteger)limit;
+//! Tighten the additional XCAF label allowance for copies in the current document.
+- (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit;
 //! Remove cached face triangulations without remeshing. Texture assignment
 //! must fail closed while texture removal remains available.
 - (BOOL)debugClearSelectedCachedTriangulationsForTextureTest;

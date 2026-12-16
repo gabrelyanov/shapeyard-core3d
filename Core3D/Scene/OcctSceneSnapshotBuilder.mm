@@ -10,6 +10,7 @@
 
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <simd/simd.h>
 
 #include "OcctSceneSnapshotBuilder.hpp"
 #include "../UI/Core3DView.hpp"
@@ -4063,6 +4064,101 @@ void ClassifyBoundaryEdges(const DefinitionData& definition, MeshSnapshot& mesh)
     }
 }
 
+// A cone has no single normal at its collapsed edge. A sphere also has a
+// collapsed edge, but its pole is smooth. For a resized cone check that the
+// straight generators of its spline all end at the same point.
+std::optional<Double3> ConeTipPosition(const TopoDS_Face& face)
+{
+    try {
+        TopoDS_Vertex tip;
+        for (TopExp_Explorer it(face, TopAbs_EDGE); it.More(); it.Next()) {
+            const auto& edge = TopoDS::Edge(it.Current());
+            if (!BRep_Tool::Degenerated(edge)) continue;
+            if (!tip.IsNull()) return std::nullopt;
+            tip = TopExp::FirstVertex(edge);
+        }
+        if (tip.IsNull()) return std::nullopt;
+        const gp_Pnt p = BRep_Tool::Pnt(tip);
+        const Double3 apex{p.X(), p.Y(), p.Z()};
+        const BRepAdaptor_Surface side(face);
+        if (side.GetType() == GeomAbs_Cone) return apex;
+        if (side.GetType() != GeomAbs_BSplineSurface) return std::nullopt;
+        const auto spline = side.Surface().BSpline();
+        if (spline.IsNull()) return std::nullopt;
+        for (bool alongU : {false, true}) {
+            if ((alongU ? spline->UDegree() : spline->VDegree()) != 1
+                || (alongU ? spline->NbUPoles() : spline->NbVPoles()) != 2
+                || (alongU ? spline->IsUPeriodic() : spline->IsVPeriodic())) continue;
+            const int count = alongU ? spline->NbVPoles() : spline->NbUPoles();
+            for (int end : {1, 2}) {
+                bool collapsed = true;
+                for (int i = 1; i <= count; ++i) {
+                    const auto& pole = spline->Pole(alongU ? end : i, alongU ? i : end);
+                    if (!pole.Transformed(side.Trsf()).IsEqual(p, Precision::Confusion())) {
+                        collapsed = false;
+                        break;
+                    }
+                }
+                if (collapsed) return apex;
+            }
+        }
+    } catch (const Standard_Failure&) {
+        // Optional shading repair. Keep the original normals on this face.
+    }
+    return std::nullopt;
+}
+
+// Join can put the cone next to any number of unrelated faces. Extraction
+// appends separate nodes for each face, so only visit the side's index range.
+void SeparateConeTipNormals(const DefinitionData& definition,
+                            const std::vector<MeshPrimitive>& primitives,
+                            std::vector<SourceVertex>& vertices,
+                            std::vector<std::uint32_t>& indices,
+                            const Double3& origin)
+{
+    using namespace decal_math;
+    // Thin triangles can change direction when the edge differences and
+    // cross product are rounded. Match the published mesh's float arithmetic.
+    const auto point = [&](std::uint32_t index) -> simd_float3 {
+        const auto d = Subtract(vertices[index].position, origin);
+        return {float(d.x), float(d.y), float(d.z)};
+    };
+    std::vector<bool> used;
+    for (const auto& primitive : primitives) {
+        // Planes, cylinders and tori were already identified during extraction.
+        // Skip them without a second traversal of their edges.
+        if (primitive.analyticSourceFace.surfaceType != provenance::kSurfaceTypeOther) continue;
+        const auto& face = TopoDS::Face(definition.faces(primitive.faceIndex + 1));
+        const auto apex = ConeTipPosition(face);
+        if (!apex) continue;
+        if (used.empty()) used.resize(vertices.size(), false);
+        const std::size_t end = primitive.firstIndex + primitive.indexCount;
+        for (std::size_t i = primitive.firstIndex; i < end; i += 3) {
+            const auto a = point(indices[i]);
+            const auto cross = simd_cross(point(indices[i+1]) - a, point(indices[i+2]) - a);
+            Double3 outward{cross.x, cross.y, cross.z};
+            if (!Normalize(outward)) continue;
+            for (std::size_t j = i; j < i + 3; ++j) {
+                auto& index = indices[j];
+                const Double3 delta = Subtract(vertices[index].position, *apex);
+                const bool apexCorner = Dot(delta, delta) <= Precision::SquareConfusion();
+                // On a slim cone even a triangle below the tip can disagree with
+                // a smooth normal. Keep every outward-facing smooth corner.
+                if (!apexCorner && Dot(vertices[index].normal, outward) > 0) continue;
+                if (!apexCorner || used[index]) {
+                    if (vertices.size() >= kMaxVerticesPerMesh) return;
+                    const SourceVertex copy = vertices[index];
+                    index = static_cast<std::uint32_t>(vertices.size());
+                    vertices.push_back(copy);
+                } else {
+                    used[index] = true;
+                }
+                vertices[index].normal = outward;
+            }
+        }
+    }
+}
+
 bool ExtractDefinitionGeometry(const TDF_Label& theDefinitionLabel,
                                const std::string& theDefinitionIdentifier,
 #ifdef DEBUG
@@ -4319,6 +4415,10 @@ bool ExtractDefinitionGeometry(const TDF_Label& theDefinitionLabel,
         return false;
     }
 
+    const Double3 aSourceOrigin = Center(aSourceBounds);
+    if (hasSemanticBRepTopology)
+        SeparateConeTipNormals(theDefinition, aPrimitives, aSourceVertices, aSourceIndices, aSourceOrigin);
+
     std::size_t aVertexBytes = 0;
     std::size_t anIndexBytes = 0;
     std::size_t aPrimitiveBytes = 0;
@@ -4343,7 +4443,7 @@ bool ExtractDefinitionGeometry(const TDF_Label& theDefinitionLabel,
         return false;
     }
 
-    theDefinition.sourceOrigin = Center(aSourceBounds);
+    theDefinition.sourceOrigin = aSourceOrigin;
     MeshSnapshot aMesh;
     aMesh.definitionIdentifier = theDefinitionIdentifier;
     if (hasSemanticBRepTopology) {

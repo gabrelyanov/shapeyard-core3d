@@ -337,6 +337,43 @@ bool TryInspectorRepresentation(
 constexpr std::uint64_t kSavedHoleBakeCapabilities=1ull<<5;
 // The capability a part with a current Sweep record does not get (NonuniformScale, Dimensions; SWEEP-DIM B).
 constexpr std::uint64_t kSweepWithheldCapabilities=1ull<<5;
+// FABLE-REVIEW-75cf7974 follow-up 1 (CTO 14 Dec 08:15): the saved holes a size change cuts again, in order, on the
+// resized hole-less base: the one hole, or every step of a list of holes when each is a plain round through hole
+// (the Hole tool's). False = a record this resize cannot rebuild (a ring, a wedge, anything else): By numbers does
+// not offer the size field for it and the commit refuses, so the field is never offered and then refused.
+// FABLE-REVIEW-f9e9ada4 follow-up 2: a size change keeps each hole where it was, so a smaller part can put a hole
+// across its side wall, where the cut opens the side (a notch, not a round hole). A hole is kept only when its circle
+// lies wholly inside the resized part's box on the two axes across the hole; otherwise the size change is refused.
+// The box is the part's bounding box, so this catches the box-like parts the Hole tool drills; a curved wall inside
+// the box is not judged here.
+// True when the hole's circle keeps wall on both sides of `axis` (one cross axis of the hole) inside `box`.
+bool SavedHoleInsideAlong(const Bnd_Box& box,const core3d::analytic_boolean::Operand& hole,int axis) noexcept {
+    if(box.IsVoid()||!(hole.radius>0)||axis<0||axis>2||axis==int(hole.axis))return false;
+    double low[3],high[3];box.Get(low[0],low[1],low[2],high[0],high[1],high[2]);
+    return hole.point[axis]-hole.radius>low[axis]&&hole.point[axis]+hole.radius<high[axis];
+}
+bool SavedHoleRecipesForResize(const core3d::retained_solid::Record& record,
+    std::vector<core3d::analytic_boolean::Recipe>& recipes) noexcept {
+    recipes.clear();
+    try {
+        if(!record.value||record.value->base.IsNull())return false;
+        if(const auto* hole=std::get_if<core3d::retained_solid::Envelope>(&record.value->envelope)){
+            recipes.push_back(core3d::cylindrical_cut::Recipe(*hole));return true;
+        }
+        const auto* program=std::get_if<core3d::retained_boolean::Program>(&record.value->envelope);
+        // FABLE-REVIEW-f9e9ada4: a list of holes can also carry rounds made in the holes' editor (filletSteps); a
+        // rebuild from the base and the holes alone would lose them, so such a part keeps its size (not offered).
+        if(!program||program->steps.empty()||!program->filletSteps.empty())return false;
+        for(const auto& step:program->steps){
+            core3d::analytic_boolean::Recipe recipe;
+            recipe.metersPerUnit=program->source.metersPerUnit;recipe.operation=step.operation;recipe.tool=step.operand;
+            if(step.operand.kind!=core3d::analytic_boolean::OperandKind::Cylinder
+                ||!core3d::analytic_boolean::Inspect(recipe)){recipes.clear();return false;}
+            recipes.push_back(recipe);
+        }
+        return true;
+    }catch(...){recipes.clear();return false;}
+}
 bool TryInspectorOwnedRepresentation(const Handle(OcctDocument)& owner,const TDF_Label& label,
     TransformInspectorGeometryRepresentation& representation,std::uint64_t& capabilities) noexcept {
     try {
@@ -349,7 +386,9 @@ bool TryInspectorOwnedRepresentation(const Handle(OcctDocument)& owner,const TDF
             // HOLE-BOX-DIM (round 1): Dimensions on a part with a standalone saved Hole bakes the
             // hole into the part inside its own command (as Push-pull, Bevel and Shell do; Undo
             // restores the resizable hole), so By numbers keeps the one-axis resize for it.
-            if(owner->CanBakeSavedCutForFaceEdit(label))unsupported&=~kSavedHoleBakeCapabilities;
+            std::vector<core3d::analytic_boolean::Recipe> holes;
+            if(owner->CanBakeSavedCutForFaceEdit(label)&&SavedHoleRecipesForResize(retained,holes))
+                unsupported&=~kSavedHoleBakeCapabilities;
             capabilities&=~unsupported;
         }
         // SWEEP-DIM option B (CTO 19 Nov 09:23): a part with a current Sweep record keeps its guide and
@@ -2907,8 +2946,9 @@ TransformInspectorMeasurementController::commitPosition(
             // stays round, the same diameter in the same place measured from the centre. The
             // hole-less base kept in the Hole's record is resized about the same centre and the
             // same hole is cut again; stretching the drilled solid would make the hole an oval.
-            const auto* hole = std::get_if<core3d::retained_solid::Envelope>(&retainedPlacement.value->envelope);
-            if (!hole || retainedPlacement.value->base.IsNull() || !dimensionTransform) {
+            // Follow-up 1 of FABLE-REVIEW-75cf7974: a list of holes is cut again hole by hole, as the one hole is.
+            std::vector<core3d::analytic_boolean::Recipe> holes;
+            if (!SavedHoleRecipesForResize(retainedPlacement, holes) || !dimensionTransform) {
                 anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
                 return anOutcome;
             }
@@ -2919,16 +2959,39 @@ TransformInspectorMeasurementController::commitPosition(
             }
             BRepBuilderAPI_GTransform resizedBase(baseCopy.Shape(), *dimensionTransform, Standard_True);
             std::atomic_bool stop{false};
-            core3d::analytic_boolean::Result cut;
-            if (!resizedBase.IsDone() || resizedBase.Shape().IsNull()
-                || core3d::analytic_boolean::Build(resizedBase.Shape(), core3d::cylindrical_cut::Recipe(*hole),
-                       stop, cut) != core3d::analytic_boolean::Status::Built
-                || cut.solid.IsNull()) {
-                // The hole no longer fits the new size: nothing changes.
+            if (!resizedBase.IsDone() || resizedBase.Shape().IsNull()) {
                 anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
                 return anOutcome;
             }
-            candidateShape = cut.solid;
+            TopoDS_Shape drilled = resizedBase.Shape();
+            Bnd_Box resizedBox, savedBox;
+            BRepBndLib::AddOptimal(drilled, resizedBox, Standard_False, Standard_False);
+            BRepBndLib::AddOptimal(retainedPlacement.value->base, savedBox, Standard_False, Standard_False);
+            for (const auto& hole : holes) {
+                // Follow-up 1 of FABLE-REVIEW-07eacac7: the Hole tool can make a hole across a side wall (a notch
+                // on purpose). Only a hole that lay wholly inside the part before is held to the new size; a notch
+                // keeps resizing as before, judged by the builder alone.
+                // Follow-up 1 of FABLE-REVIEW-227e1d41: each cross axis on its own, so a notch across X is
+                // still held on Y.
+                bool opensWall=false;
+                for (int axis = 0; axis < 3; ++axis)
+                    if (axis != int(hole.tool.axis) && SavedHoleInsideAlong(savedBox, hole.tool, axis)
+                        && !SavedHoleInsideAlong(resizedBox, hole.tool, axis)) opensWall=true;
+                if (opensWall) {
+                    // A hole would cross the side wall at the new size: nothing changes.
+                    anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
+                    return anOutcome;
+                }
+                core3d::analytic_boolean::Result cut;
+                if (core3d::analytic_boolean::Build(drilled, hole, stop, cut) != core3d::analytic_boolean::Status::Built
+                    || cut.solid.IsNull()) {
+                    // A hole no longer fits the new size: nothing changes.
+                    anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
+                    return anOutcome;
+                }
+                drilled = cut.solid;
+            }
+            candidateShape = drilled;
         } else if (sizes) {
             const int kind = exactBaseline.inspectorPrimitive.IsCurrent(aStoredShape)
                 ? 2 : InspectorAnalyticPrimitiveKind(aStoredShape);
