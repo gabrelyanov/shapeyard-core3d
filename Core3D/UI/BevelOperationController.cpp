@@ -57,6 +57,7 @@
 #include <BRepTools.hxx>
 #include <ShapeUpgrade_UnifySameDomain.hxx>
 #include <ShapeUpgrade_ShapeDivideClosed.hxx>
+#include <ShapeUpgrade_ClosedFaceDivide.hxx>
 #include <ShapeBuild_ReShape.hxx>
 #include <BRepClass3d_SolidClassifier.hxx>
 #include <BRepTopAdaptor_FClass2d.hxx>
@@ -1391,7 +1392,8 @@ void DebugPrintBoundsGrowth(const char* theTag, const TopoDS_Shape& theSource,
 // length). That is the A1 lid and the reach builds whose flat side ends exactly on the seam; a round there makes
 // the kernel cover the corner with patches (lid 0.15-0.199) or refuses (box cut / Join on the seam). Returns the
 // number of such faces.
-Standard_Integer FacesWithAnEdgeOnTheSeam(const TopoDS_Shape& theShape) noexcept
+Standard_Integer FacesWithAnEdgeOnTheSeam(const TopoDS_Shape& theShape,
+    TopTools_IndexedMapOfShape* theFaces = nullptr) noexcept
 {
     Standard_Integer aCount = 0;
     try {
@@ -1443,6 +1445,9 @@ Standard_Integer FacesWithAnEdgeOnTheSeam(const TopoDS_Shape& theShape) noexcept
                 }
                 if (anOnSeam) {
                     ++aCount;
+                    if (theFaces != nullptr) {
+                        theFaces->Add(aFace);
+                    }
                     break;
                 }
             }
@@ -1452,7 +1457,25 @@ Standard_Integer FacesWithAnEdgeOnTheSeam(const TopoDS_Shape& theShape) noexcept
     return aCount;
 }
 
-// Choice A, the repair: split every closed face of
+// Follow-up 4a: ShapeDivideClosed's own face tool, but it cuts only a face lying on one of `surfaces`.
+class SplitOnlyTriggeredFaces : public ShapeUpgrade_ClosedFaceDivide
+{
+public:
+    std::vector<std::pair<Handle(Geom_Surface), TopLoc_Location>> surfaces;
+    Standard_Boolean SplitSurface(const Standard_Real theArea = 0.) Standard_OVERRIDE
+    {
+        TopLoc_Location aLoc;
+        const Handle(Geom_Surface) aSurface = BRep_Tool::Surface(myFace, aLoc);
+        for (const auto& [aTarget, aTargetLoc] : surfaces) {
+            if (aSurface == aTarget && aLoc.IsEqual(aTargetLoc)) {
+                return ShapeUpgrade_ClosedFaceDivide::SplitSurface(theArea);
+            }
+        }
+        return Standard_False;
+    }
+};
+
+// Choice A, the repair: split each closed face the trigger found (follow-up 4a: only those) of
 // the worker's private copy in two, so no seam meets the flat side, and give back the copy with the picked edges
 // mapped onto it. No merge afterwards (OCCT 7.8 can loop merging two patches of one round face; see
 // PeriodicFaceEdgeGuard.hxx), so the rounded part keeps one more face per split face.
@@ -1464,12 +1487,48 @@ Standard_Boolean SplitClosedFacesForRound(const TopoDS_Shape& theShape,
         OCC_CATCH_SIGNALS
         ShapeUpgrade_ShapeDivideClosed aDivide(theShape);
         aDivide.SetNbSplitPoints(1);
+        // FABLE-REVIEW follow-up 4a (CTO 08:00 16 Dec): ShapeDivideClosed cut EVERY closed face of the part (a
+        // hole's wall far from the round came out as two faces). Only the faces the trigger found are cut now; a
+        // face is told by its surface and placement (the divide rebuilds a face whose edges an earlier cut split).
+        TopTools_IndexedMapOfShape aTriggered;
+        FacesWithAnEdgeOnTheSeam(theShape, &aTriggered);
+        Standard_Boolean aSplitAll = Standard_False;
+#ifdef DEBUG
+        aSplitAll = std::getenv("SHAPEYARD_DEBUG_BEVEL_SEAM_SPLIT_ALL") != nullptr;
+#endif
+        if (!aSplitAll) {
+            Handle(SplitOnlyTriggeredFaces) aTool = new SplitOnlyTriggeredFaces();
+            aTool->SetNbSplitPoints(1);
+            for (Standard_Integer i = 1; i <= aTriggered.Extent(); ++i) {
+                TopLoc_Location aLoc;
+                aTool->surfaces.emplace_back(BRep_Tool::Surface(TopoDS::Face(aTriggered(i)), aLoc), aLoc);
+            }
+            aDivide.SetSplitFaceTool(aTool);
+        }
         if (!aDivide.Perform()) {
             return Standard_False;
         }
         theSplit = aDivide.Result();
         const Handle(ShapeBuild_ReShape) aContext = aDivide.GetContext();
         theSplitEdges.clear();
+#ifdef DEBUG
+        // Follow-up 4a reading (CTO 08:00 16 Dec): which faces of the part the split cut, and into how many.
+        {
+            TopTools_IndexedMapOfShape aWholeFaces;
+            TopExp::MapShapes(theShape, TopAbs_FACE, aWholeFaces);
+            for (Standard_Integer i = 1; i <= aWholeFaces.Extent(); ++i) {
+                const TopoDS_Shape anImage = aContext.IsNull() ? aWholeFaces(i) : aContext->Value(aWholeFaces(i));
+                Standard_Integer aPieces = 0;
+                for (TopExp_Explorer f(anImage, TopAbs_FACE); f.More(); f.Next()) ++aPieces;
+                const BRepAdaptor_Surface aSurface(TopoDS::Face(aWholeFaces(i)), Standard_False);
+                Bnd_Box aBox; BRepBndLib::Add(aWholeFaces(i), aBox);
+                Standard_Real x0, y0, z0, x1, y1, z1; aBox.Get(x0, y0, z0, x1, y1, z1);
+                std::fprintf(stderr, "BEVELSEAM face %d type=%d uclosed=%d vclosed=%d pieces=%d box [%.3f %.3f %.3f]"
+                    "..[%.3f %.3f %.3f]\n", i, static_cast<int>(aSurface.GetType()), aSurface.IsUClosed() ? 1 : 0,
+                    aSurface.IsVClosed() ? 1 : 0, aPieces, x0, y0, z0, x1, y1, z1);
+            }
+        }
+#endif
         // FABLE-REVIEW-4f8fd3fa (CTO 20:05 15 Dec): the context gives back the OLD edge when it holds no record
         // for it, and a round then skips an edge that is not in the part without an error (the exact lid's
         // upright edge at X 17.5, Y 17.8536 stayed sharp). So every image is looked up in the split part's own
