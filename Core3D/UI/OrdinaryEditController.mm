@@ -567,7 +567,7 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
             if (request.operation != OrdinaryTransformOperation::Translate
                 && request.operation != OrdinaryTransformOperation::Rotate
                 && request.operation != OrdinaryTransformOperation::Place
-                && request.operation != OrdinaryTransformOperation::Scale
+                && !IsResizeOperation(request.operation)
                 && request.operation != OrdinaryTransformOperation::MeshUVAtlas
                 && request.operation != OrdinaryTransformOperation::MeshVertexMove
                 && request.operation != OrdinaryTransformOperation::MeshRegionExtrude
@@ -747,11 +747,19 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
                     || !OrdinaryPlacementIsRigid(record.previous, request)) {
                     CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
                 }
+            } else if (request.operation == OrdinaryTransformOperation::NumericPlacement) {
+                // By numbers 2b: new sizes plus a turn and/or move of one part. The placement half keeps
+                // Place's rules (same scale factor, no mirror, alone, never collective or permitted, no
+                // pivot record); the size half is checked where Scale's is (IsResizeOperation).
+                if (permit || changes.size() != 1 || request.collectiveWorldDelta || request.rotationAroundPivot
+                    || !OrdinaryPlacementKeepsScaleAndHand(record.previous, request)) {
+                    CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
+                }
             }
             const bool geometryChanges = !record.previous.shape.IsEqual(request.shape);
             if (request.inspectorPrimitiveKind != 0
                 && (request.inspectorPrimitiveKind != 2 || !geometryChanges
-                    || request.operation != OrdinaryTransformOperation::Scale))
+                    || !IsResizeOperation(request.operation)))
                 return reject(OrdinaryEditResult::Invalid);
             // Row-424 retained-treatment route: a fully bound B1/R2 treatment
             // travels its already-defined paired authority/staging path (staged
@@ -794,7 +802,7 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
             if (!record.previous.sweep.label.IsNull() && geometryChanges
                 && request.operation!=OrdinaryTransformOperation::SweepRebuild)
                 CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
-            if (geometryChanges && request.operation != OrdinaryTransformOperation::Scale
+            if (geometryChanges && !IsResizeOperation(request.operation)
                 && request.operation != OrdinaryTransformOperation::MeshUVAtlas
                 && request.operation != OrdinaryTransformOperation::MeshVertexMove
                 && request.operation != OrdinaryTransformOperation::MeshRegionExtrude
@@ -879,7 +887,7 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
             // A size change on a joined or cut part turns it into a plain part in the commit below
             // (PrepareBooleanResultForFaceEdit). A recipe that cannot be baked that way (an edge
             // treatment pair, a longer graph) is refused here, before anything lands (Fable review 4).
-            if(!request.bakeSavedCut&&request.operation==OrdinaryTransformOperation::Scale&&geometryChanges
+            if(!request.bakeSavedCut&&IsResizeOperation(request.operation)&&geometryChanges
                 &&_document->IsBooleanResultLabel(request.label)
                 &&!_document->CanBakeBooleanResultForFaceEdit(request.label))
                 CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
@@ -1109,6 +1117,10 @@ OrdinaryEditLease OrdinaryEditController::beginTransformImpl(
                     && representation != OcctGeometryRepresentation::TriangleMesh)) {
                 CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
             }
+            // By numbers 2b is never offered for an imported mesh (no Dimensions): refused outright.
+            if (request.operation == OrdinaryTransformOperation::NumericPlacement
+                && representation == OcctGeometryRepresentation::TriangleMesh)
+                CORE3D_CUT_REFUSE("ordinary.admission:" CORE3D_CUT_STRINGIFY(__LINE__), reject(OrdinaryEditResult::Invalid));
             if (request.operation == OrdinaryTransformOperation::Scale
                 && representation == OcctGeometryRepresentation::TriangleMesh) {
                 // Mesh scaling changes only the persisted dimensionless factor.
@@ -2926,7 +2938,7 @@ OrdinaryEditResult OrdinaryEditController::stageAndCommit(std::uint64_t token) n
                 return !labels.empty();
             };
             const bool carriesFaceColours = !featureStaged && !treatmentStagedR2
-                && record.requested.operation == OrdinaryTransformOperation::Scale
+                && IsResizeOperation(record.requested.operation)
                 && !record.previous.shape.IsEqual(record.requested.shape)
                 && _document->CaptureFaceColours(record.previous.label, 1.0, paintedLabels, paintedFaces)
                 && keepFaceLabelsOnly(paintedLabels);
@@ -2943,7 +2955,7 @@ OrdinaryEditResult OrdinaryEditController::stageAndCommit(std::uint64_t token) n
             // (ai lane 20 Nov: width of a reopened Cut 20 -> 22 mm, Join 60 -> 66 mm).
             const bool bakesBooleanRecipe = !record.requested.bakeSavedCut
                 && !featureStaged && !treatmentStagedR2
-                && record.requested.operation == OrdinaryTransformOperation::Scale
+                && IsResizeOperation(record.requested.operation)
                 && !record.previous.shape.IsEqual(record.requested.shape)
                 && _document->IsBooleanResultLabel(record.previous.label);
             if (((record.requested.bakeSavedCut || bakesBooleanRecipe)
@@ -3486,10 +3498,13 @@ OrdinaryEditResult OrdinaryEditController::reconcileImpl() noexcept {
 }
 
 
-bool OrdinaryPlacementIsRigid(const OcctObjectTransformState& previous, const OrdinaryTransformChange& request) noexcept {
-    return previous.shape.IsEqual(request.shape)
-        && previous.transform.ScaleFactor() == request.transform.ScaleFactor()
+bool OrdinaryPlacementKeepsScaleAndHand(const OcctObjectTransformState& previous, const OrdinaryTransformChange& request) noexcept {
+    return previous.transform.ScaleFactor() == request.transform.ScaleFactor()
         && previous.transform.IsNegative() == request.transform.IsNegative();
+}
+
+bool OrdinaryPlacementIsRigid(const OcctObjectTransformState& previous, const OrdinaryTransformChange& request) noexcept {
+    return previous.shape.IsEqual(request.shape) && OrdinaryPlacementKeepsScaleAndHand(previous, request);
 }
 
 } // namespace core3d

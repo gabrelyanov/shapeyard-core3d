@@ -115,7 +115,14 @@ static_assert(static_cast<std::uint8_t>(OrdinaryEditResult::Busy) == 4);
 static_assert(static_cast<std::uint8_t>(OrdinaryEditResult::Invalid) == 5);
 enum class OrdinaryTransformOperation : std::uint8_t { Translate, Rotate, Scale, MeshUVAtlas, MeshVertexMove, MeshWindingRepair, ProfileRebuild, EnclosureRebuild, SweepRebuild, LoftStationRebuild, CylindricalCut, CylindricalCutSourceRebuild, CylindricalCutProgramSourceRebuild, MeshRegionExtrude, MeshRegionInset, CylindricalCutRing, WedgeCut, RetainedFillet, RetainedEdgeTreatment, CompleteProfileRebuild, MeshSolidConversion,
     // Seat (CTO 14 Dec, release 3): one rigid turn-and-move of one part, size and shape unchanged.
-    Place };
+    Place,
+    // By numbers step 2b (editor, release 3): new sizes and a turn and/or move of one part in one step. Admitted
+    // where Scale is for the size half (IsResizeOperation) and by the rigid-placement scale/mirror rule for the rest.
+    NumericPlacement };
+//! The operations that may give a part a new size: Scale, and By numbers' size-with-placement (Condition 4, BYNUMBERS-SLICE1-DESIGN).
+inline bool IsResizeOperation(OrdinaryTransformOperation op) noexcept {
+    return op==OrdinaryTransformOperation::Scale||op==OrdinaryTransformOperation::NumericPlacement;
+}
 inline bool IsCylindricalCutOperation(OrdinaryTransformOperation op) noexcept {
     return op==OrdinaryTransformOperation::CylindricalCut||op==OrdinaryTransformOperation::CylindricalCutRing||op==OrdinaryTransformOperation::WedgeCut||op==OrdinaryTransformOperation::RetainedFillet;
 }
@@ -295,6 +302,8 @@ struct OrdinaryTransformRecord {
 //! Place, editor's By numbers; CTO 14 Dec 22:08): only the placement may change - the same shape, the same size
 //! (scale), no mirror flip. The caller keeps its own rules about who may ask (permits, how many parts, collective).
 bool OrdinaryPlacementIsRigid(const OcctObjectTransformState& previous, const OrdinaryTransformChange& request) noexcept;
+//! The scale and mirror half of the rigid-placement rule (used alone where the shape is meant to change: NumericPlacement).
+bool OrdinaryPlacementKeepsScaleAndHand(const OcctObjectTransformState& previous, const OrdinaryTransformChange& request) noexcept;
 
 struct SweepRebuildGuard; // Main-owned bounded catalog; never dispatched to geometry workers.
 struct OrdinaryTransformLedger {

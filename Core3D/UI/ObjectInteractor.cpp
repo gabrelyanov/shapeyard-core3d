@@ -5237,7 +5237,7 @@ bool ObjectInteractor::repairCommittedMeshCopyPresentation(const OrdinaryCreatio
                         && !presentation->Shape().IsEqual(record.requested.shape))
                     || (TransformDiffers(presentation->LocalTransformation(), record.previous.transform)
                         && TransformDiffers(presentation->LocalTransformation(), record.requested.transform))
-                    || (record.requested.operation == OrdinaryTransformOperation::Scale
+                    || (IsResizeOperation(record.requested.operation)
                         && (record.previous.resolvedRepresentation == OcctGeometryRepresentation::TriangleMesh
                             ? !record.previous.shape.IsEqual(record.requested.shape)
                             : !IsTopologicallyValid(record.requested.shape)))
