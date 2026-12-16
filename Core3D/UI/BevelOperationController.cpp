@@ -1502,6 +1502,22 @@ Standard_Boolean SplitClosedFacesForRound(const TopoDS_Shape& theShape,
                 }
             }
             Standard_Integer aByPlace = 0;
+            // FABLE-REVIEW-a29bd41c follow-up 4: the same length test for an edge with a record. Its images in the
+            // part must add up to its length; if not (some pieces missing), it is looked up by place as well.
+            if (!aFound.empty() && !anOldMap) {
+                Standard_Real aRecorded = 0.0;
+                for (const TopoDS_Edge& aPiece : aFound) {
+                    aRecorded += aLength(aPiece);
+                }
+                const Standard_Real aWhole = aLength(anEdge);
+                if (std::abs(aRecorded - aWhole) > std::max(1.0e-3, 1.0e-4 * aWhole)) {
+#ifdef DEBUG
+                    std::fprintf(stderr, "BEVELSEAM edge %d of %zu: its recorded images cover %.6g of %.6g, looked up "
+                        "by place\n", anIndex, theEdges.size(), aRecorded, aWhole);
+#endif
+                    aFound.clear();
+                }
+            }
             if (aFound.empty()) {
                 const Standard_Real aTol = std::max(1.0e-4, 2.0 * BRep_Tool::MaxTolerance(anEdge, TopAbs_VERTEX));
                 Bnd_Box aBox;
@@ -3012,7 +3028,7 @@ private:
                         if (anOnSeam > 0 && aSplitAllowed) {
                             TopoDS_Shape aSplit;
                             std::vector<TopoDS_Edge> aSplitEdges;
-                            const Standard_Boolean aMade = SplitClosedFacesForRound(
+                            Standard_Boolean aMade = SplitClosedFacesForRound(
                                 aSource.shape, aSource.edges, aSplit, aSplitEdges);
 #ifdef DEBUG
                             std::fprintf(stderr, "BEVELSEAM split made=%d edges %zu->%zu\n", aMade ? 1 : 0,
@@ -3036,6 +3052,34 @@ private:
                                     aPlainWhole.Mass(), aPlain.Mass(), aPlain.Mass() - aPlainWhole.Mass());
                             }
 #endif
+                            // FABLE-REVIEW-a29bd41c follow-up 5 (CTO 20:10 15 Dec): ask the kernel whether a round
+                            // on the split part takes every picked edge (Contour 0 = not taken). One not taken = the
+                            // round would leave a picked edge sharp and report success: no split.
+                            if (aMade) {
+                                Standard_Integer aNotTaken = 0;
+                                try {
+                                    OCC_CATCH_SIGNALS
+                                    BRepFilletAPI_MakeFillet aProbe(aSplit);
+                                    for (const TopoDS_Edge& anEdge : aSplitEdges) {
+                                        aProbe.Add(aDistance, anEdge);
+                                    }
+                                    for (const TopoDS_Edge& anEdge : aSplitEdges) {
+                                        if (aProbe.Contour(anEdge) == 0) {
+                                            ++aNotTaken;
+                                        }
+                                    }
+                                } catch (...) {
+                                    aNotTaken = static_cast<Standard_Integer>(aSplitEdges.size());
+                                }
+#ifdef DEBUG
+                                std::fprintf(stderr, "BEVELSEAM round takes %zu of %zu picked edges%s\n",
+                                    aSplitEdges.size() - static_cast<size_t>(aNotTaken), aSplitEdges.size(),
+                                    aNotTaken > 0 ? " -> no split" : "");
+#endif
+                                if (aNotTaken > 0) {
+                                    aMade = Standard_False;
+                                }
+                            }
                             if (aMade) {
                                 aRoundShape = aSplit;
                                 aRoundEdges = aSplitEdges;
