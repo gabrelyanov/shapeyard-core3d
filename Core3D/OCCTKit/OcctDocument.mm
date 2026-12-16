@@ -12172,6 +12172,14 @@ bool CapturePaintedSide(const TopoDS_Face& picked, const TopoDS_Face& face,
     return side.depth > Precision::Confusion() && InsidePaintedSide(face, side, 0);
 }
 
+bool IsTwoPartCut(const core3d::composite_recipe::Definition& graph) {
+    const auto* feature = OriginalsFeature(graph);
+    pb::OriginalsDefinition pair;
+    return graph.nodes.size() == 3 && feature
+        && pb::DecodeBooleanOriginals(feature->parameters, pair)
+        && pair.operation == pb::Operation::Subtract;
+}
+
 bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
     const TDF_Label& label, OcctScalarAppearanceState& output,
     TDF_LabelSequence* emptyFaces = nullptr,
@@ -12199,14 +12207,10 @@ bool PairCaptureOriginalsAppearance(const OcctDocument& wrapper,
             if (extrusion) {
                 // Resolve the picked face by identity, independent of paint order.
                 // Every binding must be current, opaque and free of extra data.
-                const auto* feature = OriginalsFeature(record.value->definition);
-                pb::OriginalsDefinition pair;
                 XCAFDoc_VisMaterialPBR pbr;
                 const auto shape = XCAFDoc_ShapeTool::GetShape(child);
                 OcctScalarAppearanceState material;
-                if (emptyFaces || record.value->definition.nodes.size() != 3
-                    || !feature || !pb::DecodeBooleanOriginals(feature->parameters, pair)
-                    || pair.operation != pb::Operation::Subtract
+                if (emptyFaces || !IsTwoPartCut(record.value->definition)
                     || !IsPaintBinding(label, child, true)
                     || !wrapper.IsFaceOfCurrentShape(label, shape)) return false;
                 if (!extrusion->picture.IsNull()) {
@@ -19109,6 +19113,43 @@ Standard_Boolean OcctDocument::CanBakeSavedCutForFaceEdit(
             && !state.authoredFramesPresent && state.meshUVAtlasVersion == 0
             && state.meshRegionPartition.empty()
             && state.resolvedRepresentation == OcctGeometryRepresentation::BRep;
+    } catch (...) {
+        return Standard_False;
+    }
+}
+
+Standard_Boolean OcctDocument::SupportsPicturedFaceExtrusion(
+    const TDF_Label& label, const TDF_Label& face) const noexcept {
+    try {
+        OCC_CATCH_SIGNALS
+        namespace cr = core3d::composite_recipe;
+        if (myOcafDoc.IsNull() || label.IsNull() || face.IsNull()
+            || label.Data() != myOcafDoc->GetData()
+            || core3d::retained_solid::HasRecord(label)
+            || label.IsAttribute(cr::AttributeID())
+            || !IsPaintBinding(label, face, true)) return Standard_False;
+
+        // A plain solid has just the picture binding. Only an ordinary Cut
+        // can also carry a record. Inspect this part alone for the tool menu.
+        // The full document read remains inside PrepareBooleanResultForFaceEdit.
+        bool hasCut = false;
+        int visited = 0;
+        for (TDF_ChildIterator it(label, Standard_False); it.More(); it.Next()) {
+            if (++visited > core3d::profile::MaximumLabels) return Standard_False;
+            const auto& child = it.Value();
+            if (child.IsEqual(face)) continue;
+            if (!child.IsAttribute(cr::AttributeID())) {
+                if (XCAFDoc_ShapeTool::IsSubShape(child)) return Standard_False;
+                continue;
+            }
+            Handle(cr::Attribute) record;
+            if (hasCut || child.IsAttribute(core3d::retained_edge_treatment::AttributeID())
+                || !child.FindAttribute(cr::AttributeID(), record)
+                || record.IsNull() || !record->value()
+                || !IsTwoPartCut(record->value()->definition)) return Standard_False;
+            hasCut = true;
+        }
+        return Standard_True;
     } catch (...) {
         return Standard_False;
     }

@@ -287,7 +287,8 @@ Standard_Boolean HasStyledXCAFSubshape(
                     if (pbr.BaseColorTexture.IsNull() || pbr.BaseColor.Alpha() != 1.0f
                         || !XCAFDoc_ShapeTool::GetShape(aLabel).IsSame(*picked)
                         || BRepAdaptor_Surface(*picked).GetType() != GeomAbs_Plane
-                        || !theOwner->SupportsScalarPBRMaterialEditingForLabel(aLabel))
+                        || !theOwner->SupportsScalarPBRMaterialEditingForLabel(aLabel)
+                        || !theOwner->SupportsPicturedFaceExtrusion(theDefinition, aLabel))
                         return Standard_True;
                     hasPicture = true;
                 }

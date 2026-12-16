@@ -2663,6 +2663,11 @@ public:
     //! retain HasNoSavedSweepForTopology's stricter admission.
     Standard_Boolean CanBakeSavedCutForFaceEdit(const TDF_Label& label) const noexcept;
 
+    //! Read-only opening check for Push-pull and Split on a pictured face.
+    //! Apply still verifies the full record and image before changing the part.
+    Standard_Boolean SupportsPicturedFaceExtrusion(
+        const TDF_Label& label, const TDF_Label& face) const noexcept;
+
     //! Bevel/Round may also bake an ordinary saved Join/Cut/Overlap (its two
     //! frozen originals, nothing else) inside their own Apply command, exactly
     //! as PrepareBooleanResultForFaceEdit removes it for Push-pull. Read-only.
