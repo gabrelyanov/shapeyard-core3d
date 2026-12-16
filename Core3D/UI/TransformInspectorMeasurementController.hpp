@@ -301,14 +301,16 @@ private:
 
     //! The one commit path behind commitPosition and commitGroup. For a Dimension request
     //! `sizeTargets` holds the typed size of every axis to resize (NaN = keep); commitPosition
-    //! passes only `request.axis` = `request.value`, commitGroup up to three axes.
+    //! passes only `request.axis` = `request.value`, commitGroup up to three axes. A non-null
+    //! `group` with a typed turn or Position (and no size) is one Place change (By numbers step 2a).
     TransformInspectorPositionCommitOutcome commitEdit(
         const std::shared_ptr<ObjectInteractor>& objectInteractor,
         const std::shared_ptr<ShapeInteractor>& shapeInteractor,
         const TransformInspectorPositionCommitRequest& request,
         const TransformInspectorVector3& sizeTargets,
         const std::shared_ptr<OrdinaryEditController>& edits,
-        std::shared_ptr<NativeModelingCommitPermit> placementPermit) noexcept;
+        std::shared_ptr<NativeModelingCommitPermit> placementPermit,
+        const TransformInspectorGroupCommitRequest* group = nullptr) noexcept;
 
     void acceptWorkerResult(
         TransformInspectorBoundsWorkerResult result) noexcept;

@@ -2607,8 +2607,19 @@ TransformInspectorMeasurementController::commitEdit(
     const TransformInspectorPositionCommitRequest& theRequest,
     const TransformInspectorVector3& theSizeTargets,
     const std::shared_ptr<OrdinaryEditController>& theEdits,
-    std::shared_ptr<NativeModelingCommitPermit> placementPermit) noexcept
+    std::shared_ptr<NativeModelingCommitPermit> placementPermit,
+    const TransformInspectorGroupCommitRequest* theGroup) noexcept
 {
+    // By numbers step 2a: a typed turn and/or Position (the part's middle), no size, as one Place.
+    const auto isTyped = [](const double theValue) { return !std::isnan(theValue); };
+    const double aGroupTurn[3] = {theGroup ? theGroup->displayedRotationDegrees.x : std::nan(""),
+        theGroup ? theGroup->displayedRotationDegrees.y : std::nan(""),
+        theGroup ? theGroup->displayedRotationDegrees.z : std::nan("")};
+    const double aGroupMiddle[3] = {theGroup ? theGroup->position.x : std::nan(""),
+        theGroup ? theGroup->position.y : std::nan(""), theGroup ? theGroup->position.z : std::nan("")};
+    const bool groupTurns = isTyped(aGroupTurn[0]) || isTyped(aGroupTurn[1]) || isTyped(aGroupTurn[2]);
+    const bool groupMoves = isTyped(aGroupMiddle[0]) || isTyped(aGroupMiddle[1]) || isTyped(aGroupMiddle[2]);
+    const bool groupPlaces = theGroup != nullptr && (groupTurns || groupMoves);
     // Ordinary commit publishes synchronous observers; they may close the
     // viewer. Keep this controller alive until its optional readback is done.
     [[maybe_unused]] const auto keepAlive = weak_from_this().lock();
@@ -2959,7 +2970,8 @@ TransformInspectorMeasurementController::commitEdit(
         };
         // A size request is unchanged when no typed size differs from its measured size (one
         // typed size: exactly the old test, the measured size equals the typed value).
-        const bool unchangedPlacement = sizes
+        // A group placement decides "unchanged" after its candidate is built (below).
+        const bool unchangedPlacement = groupPlaces ? false : sizes
             ? !(resizesAxis[0] || resizesAxis[1] || resizesAxis[2])
             : (*aCandidateComponents[anAxis] == theRequest.value
             || (rotates && std::remainder(theRequest.value - *aCandidateComponents[anAxis], 360.0) == 0.0));
@@ -2986,7 +2998,8 @@ TransformInspectorMeasurementController::commitEdit(
                 TransformInspectorPositionCommitResult::Unchanged;
             return anOutcome;
         }
-        if(!unchangedPlacement || displayedRotation)*aCandidateComponents[anAxis] = theRequest.value;
+        if(!groupPlaces && (!unchangedPlacement || displayedRotation))*aCandidateComponents[anAxis] = theRequest.value;
+        bool groupTurned = false;
 
         OcctObjectTransformState exactBaseline;
         if (!myDoc->CaptureObjectTransformStateForLabel(aDefinition, exactBaseline)) {
@@ -3111,6 +3124,67 @@ TransformInspectorMeasurementController::commitEdit(
             // Absolute dimensionless factor; preserve the exact object origin,
             // orientation and definition-local geometry.
             aCandidateTransform.SetScaleFactor(theRequest.value);
+        } else if (groupPlaces) {
+            // The part's own box gives its middle, as the displayed turn below uses it.
+            TransformInspectorBoundsValue localBox;
+            bool hasBox = myImpl->lookup({anEditContext.document, anEditContext.storedShape}, localBox);
+            if (!hasBox) {
+                Bnd_Box aBounds;
+                BRepBndLib::AddOptimal(aStoredShape, aBounds, Standard_False, Standard_False);
+                WidenBoundsToFreeformFaceExtremes(aStoredShape, aBounds);
+                hasBox = TryBoundsValue(aBounds, localBox);
+            }
+            if (!hasBox) {
+                anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
+                return anOutcome;
+            }
+            const gp_Pnt localCentre(
+                localBox.bounds[0] * 0.5 + localBox.bounds[3] * 0.5,
+                localBox.bounds[1] * 0.5 + localBox.bounds[4] * 0.5,
+                localBox.bounds[2] * 0.5 + localBox.bounds[5] * 0.5);
+            // Angles: the shown ones with the typed ones in their place. A typed angle equal to
+            // the shown one (mod 360) is no turn, so an unchanged turn never drifts the pose.
+            aCandidatePosition = anEditContext.displayedXYZDegrees;
+            double* const angles[3] = {&aCandidatePosition.x, &aCandidatePosition.y, &aCandidatePosition.z};
+            for (int axis = 0; axis < 3; ++axis) {
+                if (!isTyped(aGroupTurn[axis])) continue;
+                if (std::remainder(aGroupTurn[axis] - *angles[axis], 360.0) != 0.0) groupTurned = true;
+                *angles[axis] = aGroupTurn[axis];
+            }
+            if (groupTurned) {
+                gp_Quaternion rotation;
+                constexpr double radiansPerDegree = M_PI / 180.0;
+                rotation.SetEulerAngles(gp_Extrinsic_XYZ,
+                    std::remainder(aCandidatePosition.x, 360.0) * radiansPerDegree,
+                    std::remainder(aCandidatePosition.y, 360.0) * radiansPerDegree,
+                    std::remainder(aCandidatePosition.z, 360.0) * radiansPerDegree);
+                rotation.Normalize();
+                // R9-C2: turn round the part's middle, exactly as one typed displayed turn does.
+                const gp_Pnt pivot = localCentre.Transformed(exactBaseline.transform);
+                gp_Quaternion step = rotation * exactBaseline.transform.GetRotation().Inverted();
+                step.Normalize();
+                gp_Trsf delta;
+                delta.SetRotation(step);
+                delta.SetTranslationPart(pivot.XYZ() - pivot.Transformed(delta).XYZ());
+                aCandidateTransform = delta * exactBaseline.transform;
+            }
+            // Position last: each typed axis puts the part's middle on the typed value.
+            bool groupMoved = false;
+            const gp_Pnt middle = localCentre.Transformed(aCandidateTransform);
+            gp_XYZ translation = aCandidateTransform.TranslationPart();
+            for (int axis = 0; axis < 3; ++axis) {
+                if (!isTyped(aGroupMiddle[axis])) continue;
+                const double shift = aGroupMiddle[axis] - middle.Coord(axis + 1);
+                if (std::abs(shift) <= 1.0e-9 * std::max(1.0, std::abs(aGroupMiddle[axis]))) continue;
+                translation.SetCoord(axis + 1, translation.Coord(axis + 1) + shift);
+                groupMoved = true;
+            }
+            aCandidateTransform.SetTranslationPart(translation);
+            if (!groupTurned && !groupMoved) {
+                // Everything typed is what the panel shows: no command.
+                anOutcome.result = TransformInspectorPositionCommitResult::Unchanged;
+                return anOutcome;
+            }
         } else if (rotates) {
             gp_Quaternion rotation;
             constexpr double radiansPerDegree = M_PI / 180.0;
@@ -3186,7 +3260,8 @@ TransformInspectorMeasurementController::commitEdit(
         change.transform = aCandidateTransform;
         change.rotationAroundPivot = pivotTurn;
         change.bakeSavedCut = sizes && !unchangedPlacement && bool(retainedPlacement.value);
-        change.operation = (scales || sizes) ? OrdinaryTransformOperation::Scale
+        change.operation = groupPlaces ? OrdinaryTransformOperation::Place
+            : (scales || sizes) ? OrdinaryTransformOperation::Scale
             : rotates ? OrdinaryTransformOperation::Rotate : OrdinaryTransformOperation::Translate;
 #ifdef DEBUG
         const Standard_Integer fault = std::exchange(myImpl->debugPositionCommitMode, 0);
@@ -3209,7 +3284,7 @@ TransformInspectorMeasurementController::commitEdit(
         auto lease = placementPermit?theEdits->beginModelingPlacement(change,std::move(placementPermit),&result)
             :theEdits->beginTransform({change}, &result);
         if (lease) { result = lease.stageAndCommit(); }
-        if (displayedRotation && !myStopped && myImpl && !myDoc.IsNull()
+        if ((groupPlaces ? groupTurned : displayedRotation) && !myStopped && myImpl && !myDoc.IsNull()
             && (result == OrdinaryEditResult::Committed
             || result == OrdinaryEditResult::NoChange)) {
             // Verify the actual persisted pose after reconciliation. Never
@@ -3266,15 +3341,50 @@ TransformInspectorMeasurementController::commitGroup(
         anOutcome.result = TransformInspectorPositionCommitResult::Unavailable;
         return anOutcome;
     }
-    // By numbers slice 1: typed sizes only. A typed turn or move waits for its own operation
-    // (a later slice); until then the whole group is refused and nothing changes.
+    // By numbers: typed sizes (step 1) or a typed turn and/or Position (step 2a, one Place).
+    // Sizes together with a turn or move wait for step 2b; until then that group is refused
+    // and nothing changes.
     const auto typed = [](const double theValue) { return !std::isnan(theValue); };
     const TransformInspectorVector3& aTurn = theRequest.displayedRotationDegrees;
     const TransformInspectorVector3& aMove = theRequest.position;
-    if (typed(aTurn.x) || typed(aTurn.y) || typed(aTurn.z)
-        || typed(aMove.x) || typed(aMove.y) || typed(aMove.z)) {
+    const bool placementTyped = typed(aTurn.x) || typed(aTurn.y) || typed(aTurn.z)
+        || typed(aMove.x) || typed(aMove.y) || typed(aMove.z);
+    const bool sizeTyped = typed(theRequest.size.x) || typed(theRequest.size.y) || typed(theRequest.size.z);
+    if (placementTyped && sizeTyped) {
         anOutcome.result = TransformInspectorPositionCommitResult::Unsupported;
         return anOutcome;
+    }
+    if (placementTyped) {
+        // Every typed value passes the single-value test before the lease is consumed.
+        const double aTurnValues[3] = {aTurn.x, aTurn.y, aTurn.z};
+        const double aMoveValues[3] = {aMove.x, aMove.y, aMove.z};
+        int aFirstTurn = -1, aFirstMove = -1;
+        for (int axis = 0; axis < 3; ++axis) {
+            for (const double value : {aTurnValues[axis], aMoveValues[axis]}) {
+                if (typed(value) && (!std::isfinite(value)
+                        || std::abs(value) > limits::kMaximumModelCoordinateMagnitude)) {
+                    anOutcome.result = TransformInspectorPositionCommitResult::InvalidValue;
+                    return anOutcome;
+                }
+            }
+            if (aFirstTurn < 0 && typed(aTurnValues[axis])) aFirstTurn = axis;
+            if (aFirstMove < 0 && typed(aMoveValues[axis])) aFirstMove = axis;
+        }
+        TransformInspectorPositionCommitRequest aPlaceRequest;
+        try {
+            aPlaceRequest = theRequest.lease;
+        } catch (...) {
+            return anOutcome;
+        }
+        const int anAxis = aFirstTurn >= 0 ? aFirstTurn : aFirstMove;
+        aPlaceRequest.kind = aFirstTurn >= 0 ? TransformInspectorEditKind::DisplayedRotation
+                                             : TransformInspectorEditKind::Position;
+        aPlaceRequest.axis = anAxis == 0 ? TransformInspectorPositionAxis::X
+            : anAxis == 1 ? TransformInspectorPositionAxis::Y : TransformInspectorPositionAxis::Z;
+        aPlaceRequest.value = aFirstTurn >= 0 ? aTurnValues[anAxis] : aMoveValues[anAxis];
+        return commitEdit(theObjectInteractor, theShapeInteractor, aPlaceRequest,
+            TransformInspectorVector3{std::nan(""), std::nan(""), std::nan("")}, theEdits, {},
+            &theRequest);
     }
     // Every typed size passes the single-size value test before the lease is consumed, so a
     // bad entry keeps the lease and the field can be corrected.
