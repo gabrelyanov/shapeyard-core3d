@@ -490,7 +490,13 @@ bool DetachedMemberShape(const CreationCapture& capture,
         gp_Trsf sourceFrame, occurrence;
         if (!MatrixTransform(placement.occurrenceFrame, occurrence)
             || !MatrixTransform(sourceFrameValue, sourceFrame)) return false;
-        transform = occurrence * sourceFrame.Inverted();
+        // occurrence is the copy's whole placement in the world. The copy keeps the source's
+        // shape and gets source transform * memberPlacement, so memberPlacement is that
+        // placement seen from the source's own frame (16 Dec: a turned copy of a part away
+        // from the origin used to swing around the world origin).
+        transform = LegacyShiftedPathArrayCopies()
+            ? occurrence * sourceFrame.Inverted()
+            : sourceFrame.Inverted() * occurrence;
         if (!recipe::IsProperRigidPlacement(transform)) return false;
         // NF4 sibling (21 Nov 2026): the copy's shape is NOT shifted; the
         // placement goes into the copy's own transform (clone.memberPlacement).

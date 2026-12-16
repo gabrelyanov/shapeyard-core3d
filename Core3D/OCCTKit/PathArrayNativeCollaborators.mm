@@ -861,7 +861,8 @@ PreparedEdit PrepareMutation(OcctDocument& owner, PreparedEdit result,
             gp_Trsf occurrence;
             if (!MatrixTransform(placements[ordinal].occurrenceFrame, occurrence))
                 return refused;
-            const gp_Trsf transform = occurrence * sourceFrame.Inverted();
+            // Placement seen from the source's own frame (source transform * member = occurrence).
+            const gp_Trsf transform = sourceFrame.Inverted() * occurrence;
             // NF4 sibling (21 Nov 2026): unshifted copy; its placement goes
             // into its own transform (clone.memberPlacement below).
             BRepBuilderAPI_Copy copied(

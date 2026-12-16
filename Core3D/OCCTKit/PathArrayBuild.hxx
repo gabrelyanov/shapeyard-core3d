@@ -46,6 +46,29 @@ inline Matrix Frame(const Vector3& origin, const Vector3& x,
              x[2],y[2],z[2],origin[2], 0,0,0,1}};
 }
 
+// Rigid frames (row-major 3x4 + 0001). A copy's placement is the part's own placement carried
+// from the path's start frame to the copy's frame: Frame(k) * inverse(Frame(start)) * source.
+inline Matrix MultiplyRigid(const Matrix& a, const Matrix& b) noexcept {
+    Matrix r{};
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 4; ++column) {
+            double value = column == 3 ? a[row * 4 + 3] : 0;
+            for (int k = 0; k < 3; ++k) value += a[row * 4 + k] * b[k * 4 + column];
+            r[row * 4 + column] = value;
+        }
+    }
+    r[15] = 1; return r;
+}
+
+inline Matrix InvertRigid(const Matrix& m) noexcept {
+    Matrix r{};
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) r[row * 4 + column] = m[column * 4 + row];
+        r[row * 4 + 3] = -(r[row * 4] * m[3] + r[row * 4 + 1] * m[7] + r[row * 4 + 2] * m[11]);
+    }
+    r[15] = 1; return r;
+}
+
 inline Vector3 RotateAroundAxis(const Vector3& value, const Vector3& axis,
                                 double angle) noexcept {
     const double cosine = std::cos(angle), sine = std::sin(angle);
@@ -202,6 +225,7 @@ inline BuildRefusal BuildPlacements(const Definition& definition,
             return BuildRefusal::ArcLengthFailure;
         std::vector<Placement> placements; placements.reserve(required);
         Vector3 previousTangent{}, previousNormal{}; bool haveFrame = false;
+        Matrix startFrame{};
         const Vector3 sourceY = MatrixAxis(definition.sourceFrame, 1);
         const Vector3 sourceZ = MatrixAxis(definition.sourceFrame, 2);
         for (std::uint32_t ordinal = 0; ordinal < required; ++ordinal) {
@@ -220,6 +244,7 @@ inline BuildRefusal BuildPlacements(const Definition& definition,
             Vector3 x{}, y{}, z{};
             if (definition.orientation.policy == OrientationPolicy::Fixed) {
                 x = MatrixAxis(definition.sourceFrame, 0); y = sourceY; z = sourceZ;
+                if (!haveFrame) startFrame = Frame(evaluated.point, x, y, z);
             } else {
                 x = tangent;
                 if (definition.orientation.policy == OrientationPolicy::Bishop && haveFrame) {
@@ -238,12 +263,23 @@ inline BuildRefusal BuildPlacements(const Definition& definition,
                     if (!ProjectNormal(transported, tangent,
                             definition.minimumTangent, y)) return BuildRefusal::FrameFlip;
                 } else {
+                    // Up defaults to the part's own up (its Z), so a flat path never has Up
+                    // along it; the part's Y is the fallback for a path that runs straight up.
                     const Vector3 requestedUp = definition.orientation.hasUpVector
-                        ? definition.orientation.upVector : sourceY;
+                        ? definition.orientation.upVector : sourceZ;
                     if (!ProjectNormal(requestedUp, tangent,
                             definition.minimumTangent, y)
-                        && !ProjectNormal(sourceZ, tangent,
+                        && !ProjectNormal(sourceY, tangent,
                             definition.minimumTangent, y)) return BuildRefusal::InvalidUpVector;
+                }
+                if (!haveFrame) {
+                    Vector3 zStart = bounded_curve::Cross(x, y), yStart{};
+                    if (!bounded_curve::Normalize(zStart, definition.minimumTangent, zStart))
+                        return BuildRefusal::InvalidUpVector;
+                    yStart = bounded_curve::Cross(zStart, x);
+                    if (!bounded_curve::Normalize(yStart, definition.minimumTangent, yStart))
+                        return BuildRefusal::InvalidUpVector;
+                    startFrame = Frame(evaluated.point, x, yStart, zStart);
                 }
                 // Seed the Bishop frame with roll once. Parallel transport of
                 // that rolled normal preserves the same roll without drift.
@@ -276,6 +312,12 @@ inline BuildRefusal BuildPlacements(const Definition& definition,
                 placements.push_back({member.identity, member.localID, ordinal,
                     requested, measured, parameter, Frame(evaluated.point, x, y, z)});
         }
+        // Each copy keeps the part's own pose and position relative to the first frame and
+        // turns only as the path turns (CTO 16 Dec: Follow flip and path-on-origin repair).
+        const Matrix fromStart = InvertRigid(startFrame);
+        for (Placement& placement : placements)
+            placement.occurrenceFrame = MultiplyRigid(MultiplyRigid(placement.occurrenceFrame, fromStart),
+                                                      definition.sourceFrame);
         receipt.totalArcLength = total; receipt.requestedInstances = required;
         receipt.emittedInstances = std::uint32_t(placements.size());
         receipt.closedSeamCanonicalized = definition.closedPath
