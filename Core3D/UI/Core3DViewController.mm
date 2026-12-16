@@ -14549,6 +14549,12 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
     return result;
 }
 
+- (BOOL)debugPictureLibraryFixtureRemovingOwnership:(BOOL)removeOwnership {
+    if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) return NO;
+    const Handle(OcctDocument) document = GLController.viewer->getDocument();
+    return !document.IsNull() && document->PictureLibraryFixtureForTesting(removeOwnership);
+}
+
 - (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit {
     if (![NSThread isMainThread] || GLController == nil || GLController.viewer == nullptr) return;
     const Handle(OcctDocument) document = GLController.viewer->getDocument();

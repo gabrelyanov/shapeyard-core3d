@@ -2673,6 +2673,9 @@ typedef NS_ENUM(NSInteger, Core3DImportRefusal) { Core3DImportRefusalOpenSurface
 //! Lower the immutable visual-material definition cap for batch replacement
 //! tests. Values above 2048 reset to the production cap.
 - (void)debugSetMaximumVisualMaterialDefinitions:(NSUInteger)limit;
+//! Check for a single unowned picture, optionally removing its ownership marker first.
+- (BOOL)debugPictureLibraryFixtureRemovingOwnership:(BOOL)removeOwnership
+    NS_SWIFT_NAME(debugPictureLibraryFixture(removingOwnership:));
 //! Tighten the additional XCAF label allowance for copies in the current document.
 - (void)debugSetAdditionalCopyLabelLimit:(NSUInteger)limit;
 //! Remove cached face triangulations without remeshing. Texture assignment

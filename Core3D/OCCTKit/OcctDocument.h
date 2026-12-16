@@ -2393,6 +2393,7 @@ public:
     void SetMaximumVisualMaterialDefinitionsForTesting(
         Standard_Size maximumDefinitions);
 #ifdef DEBUG
+    bool PictureLibraryFixtureForTesting(bool removeOwnership);
     void SetAdditionalCopyLabelLimitForTesting(Standard_Size limit) {
         myAdditionalCopyLabelLimit = limit;
     }

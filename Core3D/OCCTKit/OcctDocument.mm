@@ -24009,6 +24009,34 @@ Standard_Boolean OcctDocument::SaveObjectPBRMaterial(
         prevalidatedEmissiveTexture}});
 }
 
+#ifdef DEBUG
+// Reproduce a local face referring to a material from an imported library.
+// Only the library ownership differs. Keep the local marker on the face.
+bool OcctDocument::PictureLibraryFixtureForTesting(bool removeOwnership) {
+    if (![NSThread isMainThread] || myOcafDoc.IsNull() || myOcafDoc->HasOpenCommand())
+        return false;
+    try {
+        const auto table = XCAFDoc_DocumentTool::VisMaterialTool(myOcafDoc->Main());
+        TDF_LabelSequence entries;
+        if (table.IsNull()) return false;
+        table->GetMaterials(entries);
+        if (entries.Length() != 1) return false;
+        const auto entry = entries.First();
+        const auto material = table->GetMaterial(entry);
+        if (material.IsNull() || material->PbrMaterial().BaseColorTexture.IsNull()) return false;
+        const auto& marker = OwnedPBRMaterialDefinitionAttributeID();
+        if (!removeOwnership) return !entry.IsAttribute(marker);
+        if (!IsOwnedMaterialDefinition(entry)) return false;
+        myOcafDoc->NewCommand();
+        if (!myOcafDoc->HasOpenCommand()) return false;
+        entry.ForgetAttribute(marker);
+        if (!entry.IsAttribute(marker) && myOcafDoc->CommitCommand()) return true;
+    } catch (...) {}
+    if (myOcafDoc->HasOpenCommand()) myOcafDoc->AbortCommand();
+    return false;
+}
+#endif
+
 void OcctDocument::SetMaximumSerializedTextureOccurrenceBytesForTesting(
     const Standard_Size maximumBytes)
 {
@@ -25759,7 +25787,12 @@ Standard_Boolean OcctDocument::CanSaveObjectPBRMaterials(
                 || !TryPBRMaterialForLabel(source, original)
                 || original.BaseColorTexture != update.material.BaseColorTexture
                 || !XCAFDoc_VisMaterialTool::GetShapeMaterial(source, definition)
-                || !IsOwnedMaterialDefinition(definition)) return refused(__LINE__);
+                || definition.IsNull()) return refused(__LINE__);
+            // An imported library row has no ownership marker. A local face
+            // can share that exact row without gaining permission to reclaim it.
+            // A present but invalid marker still fails the copy.
+            if (definition.IsAttribute(OwnedPBRMaterialDefinitionAttributeID())
+                && !IsOwnedMaterialDefinition(definition)) return refused(__LINE__);
             aTargetExisting = existingIndexForLabel(definition);
             if (aTargetExisting < 0 || !PBRMaterialsExactlyEqual(
                     existingDefinitions[aTargetExisting].material, aCandidate))
