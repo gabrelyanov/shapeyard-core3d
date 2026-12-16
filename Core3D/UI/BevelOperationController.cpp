@@ -1470,12 +1470,86 @@ Standard_Boolean SplitClosedFacesForRound(const TopoDS_Shape& theShape,
         theSplit = aDivide.Result();
         const Handle(ShapeBuild_ReShape) aContext = aDivide.GetContext();
         theSplitEdges.clear();
+        // FABLE-REVIEW-4f8fd3fa (CTO 20:05 15 Dec): the context gives back the OLD edge when it holds no record
+        // for it, and a round then skips an edge that is not in the part without an error (the exact lid's
+        // upright edge at X 17.5, Y 17.8536 stayed sharp). So every image is looked up in the split part's own
+        // edges; an edge with no image there is found by place: the split part's edges whose ends and middle lie
+        // on the old edge and whose lengths add up to its length. One picked edge not found = no split.
+        TopTools_IndexedMapOfShape aPartEdges;
+        TopExp::MapShapes(theSplit, TopAbs_EDGE, aPartEdges);
+        Standard_Boolean anOldMap = Standard_False;
+#ifdef DEBUG
+        anOldMap = std::getenv("SHAPEYARD_DEBUG_BEVEL_SEAM_OLD_MAP") != nullptr;
+#endif
+        const auto aLength = [](const TopoDS_Shape& theEdge) {
+            GProp_GProps aProps;
+            BRepGProp::LinearProperties(theEdge, aProps);
+            return aProps.Mass();
+        };
+        const auto anOnEdge = [](const gp_Pnt& thePoint, const TopoDS_Edge& theEdge, const Standard_Real theTol) {
+            BRepExtrema_DistShapeShape aDistance(BRepBuilderAPI_MakeVertex(thePoint).Vertex(), theEdge);
+            return aDistance.IsDone() && aDistance.Value() <= theTol;
+        };
         TopTools_MapOfShape aSeen;
+        Standard_Integer anIndex = 0;
         for (const TopoDS_Edge& anEdge : theEdges) {
+            ++anIndex;
             const TopoDS_Shape anImage = aContext.IsNull() ? TopoDS_Shape(anEdge) : aContext->Value(anEdge);
+            std::vector<TopoDS_Edge> aFound;
             for (TopExp_Explorer e(anImage, TopAbs_EDGE); e.More(); e.Next()) {
-                if (aSeen.Add(e.Current())) {
-                    theSplitEdges.push_back(TopoDS::Edge(e.Current()));
+                if (anOldMap || aPartEdges.Contains(e.Current())) {
+                    aFound.push_back(TopoDS::Edge(e.Current()));
+                }
+            }
+            Standard_Integer aByPlace = 0;
+            if (aFound.empty()) {
+                const Standard_Real aTol = std::max(1.0e-4, 2.0 * BRep_Tool::MaxTolerance(anEdge, TopAbs_VERTEX));
+                Bnd_Box aBox;
+                BRepBndLib::Add(anEdge, aBox);
+                aBox.Enlarge(aTol);
+                Standard_Real aCovered = 0.0;
+                for (Standard_Integer i = 1; i <= aPartEdges.Extent(); ++i) {
+                    const TopoDS_Edge& aPiece = TopoDS::Edge(aPartEdges(i));
+                    if (BRep_Tool::Degenerated(aPiece)) {
+                        continue;
+                    }
+                    Bnd_Box aPieceBox;
+                    BRepBndLib::Add(aPiece, aPieceBox);
+                    if (aBox.IsOut(aPieceBox)) {
+                        continue;
+                    }
+                    BRepAdaptor_Curve aCurve(aPiece);
+                    const Standard_Real f = aCurve.FirstParameter(), l = aCurve.LastParameter();
+                    if (anOnEdge(aCurve.Value(f), anEdge, aTol) && anOnEdge(aCurve.Value(0.5 * (f + l)), anEdge, aTol)
+                        && anOnEdge(aCurve.Value(l), anEdge, aTol)) {
+                        aFound.push_back(aPiece);
+                        aCovered += aLength(aPiece);
+                    }
+                }
+                const Standard_Real aWhole = aLength(anEdge);
+                aByPlace = static_cast<Standard_Integer>(aFound.size());
+                if (aFound.empty() || std::abs(aCovered - aWhole) > std::max(1.0e-3, 1.0e-4 * aWhole)) {
+#ifdef DEBUG
+                    std::fprintf(stderr, "BEVELSEAM edge %d of %zu not in the split part: %d pieces by place cover "
+                        "%.6g of %.6g -> no split\n", anIndex, theEdges.size(), aByPlace, aCovered, aWhole);
+#endif
+                    theSplitEdges.clear();
+                    return Standard_False;
+                }
+            }
+#ifdef DEBUG
+            if (aByPlace > 0 || std::getenv("SHAPEYARD_DEBUG_BEVEL_SEAM") != nullptr) {
+                BRepAdaptor_Curve aCurve(anEdge);
+                const gp_Pnt m = aCurve.Value(0.5 * (aCurve.FirstParameter() + aCurve.LastParameter()));
+                std::fprintf(stderr, "BEVELSEAM edge %d of %zu middle (%.4f %.4f %.4f): %s, %zu image(s)\n",
+                    anIndex, theEdges.size(), m.X(), m.Y(), m.Z(),
+                    aByPlace > 0 ? "not in the split part, found by place" : "image in the split part",
+                    aFound.size());
+            }
+#endif
+            for (const TopoDS_Edge& anImageEdge : aFound) {
+                if (aSeen.Add(anImageEdge)) {
+                    theSplitEdges.push_back(anImageEdge);
                 }
             }
         }
