@@ -26090,28 +26090,7 @@ Standard_Boolean OcctDocument::SaveObjectPBRMaterialsImpl(
     // is already at its cap. Candidate handles above preserve each label's
     // alpha/cutoff/culling before those links are removed.
     for (const PreparedUpdate& update : preparedUpdates) {
-        // Recreating the material link moves it past the local finish marker
-        // even after Undo. Keep the node in place for pictures and local paint.
-        // A copied face can share its label with a placement value.
-        const auto previous = !exact && !update.previousMaterialLabel.IsNull()
-            && XCAFDoc_ShapeTool::IsSubShape(update.label)
-            ? XCAFDoc_VisMaterialTool::GetMaterial(update.previousMaterialLabel)
-            : Handle(XCAFDoc_VisMaterial)();
-        const bool pictured = !previous.IsNull() && !previous->PbrMaterial().BaseColorTexture.IsNull();
-        OcctScalarAppearanceState face;
-        const bool painted = !previous.IsNull() && !pictured
-            && CaptureWholeObjectScalarAppearance(myOcafDoc, update.label, face) && face.localPBR
-            && IsFaceOfCurrentShape(update.label.Father(), XCAFDoc_ShapeTool::GetShape(update.label));
-        bool detached = false;
-        if (pictured || painted) {
-            Handle(TDataStd_TreeNode) link;
-            detached = update.label.FindAttribute(XCAFDoc::VisMaterialRefGUID(), link)
-                && !link.IsNull() && link->HasFather() && !link->HasFirst()
-                && link->Father()->Label().IsEqual(update.previousMaterialLabel)
-                && link->Remove();
-            if (pictured && !detached) return Standard_False;
-        }
-        if (!detached) aTool->UnSetShapeMaterial(update.label);
+        aTool->UnSetShapeMaterial(update.label);
 #if DEBUG
         if(colourProbe)++colourProbe->detachedEndpoints;
 #endif
