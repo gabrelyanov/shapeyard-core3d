@@ -2860,7 +2860,11 @@ bool Core3DViewer::holeFits(const std::string& entity, std::uint32_t faceIndex, 
         if (!(scale > 0)) return false;
         const gp_Pnt centre = worldCentre.Transformed(toWorld.Inverted());
         const double r = radius / scale;
-        const double tolerance = std::max(1e-9, r * 1e-9);
+        // A hole that only touches the side or another hole leaves a wall of no thickness: up to 0.001 mm past the
+        // radius counts as touching and is refused (review 5bab26ad..8dfd6a4f item 2).
+        double metersPerUnit = 0.001;
+        if (!XCAFDoc_DocumentTool::GetLengthUnit(myDoc->Document(), metersPerUnit) || !(metersPerUnit > 0)) metersPerUnit = 0.001;
+        const double touching = 1e-6 / metersPerUnit / scale;
         BRepClass_FaceClassifier inside(face, centre, Precision::Confusion());
         if (inside.State() != TopAbs_IN) { refusal = "past-edge"; return false; }
         // The whole circle on material: no outline of the face nearer to the centre than the radius.
@@ -2869,7 +2873,7 @@ bool Core3DViewer::holeFits(const std::string& entity, std::uint32_t faceIndex, 
         for (TopExp_Explorer w(face, TopAbs_WIRE); w.More(); w.Next()) {
             BRepExtrema_DistShapeShape distance(point, w.Current());
             if (!distance.IsDone()) return false;
-            if (distance.Value() < r - tolerance) {
+            if (distance.Value() <= r + touching) {
                 refusal = w.Current().IsSame(outer) ? "past-edge" : "hits-hole";
                 return false;
             }
