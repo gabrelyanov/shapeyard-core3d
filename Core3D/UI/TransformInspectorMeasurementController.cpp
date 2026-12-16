@@ -2929,7 +2929,12 @@ TransformInspectorMeasurementController::commitEdit(
                 aCapabilities)
             || aRepresentation != anEditContext.representation
             || aCapabilities != anEditContext.modelCapabilities
-            || (aCapabilities & (1ull << (theRequest.kind == TransformInspectorEditKind::Dimension ? 5 : theRequest.kind == TransformInspectorEditKind::UniformScale ? 4 : rotates ? 3 : 2))) == 0) {
+            || (aCapabilities & (1ull << (theRequest.kind == TransformInspectorEditKind::Dimension ? 5 : theRequest.kind == TransformInspectorEditKind::UniformScale ? 4 : rotates ? 3 : 2))) == 0
+            // By numbers group (Fable 14f16849 follow-up 3): every part of the group needs its own bit,
+            // a turn Rotate (3), a move Translate (2), a size Dimensions (5).
+            || (groupTurns && (aCapabilities & (1ull << 3)) == 0)
+            || (groupMoves && (aCapabilities & (1ull << 2)) == 0)
+            || (groupPlaces && theRequest.kind == TransformInspectorEditKind::Dimension && (aCapabilities & (1ull << 5)) == 0)) {
             anOutcome.result =
                 TransformInspectorPositionCommitResult::Unsupported;
             return anOutcome;
@@ -2987,11 +2992,12 @@ TransformInspectorMeasurementController::commitEdit(
                 ||(sizes&&!myDoc->CanBakeSavedCutForFaceEdit(aDefinition))))) {
             anOutcome.result=TransformInspectorPositionCommitResult::Unsupported;return anOutcome;
         }
-        // By numbers 2b: a size with a typed turn or move on a saved-Hole part is refused whole (design 6).
-        if (groupPlaces && sizes && retainedPlacement.value) {
+        const bool groupResizes = sizes && (resizesAxis[0] || resizesAxis[1] || resizesAxis[2]);
+        // By numbers 2b: a size CHANGE with a typed turn or move on a saved-Hole part is refused whole (design 6).
+        // A size typed at its present value changes nothing, so that group is a turn and move (2a, Fable 84f79d52 f-up 3).
+        if (groupPlaces && groupResizes && retainedPlacement.value) {
             anOutcome.result=TransformInspectorPositionCommitResult::Unsupported;return anOutcome;
         }
-        const bool groupResizes = sizes && (resizesAxis[0] || resizesAxis[1] || resizesAxis[2]);
         if (unchangedPlacement&&!placementPermit&&!retainedPlacement.value) {
             if (displayedRotation) {
                 *aCandidateComponents[anAxis] = theRequest.value;
@@ -3233,6 +3239,16 @@ TransformInspectorMeasurementController::commitEdit(
                 groupMoved = true;
             }
             aCandidateTransform.SetTranslationPart(translation);
+            // Fable 14f16849 follow-up 1: the limit holds for the stored place that comes out, not only
+            // for the typed middle (a part whose origin is its base would store beyond the limit, and its
+            // next By numbers edit would be refused). A single Position entry refuses the same place.
+            for (int axis = 1; axis <= 3; ++axis) {
+                if (!std::isfinite(translation.Coord(axis))
+                    || std::abs(translation.Coord(axis)) > limits::kMaximumModelCoordinateMagnitude) {
+                    anOutcome.result = TransformInspectorPositionCommitResult::InvalidValue;
+                    return anOutcome;
+                }
+            }
             if (!groupTurned && !groupMoved && !groupResizes) {
                 // Everything typed is what the panel shows: no command.
                 anOutcome.result = TransformInspectorPositionCommitResult::Unchanged;
@@ -3270,7 +3286,7 @@ TransformInspectorMeasurementController::commitEdit(
         }
         change.transform = aCandidateTransform;
         change.rotationAroundPivot = pivotTurn;
-        change.bakeSavedCut = sizes && !unchangedPlacement && bool(retainedPlacement.value);
+        change.bakeSavedCut = sizes && !groupPlaces && !unchangedPlacement && bool(retainedPlacement.value);
         change.operation = groupPlaces
             ? (!groupResizes ? OrdinaryTransformOperation::Place
                 : (groupTurned || groupMoved) ? OrdinaryTransformOperation::NumericPlacement
