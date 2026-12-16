@@ -3002,6 +3002,7 @@ private:
                 } else {
                     TopoDS_Shape aRoundShape = aSource.shape;
                     std::vector<TopoDS_Edge> aRoundEdges = aSource.edges;
+                    Standard_Boolean aSplitMissesAnEdge = Standard_False;
                     // SEAM-REPAIR-NOTE choice A (CTO 15:52 15 Dec): a round face whose seam line carries another
                     // edge (the A1 lid, a flat side ending on a cylinder's seam) is split in two on this worker's
                     // copy before the round, so no seam meets that edge. Measured 15 Dec (iPad
@@ -3078,6 +3079,7 @@ private:
 #endif
                                 if (aNotTaken > 0) {
                                     aMade = Standard_False;
+                                    aSplitMissesAnEdge = Standard_True;
                                 }
                             }
                             if (aMade) {
@@ -3085,6 +3087,24 @@ private:
                                 aRoundEdges = aSplitEdges;
                             }
                         }
+                    }
+                    // FABLE-REVIEW-a29bd41c item 6 (CTO 04:00 16 Dec item 4): the round on the split part would miss
+                    // a picked edge, and the unsplit round on such a part is the known wrong part (the exact lid at
+                    // 0.19 removed 210 mm3 and said it worked). Refuse with the whole-part sentence ("Bevel can't be
+                    // made on this part. Try Edge mode."), nothing changes.
+                    Standard_Boolean aRefuseLostEdge = aSplitMissesAnEdge;
+#ifdef DEBUG
+                    if (aRefuseLostEdge && std::getenv("SHAPEYARD_DEBUG_BEVEL_SEAM_NO_REFUSE") != nullptr) {
+                        aRefuseLostEdge = Standard_False;
+                    }
+                    if (aSplitMissesAnEdge) {
+                        std::fprintf(stderr, "BEVELSEAM split misses an edge: %s\n",
+                            aRefuseLostEdge ? "refused" : "unsplit round (debug switch)");
+                    }
+#endif
+                    if (aRefuseLostEdge) {
+                        aResult.failureKind = BevelFailureKind::NoSizeFits;
+                        return aResult;
                     }
                     BRepFilletAPI_MakeFillet aBuilder(aRoundShape);
                     for (const TopoDS_Edge& anEdge : aRoundEdges) {
