@@ -2880,6 +2880,24 @@ private:
                         aSource.edges, aDistance, aRoundedTogetherFirst);
                 }
                 if (aReachesFarBorder && aRoundedTogetherFirst.IsNull()) {
+                    // FABLE-REVIEW-2f3f5c7c follow-up 2 (CTO 10:06 16 Dec item 7): on a part the seam split is for,
+                    // the size probes below build on the split part, as the round itself would (the exact lid named
+                    // no size at 0.3 / 0.4 while the same lid turned named 0.1; iPad boolean-20261216-143820-47537).
+                    // The far-border distance checks stay on the part as it is.
+                    BevelPreviewWorkerSource aProbeSource = aSource;
+                    if (!aSource.retainedInput && !isChamfer && !wasCancelled()
+                        && FacesWithAnEdgeOnTheSeam(aSource.shape) > 0) {
+                        TopoDS_Shape aProbeSplit;
+                        std::vector<TopoDS_Edge> aProbeEdges;
+                        if (SplitClosedFacesForRound(aSource.shape, aSource.edges, aProbeSplit, aProbeEdges)) {
+                            aProbeSource.shape = aProbeSplit;
+                            aProbeSource.edges = aProbeEdges;
+                        }
+#ifdef DEBUG
+                        std::fprintf(stderr, "BEVELSEAM far-border probes on the split part: %d\n",
+                            aProbeSource.shape.IsSame(aSource.shape) ? 0 : 1);
+#endif
+                    }
                     // Boolean 28 Nov (CTO 10:07): say when NO size fits. The
                     // same edges are tried once at the smallest size the
                     // HintLine names (0.1 mm, or half the amount when that is
@@ -2896,7 +2914,7 @@ private:
                                 aSource.edges, aSmallest, isChamfer);
                         Standard_Boolean aSmallestRefused = aSmallestReaches
                             || (!aSource.retainedInput
-                                && !PlainBevelBuildsAt(aSource, aSmallest,
+                                && !PlainBevelBuildsAt(aProbeSource, aSmallest,
                                     isChamfer, theRequest.cancellation,
                                     aNodesBefore, aSolidsBefore,
                                     theRequest.maximumResultTopologyNodes,
@@ -2932,7 +2950,7 @@ private:
 #ifdef DEBUG
                                 && (++anOffGridTried > 0)
 #endif
-                                && PlainBevelBuildsAt(aSource, anOffGrid,
+                                && PlainBevelBuildsAt(aProbeSource, anOffGrid,
                                     isChamfer, theRequest.cancellation,
                                     aNodesBefore, aSolidsBefore,
                                     theRequest.maximumResultTopologyNodes,
@@ -2970,7 +2988,7 @@ private:
                     if (!aSource.retainedInput && !isChamfer
                         && theRequest.sources.size() == 1) {
                         ClassifyFailedPlainBevel(
-                            aSource, aDistance, Standard_False,
+                            aProbeSource, aDistance, Standard_False,
                             theRequest.cancellation,
                             aNodesBefore, aSolidsBefore,
                             theRequest.maximumResultTopologyNodes,
@@ -2981,6 +2999,10 @@ private:
                     aResult.failureKind = BevelFailureKind::RadiusRefused;
                     return aResult;
                 }
+                // FABLE-REVIEW-2f3f5c7c follow-up 2 (CTO 10:06 16 Dec item 7): the part the round is built on (the
+                // split part when the seam split was made). The together and hair retries, the size search and the
+                // half-size retry after a refusal all use it, so none of them rounds the unsplit part behind the split.
+                BevelPreviewWorkerSource aRoundSource = aSource;
                 if (!aRoundedTogetherFirst.IsNull()) {
                     aCandidate = aRoundedTogetherFirst;
                 } else if (aSource.retainedInput) {
@@ -3153,6 +3175,8 @@ private:
                             if (aMade) {
                                 aRoundShape = aSplit;
                                 aRoundEdges = aSplitEdges;
+                                aRoundSource.shape = aRoundShape;
+                                aRoundSource.edges = aRoundEdges;
                             }
                         }
                     }
@@ -3193,8 +3217,8 @@ private:
                     TopoDS_Shape aRoundedTogether;
                     if (!aBuilder.IsDone()
                         && !wasCancelled()
-                        && RoundTogetherWithEarlierRounds(aSource.shape,
-                               aSource.edges, aDistance, aRoundedTogether)) {
+                        && RoundTogetherWithEarlierRounds(aRoundSource.shape,
+                               aRoundSource.edges, aDistance, aRoundedTogether)) {
                         aCandidate = aRoundedTogether;
                     }
                     // Fix list A1, the lid: a round refused only because it
@@ -3206,7 +3230,7 @@ private:
                     if (!aBuilder.IsDone() && aCandidate.IsNull()
                         && !wasCancelled()) {
                         aHairInside = RoundAHairInsideAnExactLanding(
-                            aBuilder, aSource.shape, aSource.edges, aDistance,
+                            aBuilder, aRoundSource.shape, aRoundSource.edges, aDistance,
                             theRequest.namedSizeStep, theRequest.cancellation);
                         Standard_Size aHairNodes = 0;
                         Standard_Size aHairSolids = 0;
@@ -3285,7 +3309,7 @@ private:
                         if (fillet_failure::IsClearanceRefusal(aBuilder)) {
                             if (aLargest != nullptr) {
                                 ClassifyFailedPlainBevel(
-                                    aSource, aDistance, Standard_False,
+                                    aRoundSource, aDistance, Standard_False,
                                     theRequest.cancellation,
                                     aNodesBefore, aSolidsBefore,
                                     theRequest.maximumResultTopologyNodes,
@@ -3296,7 +3320,7 @@ private:
                                 BevelFailureKind::RadiusRefused;
                         } else {
                             aResult.failureKind = ClassifyFailedPlainBevel(
-                                aSource, aDistance, Standard_False,
+                                aRoundSource, aDistance, Standard_False,
                                 theRequest.cancellation,
                                 aNodesBefore, aSolidsBefore,
                                 theRequest.maximumResultTopologyNodes,
@@ -3353,7 +3377,7 @@ private:
                                 SmallestNamedBevelProbe(aDistance, aStep);
                             const Standard_Boolean aHalfRefused =
                                 !(aHalf > 0.0)
-                                || !PlainBevelBuildsAt(aSource, aHalf,
+                                || !PlainBevelBuildsAt(aRoundSource, aHalf,
                                     isChamfer, theRequest.cancellation,
                                     aNodesBefore, aSolidsBefore,
                                     theRequest.maximumResultTopologyNodes,
@@ -3372,7 +3396,7 @@ private:
                             }
                         }
                         aResult.failureKind = ClassifyFailedPlainBevel(
-                            aSource, aDistance, isChamfer,
+                            aRoundSource, aDistance, isChamfer,
                             theRequest.cancellation,
                             aNodesBefore, aSolidsBefore,
                             theRequest.maximumResultTopologyNodes,
