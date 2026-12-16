@@ -2768,7 +2768,8 @@ TransformInspectorMeasurementController::commitEdit(
             gp_Mat matrix(1,0,0, 0,1,0, 0,0,1);
             gp_XYZ offset(0, 0, 0);
             for (std::size_t axis = 0; axis < 3; ++axis) {
-                if (std::isnan(sizeValues[axis])) continue;
+                // An axis typed at its present size keeps ratio 1 exactly (Fable 68b44430 follow-up 3).
+                if (!resizesAxis[axis]) continue;
                 matrix.SetValue(static_cast<int>(axis) + 1, static_cast<int>(axis) + 1, ratios[axis]);
                 offset.SetCoord(static_cast<int>(axis) + 1, offsets[axis]);
             }
