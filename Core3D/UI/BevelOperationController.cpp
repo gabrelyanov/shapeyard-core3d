@@ -4966,11 +4966,18 @@ BevelApplyResult BevelOperationController::apply() noexcept
                 // A round between faces of one colour takes that colour (CTO 07:00 16 Dec item 3). Listed
                 // first: CarryFaceColours matches these faces of the result to themselves.
                 if(staged&&!colouredFaces.empty()){
+#ifdef DEBUG
+                    const auto roundsStart=std::chrono::steady_clock::now();
+#endif
                     const auto rounds=myDoc->RoundFaceLooks(XCAFDoc_ShapeTool::GetShape(source.label),
                         myPreviewResults[anIndex]->Shape(),colouredFaces);
                     colouredFaces.insert(colouredFaces.begin(),rounds.begin(),rounds.end());
 #ifdef DEBUG
-                    fprintf(stderr,"BEVELLOOKS rounds that take a neighbour colour: %zu\n",rounds.size());
+                    fprintf(stderr,"BEVELLOOKS rounds that take a neighbour colour: %zu (result faces %d, painted %zu) us=%lld\n",
+                        rounds.size(),[&]{int n=0;for(TopExp_Explorer f(myPreviewResults[anIndex]->Shape(),TopAbs_FACE);f.More();f.Next())++n;return n;}(),
+                        colouredFaces.size()-rounds.size(),
+                        static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now()-roundsStart).count()));
 #endif
                 }
                 // Spin Bevel: the Spin record sits on a child label that holds the shape it

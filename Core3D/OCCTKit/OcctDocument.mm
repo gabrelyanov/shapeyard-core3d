@@ -13933,7 +13933,7 @@ std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> OcctDocument::GrownF
 // ---- Bevel: the round between two faces of one colour (CTO 07:00 16 Dec, item 3; DEFAULT TAKEN in FOR-CTO) ----
 // A round lies on no old face, so CarryFaceColours left it the part's colour even between two orange faces.
 // Rule: a new face whose tangent neighbours (the faces it rounds, which were there before) all have one look
-// takes that look; neighbours of different looks, or an unpainted one, leave it the part's colour (R9-S18).
+// without a picture takes that look; neighbours of different looks, or an unpainted one, leave it the part's colour (R9-S18).
 // Rounds meeting rounds (corner patches) only count faces that were there before. No saved-format change.
 #include <GeomLProp_SLProps.hxx>
 #include <ShapeAnalysis_Surface.hxx>
@@ -14012,6 +14012,12 @@ std::vector<std::pair<TopoDS_Face, XCAFDoc_VisMaterialPBR>> OcctDocument::RoundF
                             || !mine.IsParallel(theirs, 1.0e-3)) continue;   // a sharp edge: not a face it rounds
                         ++tangent;
                         if (neighbourState == 0) { same = false; break; }
+                        // FABLE-REVIEW-99b04d48 follow-up 1: a round never takes a picture (any texture map), only a
+                        // colour; a pictured neighbour leaves the round the part's colour.
+                        const XCAFDoc_VisMaterialPBR& neighbourLook = looks[neighbourState - 1].second;
+                        if (!neighbourLook.BaseColorTexture.IsNull() || !neighbourLook.MetallicRoughnessTexture.IsNull()
+                            || !neighbourLook.EmissiveTexture.IsNull() || !neighbourLook.OcclusionTexture.IsNull()
+                            || !neighbourLook.NormalTexture.IsNull()) { same = false; break; }
                         if (look == 0) look = neighbourState;
                         else if (look != neighbourState
                                  && !looks[look - 1].second.IsEqual(looks[neighbourState - 1].second)) { same = false; break; }
