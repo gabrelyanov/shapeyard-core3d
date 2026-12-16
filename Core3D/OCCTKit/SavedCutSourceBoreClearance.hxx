@@ -31,6 +31,9 @@ struct Report {
     Status status=Status::RefusedValues;
     int sourcePlane=-1;
     int transverseAxis=-1; // Recipe X/Y; -1 retains the existing disk path.
+    // Set only with Nonparallel: the object-local axis (0 X, 1 Y, 2 Z) that the
+    // source's own extrusion direction lies along, or -1 when it lies along none.
+    int requiredLocalAxis=-1;
     // Original object-local physical mm, BEFORE occurrence scale. The owner
     // layer may convert lengths once using its validated occurrence scale.
     double sourceScale=0, recipeUnitToOriginalMM=0;
@@ -230,10 +233,15 @@ inline Report Inspect(const retained_solid::Envelope& envelope) noexcept {
                 }
             }
         }
+        // Wording only (the refusal itself is unchanged): which object-local
+        // axis the source's extrusion direction lies along, for the HintLine.
+        const auto nonparallel=[&]{out.status=Status::Nonparallel;
+            for(int k=0;k<3;++k)if(std::abs(A[k*4+chart[2]])>=scale*(1-1e-9)){out.requiredLocalAxis=k;break;}
+            return out;};
         I axial=abs(direction[chart[2]]),perp=norm(direction[chart[0]],direction[chart[1]]);
-        if(!good(axial)||!good(perp)||axial.lo<=0){out.status=Status::Nonparallel;return out;}
+        if(!good(axial)||!good(perp)||axial.lo<=0)return nonparallel();
         I slope=div(perp,axial);
-        if(!good(slope)||slope.hi>parallelLimit){out.status=Status::Nonparallel;return out;}
+        if(!good(slope)||slope.hi>parallelLimit)return nonparallel();
         if(out.transverseAxis>=0){
             bottom=std::numeric_limits<double>::max();thickness=-bottom;
             for(const auto& station:loft.stations){
