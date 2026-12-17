@@ -439,7 +439,17 @@ bool TransformFor(const core3d::pattern::Matrix& matrix, gp_Trsf& output) noexce
 // DEBUG-only: lets a native check make a pattern the way build 8 saved it
 // (offset in the copy's shape) to prove such old files reopen and save unchanged.
 bool gLegacyShiftedPatternCopies = false;
+// DEBUG-only: a native check may raise the ring creation cap for one test sample
+// (CTO-BACKLOG: read a 17-position ring with the project reader). 0 = shipped cap.
+Standard_Integer gDebugRadialCreationCap = 0;
 #endif
+
+Standard_Integer RadialCreationCap() noexcept {
+#if DEBUG
+    if (gDebugRadialCreationCap > 0) return gDebugRadialCreationCap;
+#endif
+    return core3d::RadialArrayOperationController::kMaximumCount;
+}
 
 bool LegacyShiftedPatternCopies() noexcept {
 #if DEBUG
@@ -489,8 +499,8 @@ bool PrepareCreation(const CreationCapture& capture, NSDictionary *candidate,
         core3d::pattern::Definition definition;
         if (!ParseCandidate(candidate, capture.metersPerUnit, definition)) return false;
         if (definition.kind == Kind::Radial && definition.rowCount == 1
-            && definition.columnCount > core3d::RadialArrayOperationController::kMaximumCount) {
-            definition.columnCount = core3d::RadialArrayOperationController::kMaximumCount;
+            && definition.columnCount > static_cast<std::uint32_t>(RadialCreationCap())) {
+            definition.columnCount = static_cast<std::uint32_t>(RadialCreationCap());
             radialCountClamped = true;
         }
         UUID documentID{}, ownerEntity{}, ownerDefinition{}, feature{},
@@ -1671,6 +1681,14 @@ extern "C" bool
 Core3DDebugPatternUseLegacyShiftedCopies(bool enabled) noexcept {
     const bool previous = gLegacyShiftedPatternCopies;
     gLegacyShiftedPatternCopies = enabled;
+    return previous;
+}
+
+// Sets the ring creation cap for a test sample (0 = the shipped cap). Returns the old value.
+extern "C" std::int32_t
+Core3DDebugPatternRadialCreationCap(std::int32_t cap) noexcept {
+    const std::int32_t previous = gDebugRadialCreationCap;
+    gDebugRadialCreationCap = cap > 0 ? cap : 0;
     return previous;
 }
 #endif
