@@ -527,6 +527,12 @@ __attribute__((objc_subclassing_restricted))
 - (nullable NSString *)holeFitRefusalForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
     pointX:(double)x y:(double)y z:(double)z radius:(double)radius
     NS_SWIFT_NAME(holeFitRefusal(entity:faceIndex:pointX:y:z:radius:));
+//! The same for a saved hole being moved (point 7): the hole at (ix, iy, iz) with radius ignoredRadius (world)
+//! is treated as not there.
+- (nullable NSString *)holeFitRefusalForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
+    pointX:(double)x y:(double)y z:(double)z radius:(double)radius
+    ignoringX:(double)ix y:(double)iy z:(double)iz radius:(double)ignoredRadius
+    NS_SWIFT_NAME(holeFitRefusal(entity:faceIndex:pointX:y:z:radius:ignoringX:y:z:radius:));
 //! True when the part is a Join, Cut or Overlap result that keeps its originals.
 - (BOOL)isBooleanResultEntity:(NSString *)entity NS_SWIFT_NAME(isBooleanResult(entity:));
 //! Fix list A4: true while the part keeps the Hole tool's saved hole (one Hole size can resize and a Ramp
@@ -538,6 +544,12 @@ __attribute__((objc_subclassing_restricted))
     pointX:(double)px y:(double)py z:(double)pz
     directionX:(double)dx y:(double)dy z:(double)dz
     NS_SWIFT_NAME(partLocalAnchor(entity:pointX:y:z:directionX:y:z:));
+//! The inverse of partLocalAnchor: a point and direction in the part's own coordinates placed in the scene
+//! (hole place point 7 puts a saved hole's centre back on its face): [px, py, pz, dx, dy, dz].
+- (nullable NSArray<NSNumber *> *)partWorldAnchorForEntity:(NSString *)entity
+    localX:(double)px y:(double)py z:(double)pz
+    directionX:(double)dx y:(double)dy z:(double)dz
+    NS_SWIFT_NAME(partWorldAnchor(entity:localX:y:z:directionX:y:z:));
 //! Show the drilled part in place of the part (clearBooleanPairPreview puts
 //! it back). Same inputs as applyThroughHole; nothing in the document changes.
 - (BOOL)showHolePreviewOnEntity:(NSString *)entity

@@ -2849,6 +2849,11 @@ bool Core3DViewer::holePlaceFrame(const std::string& entity, std::uint32_t faceI
 
 bool Core3DViewer::holeFits(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldCentre, double radius,
     std::string& refusal) noexcept {
+    return holeFits(entity, faceIndex, worldCentre, radius, gp_Pnt(), 0, refusal);
+}
+
+bool Core3DViewer::holeFits(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldCentre, double radius,
+    const gp_Pnt& ignoredCentre, double ignoredRadius, std::string& refusal) noexcept {
     refusal = "invalid";
     if (![NSThread isMainThread] || myContext.IsNull() || myDoc.IsNull() || !(radius > 0) || !std::isfinite(radius))
         return false;
@@ -2869,12 +2874,29 @@ bool Core3DViewer::holeFits(const std::string& entity, std::uint32_t faceIndex, 
         double metersPerUnit = 0.001;
         if (!XCAFDoc_DocumentTool::GetLengthUnit(myDoc->Document(), metersPerUnit) || !(metersPerUnit > 0)) metersPerUnit = 0.001;
         const double touching = 1e-6 / metersPerUnit / scale;
-        BRepClass_FaceClassifier inside(face, centre, Precision::Confusion());
-        if (inside.State() != TopAbs_IN) { refusal = "past-edge"; return false; }
-        // The whole circle on material: no outline of the face nearer to the centre than the radius.
+        // The hole being moved (point 7) is not there: its rim is skipped and its inside counts as material.
+        const bool ignoring = ignoredRadius > 0 && std::isfinite(ignoredRadius);
+        const gp_Pnt ignored = ignoredCentre.Transformed(toWorld.Inverted());
+        const double ir = ignoredRadius / scale;
         const TopoDS_Wire outer = BRepTools::OuterWire(face);
+        const auto isIgnoredRim = [&](const TopoDS_Shape& wire) {
+            if (!ignoring || wire.IsSame(outer)) return false;
+            // Every point of that rim is the ignored radius from the ignored centre (a round hole there).
+            const TopoDS_Vertex at = BRepBuilderAPI_MakeVertex(ignored);
+            BRepExtrema_DistShapeShape nearest(at, wire);
+            if (!nearest.IsDone() || std::abs(nearest.Value() - ir) > 1e-4 * std::max(1.0, ir)) return false;
+            Bnd_Box box; BRepBndLib::Add(wire, box);
+            if (box.IsVoid()) return false;
+            double a0, b0, c0, a1, b1, c1; box.Get(a0, b0, c0, a1, b1, c1);
+            return gp_Pnt((a0 + a1) / 2, (b0 + b1) / 2, (c0 + c1) / 2).Distance(ignored) <= 1e-3 * std::max(1.0, ir);
+        };
+        BRepClass_FaceClassifier inside(face, centre, Precision::Confusion());
+        const bool insideIgnored = ignoring && centre.Distance(ignored) < ir;
+        if (inside.State() != TopAbs_IN && !insideIgnored) { refusal = "past-edge"; return false; }
+        // The whole circle on material: no outline of the face nearer to the centre than the radius.
         const TopoDS_Vertex point = BRepBuilderAPI_MakeVertex(centre);
         for (TopExp_Explorer w(face, TopAbs_WIRE); w.More(); w.Next()) {
+            if (isIgnoredRim(w.Current())) continue;
             BRepExtrema_DistShapeShape distance(point, w.Current());
             if (!distance.IsDone()) return false;
             if (distance.Value() <= r + touching) {
@@ -3475,6 +3497,20 @@ bool Core3DViewer::partLocalAnchor(const std::string& entity, const gp_Pnt& worl
         const gp_Trsf toLocal=presentation->LocalTransformation().Inverted();
         localPoint=worldPoint.Transformed(toLocal);
         localDirection=worldDirection.Transformed(toLocal);
+        return true;
+    }catch(...){return false;}
+}
+
+bool Core3DViewer::partWorldAnchor(const std::string& entity, const gp_Pnt& localPoint,
+    const gp_Dir& localDirection, gp_Pnt& worldPoint, gp_Dir& worldDirection) noexcept {
+    if(![NSThread isMainThread]||myContext.IsNull()||myDoc.IsNull())return false;
+    try{
+        OCC_CATCH_SIGNALS
+        Handle(AIS_Shape) presentation;TDF_Label label;
+        if(!FindEntityPresentation(myContext,myDoc,entity,presentation,label))return false;
+        const gp_Trsf toWorld=presentation->LocalTransformation();
+        worldPoint=localPoint.Transformed(toWorld);
+        worldDirection=localDirection.Transformed(toWorld);
         return true;
     }catch(...){return false;}
 }

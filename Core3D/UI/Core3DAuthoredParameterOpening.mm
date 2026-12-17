@@ -1507,6 +1507,25 @@ static NSString *sLastBakedBooleanPreviewRefusal = @"";
     } catch (...) { return nil; }
 }
 
+- (nullable NSArray<NSNumber *> *)partWorldAnchorForEntity:(NSString *)entity
+    localX:(double)px y:(double)py z:(double)pz
+    directionX:(double)dx y:(double)dy z:(double)dz {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return nil;
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        const double length = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (!viewer || !std::isfinite(length) || length <= 0 || !std::isfinite(px) || !std::isfinite(py)
+            || !std::isfinite(pz)) return nil;
+        gp_Pnt point; gp_Dir direction;
+        if (!viewer->partWorldAnchor(entity.UTF8String ?: "", gp_Pnt(px, py, pz),
+                gp_Dir(dx / length, dy / length, dz / length), point, direction)) return nil;
+        return @[@(point.X()), @(point.Y()), @(point.Z()),
+                 @(direction.X()), @(direction.Y()), @(direction.Z())];
+    } catch (...) { return nil; }
+}
+
 - (nullable NSArray<NSNumber *> *)holeAnchorForEntity:(NSString *)entity
     faceIndex:(uint32_t)faceIndex {
     if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]) return nil;
@@ -1562,6 +1581,24 @@ static NSString *sLastBakedBooleanPreviewRefusal = @"";
         std::string refusal;
         if (!viewer) return @"invalid";
         if (viewer->holeFits(entity.UTF8String ?: "", faceIndex, gp_Pnt(x, y, z), radius, refusal)) return nil;
+        return [NSString stringWithUTF8String:refusal.c_str()] ?: @"invalid";
+    } catch (...) { return @"invalid"; }
+}
+
+- (nullable NSString *)holeFitRefusalForEntity:(NSString *)entity faceIndex:(uint32_t)faceIndex
+    pointX:(double)x y:(double)y z:(double)z radius:(double)radius
+    ignoringX:(double)ix y:(double)iy z:(double)iz radius:(double)ignoredRadius {
+    if (![NSThread isMainThread] || ![entity isKindOfClass:NSString.class]
+        || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(radius)
+        || !std::isfinite(ix) || !std::isfinite(iy) || !std::isfinite(iz) || !std::isfinite(ignoredRadius)) return @"invalid";
+    try {
+        GLViewController *gl = [self.glController isKindOfClass:GLViewController.class]
+            ? (GLViewController *)self.glController : nil;
+        const auto viewer = gl ? gl.viewer : nullptr;
+        std::string refusal;
+        if (!viewer) return @"invalid";
+        if (viewer->holeFits(entity.UTF8String ?: "", faceIndex, gp_Pnt(x, y, z), radius, gp_Pnt(ix, iy, iz),
+                ignoredRadius, refusal)) return nil;
         return [NSString stringWithUTF8String:refusal.c_str()] ?: @"invalid";
     } catch (...) { return @"invalid"; }
 }

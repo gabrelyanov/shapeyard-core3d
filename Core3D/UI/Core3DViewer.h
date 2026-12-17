@@ -599,6 +599,10 @@ namespace core3d {
     //! material; else refusal "past-edge" (off the face or over its outer edge) or "hits-hole" (into a hole of the face).
     bool holeFits(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldCentre, double radius,
         std::string& refusal) noexcept;
+    //! The same for a saved hole being moved (point 7): the hole at ignoredCentre with ignoredRadius (world) is
+    //! treated as not there.
+    bool holeFits(const std::string& entity, std::uint32_t faceIndex, const gp_Pnt& worldCentre, double radius,
+        const gp_Pnt& ignoredCentre, double ignoredRadius, std::string& refusal) noexcept;
     //! Seat (release 3): turn and move `entity` so its flat face `faceIndex` lies against the flat
     //! face `targetFaceIndex` of `targetEntity`, normals opposed, the face's centre on `worldPoint`
     //! (world, document units) lifted `gap` off the target face. Turns only as far as needed.
@@ -632,6 +636,9 @@ namespace core3d {
     //! units, before its placement), for the saved-hole command.
     bool partLocalAnchor(const std::string& entity, const gp_Pnt& worldPoint,
         const gp_Dir& worldDirection, gp_Pnt& localPoint, gp_Dir& localDirection) noexcept;
+    //! The inverse: a point and direction in the part's own coordinates placed in the scene.
+    bool partWorldAnchor(const std::string& entity, const gp_Pnt& localPoint,
+        const gp_Dir& localDirection, gp_Pnt& worldPoint, gp_Dir& worldDirection) noexcept;
     //! Show the drilled part in place of the part; clearBooleanPairPreview()
     //! puts it back. Nothing in the document changes.
     bool showHolePreview(const std::string& entity, const gp_Pnt& worldPoint,
