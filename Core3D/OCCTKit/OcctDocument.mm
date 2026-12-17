@@ -2497,7 +2497,13 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
 #endif
         myPendingTreatmentCompanion=std::move(treatmentCompanion);
         readback=*stored;refusal=Refusal::None;return Standard_True;
-    } catch(...){readback={};refusal=Refusal::StageFailed;return fail();}
+    } catch(...){
+#if DEBUG
+        // The two budgets these point at lived inside the try block and are gone here (base, task 06, 17 Dec):
+        // a thrown stage fault must not print through them.
+        m111Budget=nullptr;m111Entry=nullptr;
+#endif
+        readback={};refusal=Refusal::StageFailed;return fail();}
 }
 
 namespace {
