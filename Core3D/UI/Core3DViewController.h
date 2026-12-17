@@ -758,6 +758,12 @@ __attribute__((objc_subclassing_restricted))
     localX:(double)localX localY:(double)localY localZ:(double)localZ expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion
     NS_SWIFT_NAME(beginCylindricalCutCentre(_:localX:localY:localZ:expected:completion:));
+//! Move the part's single saved hole and give it a new radius in one edit (one Undo step); everything else as
+//! beginCylindricalCutCentre.
+- (nullable Core3DCylindricalCutOperation *)beginCylindricalCutCentre:(Core3DCylindricalCutSnapshot *)original
+    worldRadiusMM:(double)radius localX:(double)localX localY:(double)localY localZ:(double)localZ
+    expected:(Core3DSceneSnapshot *)expected completion:(void(^)(Core3DProfileConstructionResult))completion
+    NS_SWIFT_NAME(beginCylindricalCutCentre(_:worldRadiusMM:localX:localY:localZ:expected:completion:));
 //! Whole-program snapshot of a retained cut: every stable bore of the complete
 //! recipe. Nil for bare sources and unchanged for legacy one-bore authority.
 - (nullable Core3DCylindricalCutProgramSnapshot *)cylindricalCutProgramWithEntityIdentifier:(NSString *)entityIdentifier
