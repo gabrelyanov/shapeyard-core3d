@@ -204,6 +204,7 @@ NS_ASSUME_NONNULL_BEGIN
 //! One entry per edge of the part, in topology order: a straight edge's two ends [x0,y0,z0,x1,y1,z1] in the
 //! part's placed coordinates (document units), an empty array for any other edge; empty when the part is not found.
 - (NSArray<NSArray<NSNumber *> *> *)lessonEdgeSegmentsWithEntityIdentifier:(NSString *)entityIdentifier;
+- (nullable NSArray<NSNumber *> *)outsideCornerEdgesOfPickedFace;
 #ifdef DEBUG
 //! Test only: build no selection outline, so the engine highlight fallback draws instead.
 - (void)debugSetForceSelectionOutlineFallback:(BOOL)force;
