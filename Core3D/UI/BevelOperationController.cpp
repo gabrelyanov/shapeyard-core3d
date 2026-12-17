@@ -2032,13 +2032,17 @@ BevelFailureKind ClassifyFailedPlainBevel(
     };
     try {
         const Standard_Real aProbe = theDistance * 0.25;
+        Standard_Real aFits = aProbe;
+        Standard_Real aRefused = theDistance;
         if (!PlainBevelBuildsAt(theSource, aProbe, theIsChamfer,
                 theCancellation, theNodesBefore, theSolidsBefore,
                 theMaximumNodes, theMaximumSolids)) {
             // Boolean 17 Dec (twelve website parts, the ring on a bracket): the round failed at every size
             // and the person read "Try a smaller value", which no value satisfies. Within the same second,
             // the smallest size the HintLine names (0.1 mm) is built once: refused too = no size fits (the
-            // true sentence, "Try Edge mode" / "Pick other edges"); built = too large, that size named.
+            // true sentence, "Try Edge mode" / "Pick other edges"); built = too large, and the search below
+            // runs between that size and the nearest refused size above it, so the size named is the largest
+            // that fits.
             const Standard_Real aSmallest =
                 SmallestNamedBevelProbe(theDistance, theNamedSizeStep);
             if (!(aSmallest > 0.0)
@@ -2054,16 +2058,12 @@ BevelFailureKind ClassifyFailedPlainBevel(
                 return theCancellation->load(std::memory_order_relaxed)
                     ? BevelFailureKind::Other : BevelFailureKind::NoSizeFits;
             }
-            if (theLargestFitting != nullptr) {
-                *theLargestFitting = aSmallest;
-            }
-            return BevelFailureKind::RadiusRefused;
+            aFits = aSmallest;
+            aRefused = aSmallest < aProbe ? aProbe : theDistance;
         }
         if (theLargestFitting == nullptr) {
             return BevelFailureKind::RadiusRefused;
         }
-        Standard_Real aFits = aProbe;
-        Standard_Real aRefused = theDistance;
         for (int aStep = 0; aStep < 6; ++aStep) {
             if (theCancellation == nullptr
                 || theCancellation->load(std::memory_order_relaxed)
