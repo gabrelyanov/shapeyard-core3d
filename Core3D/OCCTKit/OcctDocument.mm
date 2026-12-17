@@ -2089,7 +2089,13 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
         m111Entry=&b2StageEntry;
         const B2BudgetStageGuard b2StageGuard{b2StageEntry,stageBudget,"commit-stage"};
 #endif
-        if(!VerifyCurrent(built.base_,built.result_,built.definition_,built.proofs_,stageBudget,refusal))
+        // Task 06: a source edit skips VerifyCurrent's replay here; the
+        // independent rebind below is that build, and its geometry, proofs
+        // and bytes are checked against this candidate before any mutation.
+        const bool sourceRebuild=std::holds_alternative<RebuildSource>(edit);
+        if(!(sourceRebuild
+                ?VerifyCurrentWithoutReplay(built.base_,built.result_,built.definition_,built.proofs_,stageBudget,refusal)
+                :VerifyCurrent(built.base_,built.result_,built.definition_,built.proofs_,stageBudget,refusal)))
             return fail();
         // C28: reserve the unbounded flag-map passes and both protected
         // forward/prior-state verification sides before mutation. Recovery
@@ -2285,7 +2291,16 @@ Standard_Boolean OcctDocument::StageRetainedEdgeTreatment(
             if(expectation.bytes!=built.definitionBytes_){
                 refusal=Refusal::ReplayMismatch;return fail();
             }
+            // The candidate's own definition, encoded afresh, must be both
+            // byte arrays: the stage builder reads steps directly, so the
+            // bytes alone tie the rebind's build to this candidate.
+            std::vector<std::uint8_t> candidateBytes;
+            if(!Encode(built.definition_,candidateBytes,refusal))return fail();
+            if(candidateBytes!=built.definitionBytes_||candidateBytes!=expectation.bytes){
+                refusal=Refusal::ReplayMismatch;return fail();
+            }
             if(!EquivalentReplayGeometry(built.result_,expectation.treated,stageBudget,refusal))return fail();
+            if(!SameStepProofs(expectation.proofs,built.proofs_,refusal))return fail();
             expected=expectation.definition;
         }else{
             std::vector<std::uint8_t>expectedBytes;

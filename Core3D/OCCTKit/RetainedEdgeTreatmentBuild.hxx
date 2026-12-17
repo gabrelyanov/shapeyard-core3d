@@ -440,6 +440,40 @@ inline bool EquivalentReplayGeometry(const TopoDS_Shape& actual, const TopoDS_Sh
     } catch (...) { refusal = Refusal::ReplayMismatch; return false; }
 }
 
+// Task 06 (CTO 17 Dec 2026 09:05): VerifyCurrent in two halves. A source edit
+// (RebuildSource) already builds an independent rebind of the stored
+// definition on the candidate base with the same stage builder Replay uses, so
+// its commit runs the first half here and checks the rebind's geometry and
+// proofs with the second half instead of replaying the same build again.
+// Every other caller keeps the full VerifyCurrent below, which is these two
+// halves around one Replay.
+inline bool VerifyCurrentWithoutReplay(const TopoDS_Shape& base, const TopoDS_Shape& current,
+    const Definition& definition, const std::vector<StepProof>& proofs,
+    ReplayBudget& budget, Refusal& refusal) noexcept {
+    try {
+        if (base.IsNull() || current.IsNull()) { refusal = Refusal::ReplayMismatch; return false; }
+        const std::atomic_bool neverCancelled{false};
+        if (tb::ChargeTraversal(current, budget, neverCancelled, tb::Site::C13CommitVerify)
+            != tb::WalkStatus::Completed) { refusal = Refusal::Budget; return false; }
+        if (!BRepCheck_Analyzer(current).IsValid()
+            || proofs.size() != definition.steps.size()) { refusal = Refusal::ReplayMismatch; return false; }
+        refusal = Refusal::None; return true;
+    } catch (...) { refusal = Refusal::ReplayMismatch; return false; }
+}
+// Fresh proofs from an independent build against the candidate's stored
+// proofs: same count, same feature and same ordered consumed keys per step.
+inline bool SameStepProofs(const std::vector<StepProof>& fresh,
+    const std::vector<StepProof>& proofs, Refusal& refusal) noexcept {
+    if (fresh.size() != proofs.size()) { refusal = Refusal::ReplayMismatch; return false; }
+    for (std::size_t index = 0; index < fresh.size(); ++index) {
+        if (fresh[index].feature != proofs[index].feature
+            || fresh[index].consumedKeys != proofs[index].consumedKeys) {
+            refusal = Refusal::ReplayMismatch; return false;
+        }
+    }
+    refusal = Refusal::None; return true;
+}
+
 // L05/C13: the budgeted overload continues the caller's operation budget
 // through the whole actual/expectation/readback verification; the analyzer
 // input pass is charged first, and a budget failure survives error mapping
@@ -449,12 +483,8 @@ inline bool VerifyCurrentImpl(const TopoDS_Shape& base, const TopoDS_Shape& curr
     ReplayBudget& budget, Refusal& refusal,
     const SourceStageContext* sourceContext) noexcept {
     try {
-        if (base.IsNull() || current.IsNull()) { refusal = Refusal::ReplayMismatch; return false; }
-        const std::atomic_bool neverCancelled{false};
-        if (tb::ChargeTraversal(current, budget, neverCancelled, tb::Site::C13CommitVerify)
-            != tb::WalkStatus::Completed) { refusal = Refusal::Budget; return false; }
-        if (!BRepCheck_Analyzer(current).IsValid()
-            || proofs.size() != definition.steps.size()) { refusal = Refusal::ReplayMismatch; return false; }
+        if (!VerifyCurrentWithoutReplay(base, current, definition, proofs, budget, refusal))
+            return false;
         TopoDS_Shape replayed; std::vector<StepProof> fresh;
         const bool replayedOK = sourceContext
             ? Replay(base, definition, replayed, fresh, budget, refusal,
@@ -467,13 +497,7 @@ inline bool VerifyCurrentImpl(const TopoDS_Shape& base, const TopoDS_Shape& curr
             return false;
         }
         if (!EquivalentReplayGeometry(current, replayed, budget, refusal)) return false;
-        for (std::size_t index = 0; index < fresh.size(); ++index) {
-            if (fresh[index].feature != proofs[index].feature
-                || fresh[index].consumedKeys != proofs[index].consumedKeys) {
-                refusal = Refusal::ReplayMismatch; return false;
-            }
-        }
-        refusal = Refusal::None; return true;
+        return SameStepProofs(fresh, proofs, refusal);
     } catch (...) { refusal = Refusal::ReplayMismatch; return false; }
 }
 inline bool VerifyCurrent(const TopoDS_Shape& base, const TopoDS_Shape& current,
