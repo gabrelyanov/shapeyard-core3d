@@ -774,8 +774,9 @@ __attribute__((objc_subclassing_restricted))
     operandIdentifier:(uint32_t)operandIdentifier worldRadiusMM:(double)radius expected:(Core3DSceneSnapshot *)expected
     completion:(void(^)(Core3DProfileConstructionResult))completion
     NS_SWIFT_NAME(beginCylindricalCutBoreRadius(_:operandIdentifier:worldRadiusMM:expected:completion:));
-//! Move exactly the addressed saved plain hole to a new centre in the part's own frame (localX/Y/Z, document
-//! units); its direction and radius stay. A single legacy hole becomes a one-hole list, as Append does.
+//! Move exactly the addressed saved plain hole of a list of holes to a new centre in the part's own frame
+//! (localX/Y/Z, document units); its direction and radius stay. A single-hole record is refused here: it moves
+//! through beginCylindricalCutCentre and stays a single hole.
 - (nullable Core3DCylindricalCutOperation *)beginCylindricalCutBoreCentre:(Core3DCylindricalCutProgramSnapshot *)original
     operandIdentifier:(uint32_t)operandIdentifier localX:(double)localX localY:(double)localY localZ:(double)localZ
     expected:(Core3DSceneSnapshot *)expected completion:(void(^)(Core3DProfileConstructionResult))completion
