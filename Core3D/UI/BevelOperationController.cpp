@@ -2030,6 +2030,19 @@ BevelFailureKind ClassifyFailedPlainBevel(
     const auto aTimeLeft = [&aDeadline]() {
         return std::chrono::steady_clock::now() < aDeadline;
     };
+#ifdef DEBUG
+    // FABLE-REVIEW-e8e7c10c follow-up 3: the time every refusal spends here (debug builds only).
+    struct ClassifyTimer {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        double distance = 0.0;
+        ~ClassifyTimer() {
+            std::fprintf(stderr, "BEVELCLASSIFY d=%g ms=%lld\n", distance,
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - start).count()));
+        }
+    } aClassifyTimer;
+    aClassifyTimer.distance = theDistance;
+#endif
     try {
         const Standard_Real aProbe = theDistance * 0.25;
         Standard_Real aFits = aProbe;
@@ -2055,6 +2068,48 @@ BevelFailureKind ClassifyFailedPlainBevel(
             if (!PlainBevelBuildsAt(theSource, aSmallest, theIsChamfer,
                     theCancellation, theNodesBefore, theSolidsBefore,
                     theMaximumNodes, theMaximumSolids)) {
+#ifdef DEBUG
+                // FABLE-REVIEW-e8e7c10c follow-ups 1 and 3, FABLE-REVIEW-9452df70 follow-up 3 (readings only, debug
+                // builds): how long this refusal took; whether 0.1 failed at the far-border guard, in the kernel or
+                // at the piece limit; and whether 0.19 (1.9 steps, the far-border branch's second try) would build.
+                if (!theCancellation->load(std::memory_order_relaxed)) {
+                    const long long aRefusalMs = static_cast<long long>(std::chrono::duration_cast<
+                        std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                            - (aDeadline - std::chrono::milliseconds(1000))).count());
+                    const Standard_Boolean aGuard = fillet_reach::ReachesFarBorder(
+                        theSource.shape, theSource.edges, aSmallest, theIsChamfer)
+                        || (!theSource.guardShape.IsNull() && fillet_reach::ReachesFarBorder(
+                            theSource.guardShape, theSource.guardEdges, aSmallest, theIsChamfer));
+                    int aKernelDone = -1;
+                    long long aNodes = -1;
+                    if (!aGuard && !theIsChamfer) {
+                        try {
+                            BRepFilletAPI_MakeFillet aBuilder(theSource.shape);
+                            for (const TopoDS_Edge& anEdge : theSource.edges) aBuilder.Add(aSmallest, anEdge);
+                            aBuilder.Build();
+                            aKernelDone = aBuilder.IsDone() ? 1 : 0;
+                            if (aBuilder.IsDone()) {
+                                Standard_Size aN = theNodesBefore, aS = theSolidsBefore;
+                                (void)IsValidSolidResult(PlainBevelResultWithoutWrapper(aBuilder.Shape()),
+                                    theMaximumNodes, theMaximumSolids, aN, aS);
+                                aNodes = static_cast<long long>(aN);
+                            }
+                        } catch (...) { aKernelDone = -2; }
+                    }
+                    const Standard_Real anOffGrid = 1.9 * theNamedSizeStep;
+                    int anOffGridBuilds = -1;
+                    if (!aGuard && std::isfinite(anOffGrid) && anOffGrid > aSmallest
+                        && anOffGrid < theDistance - Precision::Confusion()) {
+                        anOffGridBuilds = PlainBevelBuildsAt(theSource, anOffGrid, theIsChamfer,
+                            theCancellation, theNodesBefore, theSolidsBefore,
+                            theMaximumNodes, theMaximumSolids) ? 1 : 0;
+                    }
+                    std::fprintf(stderr, "BEVELNOSIZE d=%g smallest=%g chamfer=%d ms=%lld guard=%d kernel_done=%d "
+                        "nodes=%lld max_nodes=%lld offgrid=%g offgrid_builds=%d\n",
+                        theDistance, aSmallest, theIsChamfer ? 1 : 0, aRefusalMs, aGuard ? 1 : 0, aKernelDone,
+                        aNodes, static_cast<long long>(theMaximumNodes), anOffGrid, anOffGridBuilds);
+                }
+#endif
                 return theCancellation->load(std::memory_order_relaxed)
                     ? BevelFailureKind::Other : BevelFailureKind::NoSizeFits;
             }
