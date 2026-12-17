@@ -22112,6 +22112,12 @@ static bool Core3DPublishCommittedSpatialSweep(
     return [self core3d_beginCut:original definition:nil radius:std::optional<double>(original.worldRadiusMM)
         centre:std::optional<std::array<double,3>>(std::array<double,3>{localX,localY,localZ}) expected:expected completion:completion];
 }
+- (Core3DCylindricalCutOperation *)beginCylindricalCutCentre:(Core3DCylindricalCutSnapshot *)original
+    worldRadiusMM:(double)radius localX:(double)localX localY:(double)localY localZ:(double)localZ
+    expected:(Core3DSceneSnapshot *)expected completion:(void(^)(Core3DProfileConstructionResult))completion {
+    return [self core3d_beginCut:original definition:nil radius:std::optional<double>(radius)
+        centre:std::optional<std::array<double,3>>(std::array<double,3>{localX,localY,localZ}) expected:expected completion:completion];
+}
 
 - (Core3DCylindricalCutProgramSnapshot *)cylindricalCutProgramWithEntityIdentifier:(NSString *)entityIdentifier
     expected:(Core3DSceneSnapshot *)expected {
