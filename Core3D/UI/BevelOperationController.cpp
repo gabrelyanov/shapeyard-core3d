@@ -1989,6 +1989,8 @@ Standard_Boolean PlainBevelBuildsAt(
     }
 }
 
+Standard_Real SmallestNamedBevelProbe(Standard_Real theDistance, Standard_Real theNamedSizeStep) noexcept;
+
 //! OCCT's chamfer builder, unlike the fillet builder, exposes no faulty
 //! contour status. A plain chamfer that failed at theDistance is classified
 //! as refused for its size only when the same edges chamfered at a quarter
@@ -2033,7 +2035,29 @@ BevelFailureKind ClassifyFailedPlainBevel(
         if (!PlainBevelBuildsAt(theSource, aProbe, theIsChamfer,
                 theCancellation, theNodesBefore, theSolidsBefore,
                 theMaximumNodes, theMaximumSolids)) {
-            return BevelFailureKind::Other;
+            // Boolean 17 Dec (twelve website parts, the ring on a bracket): the round failed at every size
+            // and the person read "Try a smaller value", which no value satisfies. Within the same second,
+            // the smallest size the HintLine names (0.1 mm) is built once: refused too = no size fits (the
+            // true sentence, "Try Edge mode" / "Pick other edges"); built = too large, that size named.
+            const Standard_Real aSmallest =
+                SmallestNamedBevelProbe(theDistance, theNamedSizeStep);
+            if (!(aSmallest > 0.0)
+                || std::abs(aSmallest - aProbe) <= 1.0e-9 * std::max(Standard_Real(1.0), aProbe)
+                || theCancellation == nullptr
+                || theCancellation->load(std::memory_order_relaxed)
+                || !aTimeLeft()) {
+                return BevelFailureKind::Other;
+            }
+            if (!PlainBevelBuildsAt(theSource, aSmallest, theIsChamfer,
+                    theCancellation, theNodesBefore, theSolidsBefore,
+                    theMaximumNodes, theMaximumSolids)) {
+                return theCancellation->load(std::memory_order_relaxed)
+                    ? BevelFailureKind::Other : BevelFailureKind::NoSizeFits;
+            }
+            if (theLargestFitting != nullptr) {
+                *theLargestFitting = aSmallest;
+            }
+            return BevelFailureKind::RadiusRefused;
         }
         if (theLargestFitting == nullptr) {
             return BevelFailureKind::RadiusRefused;
