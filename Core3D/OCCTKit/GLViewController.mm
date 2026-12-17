@@ -1841,7 +1841,13 @@ static std::array<double, 4> SelectedContourProjectionKey(const Handle(Graphic3d
         _viewer != nullptr
         && _viewer->getShapeInteractor() != nullptr
         && _viewer->getShapeInteractor()->hasActiveBevel();
-    if (hadActiveInteraction && _viewer != nullptr) {
+    // Stage-0 drag loss (CTO-BACKLOG, 17 Dec): a held Move/Scale handle drag is settled however the
+    // touch bookkeeping stands, so the screen going inactive never depends on the rendering flags.
+    const BOOL hadHeldManipulatorDrag =
+        _viewer != nullptr
+        && _viewer->getObjectInteractor() != nullptr
+        && _viewer->getObjectInteractor()->isManipulatorGestureActive();
+    if ((hadActiveInteraction || hadHeldManipulatorDrag) && _viewer != nullptr) {
         // R14F-5: the app going inactive (a system gesture) or the view going away keeps a
         // Move/Scale drag that has moved as one Undo step; anything else is cancelled as before.
         (void)_viewer->SettleInteraction(0, 0);
