@@ -2885,7 +2885,9 @@ bool Core3DViewer::holeFits(const std::string& entity, std::uint32_t faceIndex, 
             const TopoDS_Vertex at = BRepBuilderAPI_MakeVertex(ignored);
             BRepExtrema_DistShapeShape nearest(at, wire);
             if (!nearest.IsDone() || std::abs(nearest.Value() - ir) > 1e-4 * std::max(1.0, ir)) return false;
-            Bnd_Box box; BRepBndLib::Add(wire, box);
+            // From the true circle, not the drawn mesh: an odd number of drawn segments puts a mesh box off centre
+            // (review 744ff17e follow-up 1).
+            Bnd_Box box; BRepBndLib::Add(wire, box, Standard_False);
             if (box.IsVoid()) return false;
             double a0, b0, c0, a1, b1, c1; box.Get(a0, b0, c0, a1, b1, c1);
             return gp_Pnt((a0 + a1) / 2, (b0 + b1) / 2, (c0 + c1) / 2).Distance(ignored) <= 1e-3 * std::max(1.0, ir);
