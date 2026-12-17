@@ -6947,7 +6947,7 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
 
 // Fix list A7 (CTO 29 Nov 16:20): with faces picked, a picture goes onto those faces only. It is the
 // picked face's own material (the face sub-shape label a face colour also uses), copied from the face's
-// current look with the picture added; the part's own material and its other faces are untouched.
+// current look with the picture added or removed; the part's own material and its other faces are untouched.
 // One command, one Undo step; the faces stay picked after the redraw.
 -(BOOL)core3d_updateSelectedFacesWithBaseColorTexture:(const Handle(Image_Texture)&)authoredTexture
                                                 error:(NSError* _Nullable * _Nullable)error {
@@ -6970,6 +6970,7 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         TopoDS_Shape face;
         XCAFDoc_VisMaterialPBR material;
         Handle(Image_Texture) emissive;
+        bool changed;
     };
     std::vector<FacePicture> pending;
     Core3DTextureAuthoringBudget budget;
@@ -6996,7 +6997,7 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
                 return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
                     @"Pick fewer faces before choosing a picture.");
             }
-            if (!Core3DHasCompleteCachedTextureCoordinates(face, budget)) {
+            if (!authoredTexture.IsNull() && !Core3DHasCompleteCachedTextureCoordinates(face, budget)) {
                 return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorMissingTextureCoordinates,
                     @"Every selected face needs existing usable texture coordinates.");
             }
@@ -7020,8 +7021,10 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
                 }
                 emissive = material.EmissiveTexture;
             }
+            // Keep unpictured faces selected without creating an override for them.
+            const bool changed = !authoredTexture.IsNull() || !material.BaseColorTexture.IsNull();
             material.BaseColorTexture = authoredTexture;
-            pending.push_back({presentation, root, face, material, emissive});
+            pending.push_back({presentation, root, face, material, emissive, changed});
         }
     } catch (...) {
         return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorUnsupportedSelection,
@@ -7031,6 +7034,8 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorNoSelection,
             @"Select at least one editable object.");
     }
+    if (std::none_of(pending.begin(), pending.end(), [](const auto& picture) { return picture.changed; }))
+        return YES;
     try {
         transaction->NewCommand();
         if (!transaction->HasOpenCommand()) {
@@ -7039,6 +7044,7 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         }
         std::vector<OcctPBRMaterialUpdate> updates;
         for (const auto& picture : pending) {
+            if (!picture.changed) continue;
             // Children 1...12 of a part hold its numbers and feature records; reserve them before the
             // first AddSubShape, as the face colour route does.
             Standard_Integer highWater = 12;
@@ -7059,7 +7065,13 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
             }
             updates.push_back({label, picture.material, authoredTexture, picture.emissive});
         }
-        if (!doc->SaveObjectPBRMaterials(updates) || !transaction->CommitCommand()) {
+        // Clearing the last picture can restore the part's own finish.
+        // Retire that redundant face binding just as the palette does so
+        // the original parts of a Join can be edited again.
+        const bool saved = authoredTexture.IsNull()
+            ? doc->SaveFacePaletteMaterials(updates, Core3DLegacyPBRMaterial)
+            : doc->SaveObjectPBRMaterials(updates);
+        if (!saved || !transaction->CommitCommand()) {
             Core3DAbortCommandNoThrow(transaction);
             return Core3DTextureAuthoringFailure(error, Core3DTextureAuthoringErrorTransactionFailed,
                 @"The texture edit could not be saved.");
@@ -7339,6 +7351,10 @@ static const CFAbsoluteTime kCore3DImportPublishWaitSeconds = 300;
         return Core3DTextureAuthoringFailure(
             error, Core3DTextureAuthoringErrorUnavailable,
             @"Finish the current modeling operation before editing a texture.");
+    }
+
+    if (self.currentSelectionType == PrimitiveSelectionTypeFace) {
+        return [self core3d_updateSelectedFacesWithBaseColorTexture:Handle(Image_Texture)() error:error];
     }
 
     struct PendingTextureStyle {

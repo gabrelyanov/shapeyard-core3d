@@ -2371,10 +2371,13 @@ public:
         const std::vector<Handle(AIS_Shape)>&) noexcept;
     Standard_Boolean SaveObjectPBRMaterials(
         const std::vector<OcctPBRMaterialUpdate>& updates);
-    //! Face palette only. Restoring a Join's own material clears the override
-    //! in the same paint command, leaving the saved inputs editable.
+    //! Face palette and picture removal. Restoring a Join's own material
+    //! clears the override in the same command, leaving its inputs editable.
+    //! Only picture removal supplies the preset used when adding the picture.
+    using PicturePreset = XCAFDoc_VisMaterialPBR (*)(Graphic3d_NameOfMaterial, Quantity_NameOfColor);
     Standard_Boolean SaveFacePaletteMaterials(
-        const std::vector<OcctPBRMaterialUpdate>& updates);
+        const std::vector<OcctPBRMaterialUpdate>& updates,
+        PicturePreset picturePreset = nullptr);
     //! DEBUG seam for exercising aggregate occurrence limits with small valid
     //! images. Values above the production 128 MiB ceiling reset to the
     //! production ceiling.
@@ -2681,14 +2684,21 @@ public:
     //! this to remove the record. Read-only.
     Standard_Boolean CanCopySpatialSweepAsPlainSolid(const TDF_Label& label) const noexcept;
 
-    //! Only Split and Push-pull can carry the picked face's paint while
-    //! baking a Cut. Check the new bindings before closing the same command.
+    //! Check the picked face and an optional painted side of a Cut before
+    //! closing the Split or Push-pull command. Nothing here is persisted.
     struct ExtrusionPaint {
         const TopoDS_Face& picked;
         OcctScalarAppearanceState material;
+        struct Side {
+            OcctScalarAppearanceState material;
+            gp_Pnt corner;
+            gp_Vec along, inward;
+            double width = 0, depth = 0;
+        };
+        std::optional<Side> side;
     };
     Standard_Boolean CheckExtrusionPaint(const TDF_Label& label,
-        const TopoDS_Face& expected, const OcctScalarAppearanceState& paint,
+        const TopoDS_Face& expected, const ExtrusionPaint& paint,
         bool split) const noexcept;
 
     //! Bake a saved Join/Cut/Overlap or standalone older cut before a face edit.

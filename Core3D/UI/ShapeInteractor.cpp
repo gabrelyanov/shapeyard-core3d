@@ -2912,7 +2912,7 @@ namespace core3d {
 				// M15-1 (CTO 1 Dec): a bevelled Case's kept-Bevel record is dropped in
 				// this same command; it only rebuilds the shape it made.
 				const TopoDS_Face& picked = _extrusion.selectedFace;
-				OcctDocument::ExtrusionPaint paint{picked, {}};
+				OcctDocument::ExtrusionPaint paint{picked, {}, {}};
 				const Standard_Boolean prepared =
 					myDoc->PrepareBooleanResultForFaceEdit(_extrusion.label, &paint)
 					&& myDoc->DropKeptEdgeTreatmentForFaceEdit(_extrusion.label);
@@ -2990,7 +2990,7 @@ namespace core3d {
 						"Unable to replace extrusion result geometry");
 				}
 				if (paint.material.localPBR && !myDoc->CheckExtrusionPaint(
-						_extrusion.label, expectedPaint, paint.material, split)) {
+						_extrusion.label, expectedPaint, paint, split)) {
 					throw Standard_Failure("Unable to keep the painted Cut face");
 				}
 				// Lamp S6-F3 (20 Nov): an unnamed Case is shown as "Case 1" only while it holds its
