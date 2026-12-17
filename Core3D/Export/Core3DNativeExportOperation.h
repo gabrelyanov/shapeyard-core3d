@@ -65,6 +65,11 @@ NS_SWIFT_SENDABLE
 @property(nonatomic, readonly, copy) NSURL *primaryURL;
 @property(nonatomic, readonly, copy) NSURL *packageRootURL;
 @property(nonatomic, readonly, copy) NSURL *cleanupURL;
+//! STL only: for each part written, in file order, its entity identifier
+//! ("entity"), its first triangle in the file ("first", 0-based), how many
+//! triangles it has there ("count") and whether the model holds it closed
+//! ("closedInModel"), so the written file can be checked part by part.
+@property(nonatomic, readonly, copy, nullable) NSArray<NSDictionary<NSString *, id> *> *stlParts;
 
 - (instancetype)init NS_UNAVAILABLE;
 
@@ -210,6 +215,10 @@ NS_SWIFT_SENDABLE
 //! so XCTest can compare the same export with and without it.
 + (void)debugSetSliverWeldDisabled:(BOOL)disabled
     NS_SWIFT_NAME(debugSetSliverWeldDisabled(_:));
+//! Sets the time a Fine export may spend on under-floor tries in all (seconds; below 0 = the
+//! real 10 s), so XCTest can still see the refusal sentence.
++ (void)debugSetUnderFloorExportSeconds:(double)seconds
+    NS_SWIFT_NAME(debugSetUnderFloorExportSeconds(_:));
 //! Runs the export's collapsed-triangle pass on a hand-made mesh in the z = 0 plane: points are
 //! x, y, z triples, triangles 1-based node triples. Returns collapsed, slivers, split, kept and
 //! the triangles written (1-based node triples).
